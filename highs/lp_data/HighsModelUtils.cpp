@@ -252,6 +252,15 @@ void writePrimalSolution(FILE* file, const HighsLogOptions& log_options,
     if (sparse_or_partial && !primal_solution[ix]) continue;
     auto val_string = highsDoubleToString(primal_solution[ix],
                                           kHighsSolutionValueToStringTolerance);
+    // The format above has absolute precision 1e-13 and writes smaller
+    // values as 0. An interior point solution has many such values, and a
+    // row with large coefficients on them (sum |a_ij| ~ 1e8) is then
+    // violated in the file although it is satisfied in memory. Write
+    // nonzero values below 1 with relative precision instead.
+    const double abs_val = std::abs(primal_solution[ix]);
+    if (abs_val > 0 && abs_val < 1)
+      std::snprintf(val_string.data(), val_string.size(), "%.15g",
+                    primal_solution[ix]);
     // Don't invent names locally: if none exist, then indicate this -
     // so that the (sparse/partial) solution line format remains "name
     // value (index)"
