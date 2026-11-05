@@ -301,6 +301,20 @@ private:
     std::vector<double> fill_factors_; // fill factors from LU factorizations
     double sum_ftran_density_{0.0};
     double sum_btran_density_{0.0};
+
+    // Tableau row product split over the HiGHS scheduler. Every entry is
+    // computed by exactly the same operations in the same order as the serial
+    // code, so the row (values and pattern order) is bitwise identical.
+    void TableauRowSparseSerial(const IndexedVector& btran,
+                                IndexedVector& row, bool ignore_fixed);
+    void TableauRowDenseProduct(const IndexedVector& btran, IndexedVector& row,
+                                bool ignore_fixed, Int nthreads);
+    void TableauRowSparseParallel(const IndexedVector& btran,
+                                  IndexedVector& row, bool ignore_fixed,
+                                  Int nthreads);
+    std::vector<std::vector<Int>> par_row_k_; // per chunk: first-touch btran index
+    std::vector<std::vector<Int>> par_row_j_; // per chunk: column index
+    std::vector<Int> par_row_start_;           // pattern offsets per btran index
 };
 
 inline Int Basis::operator[](Int p) const {

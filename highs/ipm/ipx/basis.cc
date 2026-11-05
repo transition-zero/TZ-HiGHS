@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <cstdio>
 #include <tuple>
 
 #include "ipm/ipx/basiclu_kernel.h"
@@ -12,8 +14,17 @@
 #include "ipm/ipx/symbolic_invert.h"
 #include "ipm/ipx/timer.h"
 #include "ipm/ipx/utils.h"
+#include "parallel/HighsParallel.h"
 
 namespace ipx {
+
+namespace {
+// Minimum work to split the tableau row product over the HiGHS scheduler:
+// columns (dense product) and estimated row nonzeros (sparse product).
+constexpr Int kParRowMinDense = 100000;
+constexpr Int kParRowMinSparse = 20000;
+constexpr Int kParRowDenseBlock = 16384;
+}  // namespace
 
 Basis::Basis(const Control& control, const Model& model)
     : control_(control), model_(model) {
@@ -223,6 +234,7 @@ void Basis::TableauRow(Int jb, IndexedVector& btran, IndexedVector& row,
 
     // Estimate if tableau row is sparse.
     bool is_sparse = btran.sparse();
+    Int nz_estimate = 0;
     if (is_sparse) {
         const SparseMatrix& AIt = model_.AIt();
         const Int* bi = btran.pattern();
@@ -232,55 +244,170 @@ void Basis::TableauRow(Int jb, IndexedVector& btran, IndexedVector& row,
             nz += AIt.end(i) - AIt.begin(i);
         }
         nz /= 2;                // guess for overlap
+        nz_estimate = nz;
         if (nz > kHypersparseThreshold*n)
             is_sparse = false;
     }
 
+    const Int nthreads = highs::parallel::num_threads();
+
     if (is_sparse) {
-        // sparse vector * sparse matrix: accesses A rowwise
-        const SparseMatrix& AIt = model_.AIt();
-        const Int* Ati = AIt.rowidx();
-        const double* Atx = AIt.values();
-        const Int* bi = btran.pattern();
-        row.set_to_zero();
-        Int* row_pattern = row.pattern();
-        Int nz = 0;
-        for (Int k = 0; k < btran.nnz(); k++) {
+        if (nthreads > 1 && nz_estimate >= kParRowMinSparse)
+            TableauRowSparseParallel(btran, row, ignore_fixed, nthreads);
+        else
+            TableauRowSparseSerial(btran, row, ignore_fixed);
+    } else {
+        const bool par = nthreads > 1 && n+m >= kParRowMinDense;
+        TableauRowDenseProduct(btran, row, ignore_fixed, par ? nthreads : 1);
+        row.InvalidatePattern();
+    }
+}
+
+void Basis::TableauRowSparseSerial(const IndexedVector& btran,
+                                   IndexedVector& row, bool ignore_fixed) {
+    // sparse vector * sparse matrix: accesses A rowwise
+    const SparseMatrix& AIt = model_.AIt();
+    const Int* Ati = AIt.rowidx();
+    const double* Atx = AIt.values();
+    const Int* bi = btran.pattern();
+    row.set_to_zero();
+    Int* row_pattern = row.pattern();
+    Int nz = 0;
+    for (Int k = 0; k < btran.nnz(); k++) {
+        Int i = bi[k];
+        double temp = btran[i];
+        Int begin = AIt.begin(i);
+        Int end = AIt.end(i);
+        for (Int p = begin; p < end; p++) {
+            Int j = Ati[p];
+            if (map2basis_[j] == -1 || (map2basis_[j] == -2 && !ignore_fixed))
+            {
+                map2basis_[j] -= 2; // mark column
+                row_pattern[nz++] = j;
+            }
+            if (map2basis_[j] < -2) // marked column
+                row[j] += temp * Atx[p];
+        }
+    }
+    for (Int k = 0; k < nz; k++) // reset marked
+        map2basis_[row_pattern[k]] += 2;
+    row.set_nnz(nz);
+}
+
+void Basis::TableauRowSparseParallel(const IndexedVector& btran,
+                                     IndexedVector& row, bool ignore_fixed,
+                                     Int nthreads) {
+    // The columns are split into nthreads contiguous ranges. Each task runs
+    // the serial loop over all btran entries in the same order, restricted to
+    // its column range (the rows of AIt are sorted by column index), so every
+    // row[j] is accumulated by the same operations in the same order as the
+    // serial loop. Each task records its new pattern entries with the btran
+    // position k of their first touch; the serial pattern order is "by k, then
+    // by column index", which the merge below reproduces.
+    const Int m = model_.rows();
+    const Int n = model_.cols();
+    const SparseMatrix& AIt = model_.AIt();
+    const Int* Ati = AIt.rowidx();
+    const double* Atx = AIt.values();
+    const Int* bi = btran.pattern();
+    const Int bnz = btran.nnz();
+    const Int nchunks = nthreads;
+    if ((Int)par_row_k_.size() < nchunks) {
+        par_row_k_.resize(nchunks);
+        par_row_j_.resize(nchunks);
+    }
+    row.set_to_zero();
+    Int* map2basis = map2basis_.data();
+    double* rowx = row.elements();
+
+    auto chunk = [&](Int c) {
+        const Int jlo = (Int)((int64_t)(n+m) * c / nchunks);
+        const Int jhi = (Int)((int64_t)(n+m) * (c+1) / nchunks);
+        std::vector<Int>& ks = par_row_k_[c];
+        std::vector<Int>& js = par_row_j_[c];
+        ks.clear();
+        js.clear();
+        for (Int k = 0; k < bnz; k++) {
             Int i = bi[k];
             double temp = btran[i];
             Int begin = AIt.begin(i);
             Int end = AIt.end(i);
-            for (Int p = begin; p < end; p++) {
+            Int p = begin;
+            if (c > 0)
+                p = std::lower_bound(Ati+begin, Ati+end, jlo) - Ati;
+            for (; p < end; p++) {
                 Int j = Ati[p];
-                if (map2basis_[j] == -1 || (map2basis_[j] == -2 && !ignore_fixed))
+                if (j >= jhi)
+                    break;
+                if (map2basis[j] == -1 || (map2basis[j] == -2 && !ignore_fixed))
                 {
-                    map2basis_[j] -= 2; // mark column
-                    row_pattern[nz++] = j;
+                    map2basis[j] -= 2; // mark column
+                    ks.push_back(k);
+                    js.push_back(j);
                 }
-                if (map2basis_[j] < -2) // marked column
-                    row[j] += temp * Atx[p];
+                if (map2basis[j] < -2) // marked column
+                    rowx[j] += temp * Atx[p];
             }
         }
-        for (Int k = 0; k < nz; k++) // reset marked
-            map2basis_[row_pattern[k]] += 2;
-        row.set_nnz(nz);
-    } else {
-        // dense vector * sparse matrix: accesses A columnwise
-        const SparseMatrix& AI = model_.AI();
-        const Int* Ai = AI.rowidx();
-        const double* Ax = AI.values();
-        for (Int j = 0; j < n+m; j++) {
+    };
+    highs::parallel::for_each(0, nchunks, [&](HighsInt c0, HighsInt c1) {
+        for (HighsInt c = c0; c < c1; c++)
+            chunk(c);
+    });
+
+    // Pattern in serial order: by first-touch k, ties by chunk (= column).
+    par_row_start_.assign(bnz+1, 0);
+    Int* start = par_row_start_.data();
+    for (Int c = 0; c < nchunks; c++)
+        for (Int k : par_row_k_[c])
+            start[k+1]++;
+    for (Int k = 0; k < bnz; k++)
+        start[k+1] += start[k];
+    Int* row_pattern = row.pattern();
+    for (Int c = 0; c < nchunks; c++) {
+        const std::vector<Int>& ks = par_row_k_[c];
+        const std::vector<Int>& js = par_row_j_[c];
+        for (size_t e = 0; e < ks.size(); e++)
+            row_pattern[start[ks[e]]++] = js[e];
+    }
+    const Int nz = start[bnz];
+    for (Int k = 0; k < nz; k++) // reset marked
+        map2basis[row_pattern[k]] += 2;
+    row.set_nnz(nz);
+}
+
+void Basis::TableauRowDenseProduct(const IndexedVector& btran,
+                                   IndexedVector& row, bool ignore_fixed,
+                                   Int nthreads) {
+    // dense vector * sparse matrix: accesses A columnwise
+    const Int m = model_.rows();
+    const Int n = model_.cols();
+    const SparseMatrix& AI = model_.AI();
+    const Int* Ai = AI.rowidx();
+    const double* Ax = AI.values();
+    const Int* map2basis = map2basis_.data();
+    double* rowx = row.elements();
+    auto product = [&](Int jbegin, Int jend) {
+        for (Int j = jbegin; j < jend; j++) {
             double result = 0.0;
-            if (map2basis_[j] == -1 || (map2basis_[j] == -2 && !ignore_fixed)) {
+            if (map2basis[j] == -1 || (map2basis[j] == -2 && !ignore_fixed)) {
                 Int begin = AI.begin(j);
                 Int end = AI.end(j);
                 for (Int p = begin; p < end; p++)
                     result += Ax[p] * btran[Ai[p]];
             }
-            row[j] = result;
+            rowx[j] = result;
         }
-        row.InvalidatePattern();
+    };
+    if (nthreads <= 1) {
+        product(0, n+m);
+        return;
     }
+    const Int nblocks = (n+m + kParRowDenseBlock-1) / kParRowDenseBlock;
+    highs::parallel::for_each(0, nblocks, [&](HighsInt b0, HighsInt b1) {
+        product(b0 * kParRowDenseBlock,
+                std::min<Int>(n+m, b1 * kParRowDenseBlock));
+    });
 }
 
 Int Basis::ExchangeIfStable(Int jb, Int jn, double tableau_entry, int sys,
