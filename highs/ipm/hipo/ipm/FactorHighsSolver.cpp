@@ -1,5 +1,6 @@
 #include "FactorHighsSolver.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -148,8 +149,10 @@ Int FactorHighsSolver::borderOrdering(const std::vector<Int>& rows,
   return 0;
 }
 
-Int FactorHighsSolver::analyseAS(Symbolic& S,
-                                 const std::function<void(Int)>& on_done) {
+Int FactorHighsSolver::analyseAS(
+    Symbolic& S, const std::function<void(Int)>& on_done,
+    std::string* ordering_out,
+    const std::function<void(const std::string&, Symbolic&)>& on_first) {
   // Perform analyse phase of augmented system and return symbolic factorisation
   // in object S and the status. on_done(status), if given, is called as soon as
   // S is final (see chooseOrdering).
@@ -169,7 +172,8 @@ Int FactorHighsSolver::analyseAS(Symbolic& S,
 
   Clock clock;
   Int status = chooseOrdering(kkt_.rowsAS, kkt_.ptrAS, pivot_signs, S,
-                              ordering_AS_, "AS", on_done);
+                              ordering_out ? *ordering_out : ordering_AS_, "AS",
+                              on_done, on_first);
   info_.times[kAnalyseTime_AS] += clock.stop();
 
   return status;
@@ -384,10 +388,37 @@ void FactorHighsSolver::runAnalyseAS(NlaChoice& c) {
     c.failure_AS = true;
     logger_.printInfo("AS skipped\n");
     c.AS_done.store(true, std::memory_order_release);
+    c.notify();
   } else {
     Int AS_status = kkt_.buildASstructure();
     if (AS_status)
       finishAS(c, AS_status);
+    else if (c.spec_ordering_enabled)
+      analyseAS(
+          c.symb_AS, [this, &c](Int status) { finishAS(c, status); },
+          &c.ordering_AS_final,
+          [this, &c](const std::string& name, Symbolic& S) {
+            // Memory guard (see kSpecOrderingMemoryRatio): what the other
+            // orderings still hold (the full pattern, their workspace and
+            // symbolic, about the size of this one) comes on top of the
+            // IPM's peak, which grows with the factor.
+            const double pattern_bytes =
+                2.0 * kkt_.rowsAS.size() * sizeof(Int);
+            const double ratio = (pattern_bytes + S.memory()) /
+                                 std::max(1.0, S.storage());
+            if (ratio > kSpecOrderingMemoryRatio) {
+              logger_.printInfo(
+                  "No speculative ordering start: analyse memory / factor "
+                  "storage %.2f > %.2f\n",
+                  ratio, kSpecOrderingMemoryRatio);
+              return;
+            }
+            // the symbolic is moved: its statistics stay for the choice
+            c.symb_spec = std::move(S);
+            c.ordering_spec = name;
+            c.spec_ready.store(true, std::memory_order_release);
+            c.notify();
+          });
     else
       analyseAS(c.symb_AS, [this, &c](Int status) { finishAS(c, status); });
   }
@@ -406,6 +437,7 @@ void FactorHighsSolver::finishAS(NlaChoice& c, Int AS_status) {
   if (c.failure_AS || NE_nz_limit > kHighsIInf) NE_nz_limit = kHighsIInf;
   kkt_.NE_nz_limit.store(NE_nz_limit, std::memory_order_relaxed);
   c.AS_done.store(true, std::memory_order_release);
+  c.notify();
 }
 
 void FactorHighsSolver::claimAndRunAS(NlaChoice& c) {
@@ -415,6 +447,7 @@ void FactorHighsSolver::claimAndRunAS(NlaChoice& c) {
   // sure. So the waits below must not spin on a task nobody has started:
   // if no worker has claimed AS analyse by then, this thread runs it.
   if (c.AS_claimed.exchange(true, std::memory_order_acq_rel)) return;
+  c.notify();
   runAnalyseAS(c);
 }
 
@@ -457,9 +490,44 @@ Int FactorHighsSolver::chooseNla() {
   // discarded, so that the outcome is the same as waiting for NE analyse.
   if (options_.getParallel(ParallelTechnique::kAnalyse)) {
     AS_first_nz_.store(-1, std::memory_order_relaxed);
+    // Speculative ordering start: AS only (NE not possible or skipped,
+    // so it never stacks with the speculative start on AS above), ordering
+    // choice among several, more than one thread.
+    c.spec_ordering_enabled = (!c.NE_possible || c.skip_NE) && !c.skip_AS &&
+                              options_.ordering == kHighsChooseString &&
+                              highs::parallel::num_threads() > 1;
     c.tg.reset(new highs::parallel::TaskGroup);
     c.tg->spawn([this, &c]() { claimAndRunAS(c); });
     runStructureNE(c);
+    if (c.spec_ordering_enabled && c.failure_NE) {
+      // AS analyse must run on a worker for this thread to return early; if
+      // no worker claims it within a second, run it here (no overlap).
+      {
+        std::unique_lock<std::mutex> lk(c.mtx);
+        c.cv.wait_for(lk, std::chrono::seconds(1), [&c]() {
+          return c.AS_claimed.load(std::memory_order_acquire);
+        });
+      }
+      claimAndRunAS(c);
+      {
+        std::unique_lock<std::mutex> lk(c.mtx);
+        c.cv.wait(lk, [&c]() {
+          return c.AS_done.load(std::memory_order_acquire) ||
+                 c.spec_ready.load(std::memory_order_acquire);
+        });
+      }
+      if (!c.AS_done.load(std::memory_order_acquire)) {
+        c.spec_ordering = true;
+        c.pending = true;
+        kkt_.S = std::move(c.symb_spec);
+        ordering_AS_ = c.ordering_spec;
+        options_.nla = kHipoAugmentedString;
+        logger_.printInfo(
+            "Starting on AS %s while the other orderings run\n",
+            c.ordering_spec.c_str());
+        return kOk;
+      }
+    }
     bool NE_spawned = false;
     if (!c.failure_NE) {
       claimAndRunAS(c);
@@ -518,6 +586,14 @@ Int FactorHighsSolver::chooseNla() {
 
     c.tg->taskWait();
     discardInterruptedNE(c, kkt_, logger_);
+    if (c.spec_ordering_enabled) {
+      ordering_AS_ = c.ordering_AS_final;
+      // AS analyse finished before the speculative start: the chosen symbolic
+      // may have been moved out for it
+      if (c.spec_ready.load(std::memory_order_acquire) &&
+          c.ordering_AS_final == c.ordering_spec)
+        c.symb_AS = std::move(c.symb_spec);
+    }
   } else {
     runAnalyseAS(c);
     runStructureNE(c);
@@ -555,6 +631,23 @@ bool FactorHighsSolver::resolveNla() {
   // AS was analysed successfully, so the fallbacks of chooseNla do not apply
   kkt_.hide_NE = false;
   decideNla();
+
+  if (c.spec_ordering) {
+    logger_.printInfo(
+        "Speculative ordering: started on %s, chosen %s, wait at resolve %.2f "
+        "s\n",
+        c.ordering_spec.c_str(), c.ordering_AS_final.c_str(), wait);
+    // The factor depends only on the symbolic: on the chosen ordering, the
+    // iterates are those of a solve that waited for the choice. Otherwise
+    // start again from scratch on the chosen symbolic (in c.symb_AS).
+    if (c.ordering_AS_final != c.ordering_spec &&
+        options_.nla == kHipoAugmentedString) {
+      logger_.printInfo("Ordering %s preferred: restarting on it\n",
+                        c.ordering_AS_final.c_str());
+      c.restart_ordering = true;
+      return true;
+    }
+  }
 
   if (c.restart_NE) {
     logger_.printInfo("NE preferred: restarting on NE\n");
@@ -659,7 +752,7 @@ Int FactorHighsSolver::decideNla() {
       if (!c.pending) kkt_.S = std::move(symb_AS);
       kkt_.freeNEmemory();
     } else if (c.pending) {
-      // the solve restarts on NE (Solver::restartOnNE)
+      // the solve restarts on NE (Solver::restartFresh)
       c.restart_NE = true;
     } else {
       kkt_.S = std::move(symb_NE);
@@ -675,7 +768,10 @@ Int FactorHighsSolver::chooseOrdering(const std::vector<Int>& rows,
                                       const std::vector<Int>& signs,
                                       Symbolic& S, std::string& ordering,
                                       const std::string& nla,
-                                      const std::function<void(Int)>& on_done) {
+                                      const std::function<void(Int)>& on_done,
+                                      const std::function<void(
+                                          const std::string&, Symbolic&)>&
+                                          on_first) {
   // Run analyse phase.
   // - If ordering is "amd", "metis", "rcm" run only the ordering requested.
   // - If ordering is "choose", run "amd", "metis", and choose the best.
@@ -742,6 +838,9 @@ Int FactorHighsSolver::chooseOrdering(const std::vector<Int>& rows,
         FH_.analyse(symb_amd_def, ptr.size() - 1, rows.size(), rows.data(),
                     ptr.data(), signs.data(), perm_amd_def.data());
   };
+
+  // time since the start of chooseOrdering, for the log
+  Clock choose_clock;
 
   auto run_ordering_and_analyse = [&](Int i) {
     Int amd_status = 0;
@@ -999,8 +1098,115 @@ Int FactorHighsSolver::chooseOrdering(const std::vector<Int>& rows,
     result = num_success > 0 ? kOk : kErrorAnalyse;
     if (on_done) on_done(result);
   };
+  // Speculative start (on_first): once, as soon as an ordering has finished
+  // while others still run, the ordering that finish() would choose among the
+  // finished ones, if it may still be chosen: the same rules on the finished
+  // orderings only (border ordering clearly cheaper than the others and not
+  // up-looking; flops tie band, then largest supernodes). AMD is not a
+  // candidate (see below), nor is a factor the up-looking factorisation would
+  // take (the choice is made before it starts anyway).
+  std::vector<HighsBool> ordering_done(k, false);
+  bool first_fired = false;
+  std::mutex first_mutex;
+  auto provisional_choice = [&]() -> Int {
+    const bool multifrontal_forced =
+        options_.factor == kHipoFactorMultifrontal;
+    const bool uplooking_forced = options_.factor == kHipoFactorUplooking;
+    auto uplooking = [&](Int i) {
+      return !multifrontal_forced &&
+             (uplooking_forced ||
+              upLookingPreferred(symbolics[i].flops(),
+                                 (double)symbolics[i].nz(),
+                                 symbolics[i].spops(), (double)n));
+    };
+    std::vector<HighsBool> ok(k, false);
+    for (Int i = 0; i < k; ++i) ok[i] = ordering_done[i] && !failure[i];
+    for (Int i = 0; i < k; ++i) {
+      if (!ok[i] || orderings_to_try[i] != kMetisBorderString) continue;
+      double best_other = kHighsInf;
+      bool others_known = true;
+      for (Int j = 0; j < k; ++j) {
+        if (j != i && ok[j])
+          best_other = std::min(best_other, symbolics[j].flops());
+        // usually close to plain METIS, which finishes at about the same time
+        if (j != i && !ordering_done[j] &&
+            orderings_to_try[j] != kHipoAmdString)
+          others_known = false;
+      }
+      if (!others_known || uplooking(i) ||
+          (best_other < kHighsInf &&
+                           kOrderingFlopsThresh * symbolics[i].flops() >=
+                               best_other))
+        ok[i] = false;
+    }
+    double best_flops = kHighsInf;
+    for (Int i = 0; i < k; ++i)
+      if (ok[i]) best_flops = std::min(best_flops, symbolics[i].flops());
+    double best_sn_size = 0.0;
+    Int chosen = -1;
+    for (Int i = 0; i < k; ++i) {
+      if (!ok[i] || symbolics[i].flops() > kOrderingFlopsThresh * best_flops)
+        continue;
+      const double sn_avg_size =
+          static_cast<double>(symbolics[i].size()) / symbolics[i].sn();
+      if (sn_avg_size > best_sn_size) {
+        best_sn_size = sn_avg_size;
+        chosen = i;
+      }
+    }
+    if (chosen < 0 || uplooking(chosen)) return -1;
+    // Not AMD while another ordering runs: AMD is the cheap ordering to
+    // compute, so when it finishes first the others usually follow within a
+    // short window and, on large models, usually find a much smaller factor
+    // (a restart, with the IPM on the larger factor slowing them down). When
+    // nested dissection finishes first, AMD is the slow one and the window
+    // long.
+    if (orderings_to_try[chosen] == kHipoAmdString) return -1;
+    return chosen;
+  };
   auto run_one = [&](Int i) {
     run_ordering_and_analyse(i);
+    if (on_first && n > 0) {
+      std::lock_guard<std::mutex> lk(first_mutex);
+      ordering_done[i] = true;
+      if (!first_fired && remaining.load(std::memory_order_acquire) > 1) {
+        const Int w = provisional_choice();
+        if (w >= 0) {
+          first_fired = true;
+          logger_.printInfo("%s for %s ready at %.2f s: speculative start\n",
+                            orderings_to_try[w].c_str(), nla.c_str(),
+                            choose_clock.stop());
+          on_first(orderings_to_try[w], symbolics[w]);
+        }
+      }
+      // While others still run, free the arrays of finished orderings that
+      // can no longer be chosen (their statistics stay for the choice): a
+      // standard ordering above the flops tie band of another finished one
+      // (AMD screened with the lower dense threshold is no reference, as
+      // finish() may run it again), or a border ordering not clearly cheaper.
+      if (first_fired && remaining.load(std::memory_order_acquire) > 1) {
+        auto screened_amd = [&](Int j) {
+          return orderings_to_try[j] == kHipoAmdString && amd_low_rows > 0;
+        };
+        double best_std = kHighsInf;
+        for (Int j = 0; j < k; ++j)
+          if (ordering_done[j] && !failure[j] && !screened_amd(j) &&
+              orderings_to_try[j] != kMetisBorderString)
+            best_std = std::min(best_std, symbolics[j].flops());
+        for (Int j = 0; j < k; ++j) {
+          if (!ordering_done[j] || failure[j] || screened_amd(j)) continue;
+          const double fj = symbolics[j].flops();
+          const bool lost = orderings_to_try[j] == kMetisBorderString
+                                ? kOrderingFlopsThresh * fj >= best_std
+                                : fj > kOrderingFlopsThresh * best_std;
+          if (lost && symbolics[j].memory() > 0.0) {
+            Symbolic released = std::move(symbolics[j]);
+            logger_.printInfo("%s for %s cannot be chosen: symbolic freed\n",
+                              orderings_to_try[j].c_str(), nla.c_str());
+          }
+        }
+      }
+    }
     if (remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) finish();
   };
 
@@ -1047,7 +1253,18 @@ Int FactorHighsSolver::setNla() {
     log_stream << textline("Newton system:") << "NE requested\n";
 
   } else if (options_.nla == kHighsChooseString) {
-    if (adopted_) {
+    if (adopted_ && adopted_->restart_ordering) {
+      // another AS ordering chosen after a speculative start on AS: already
+      // analysed
+      kkt_.S = std::move(adopted_->symb_AS);
+      ordering_AS_ = adopted_->ordering_AS_final;
+      options_.nla = kHipoAugmentedString;
+      kkt_.freeNEmemory();
+      adopted_.reset();
+      log_stream << textline("Newton system:")
+                 << "AS preferred (restarted on ordering " << ordering_AS_
+                 << ")\n";
+    } else if (adopted_) {
       // NE chosen after a speculative start on AS: already analysed
       kkt_.S = std::move(adopted_->symb_NE);
       ordering_NE_ = adopted_->ordering_NE;

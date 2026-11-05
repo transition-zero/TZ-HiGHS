@@ -190,6 +190,8 @@ class Symbolic {
   }
   double solveTreeSpeedup() const;
   double storage() const;
+  // bytes held by the symbolic factorisation itself (its arrays)
+  double memory() const;
   const std::vector<Int64>& ptr() const;
   const std::vector<Int>& iperm() const;
   const std::vector<Int>& snParent() const;

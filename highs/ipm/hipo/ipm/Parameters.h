@@ -223,6 +223,14 @@ const Int kNlaSpeculativeMaxIter = 25;
 // sets the peak already and the overlap mostly fits under it.
 const double kNlaSpeculativeNzRatio = 0.5;
 
+// Speculative ordering start (AS only): the IPM starts on the ordering that
+// would be chosen among those finished while the others still run, only if
+// the memory that analyse still holds (full pattern, plus the symbolic of an
+// unfinished ordering, estimated by that of the speculative one) is at most
+// this fraction of the speculative factor's storage, which the IPM's peak
+// grows with: otherwise the overlap adds too much to the peak.
+const double kSpecOrderingMemoryRatio = 1.0;
+
 // dual polish after convergence: number of polish calls, solves with the
 // polish factorisation per call, and refinement steps per solve
 const Int kMaxDualPolish = 1;

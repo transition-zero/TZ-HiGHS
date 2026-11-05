@@ -185,14 +185,15 @@ void Solver::doSolve() {
 
 void Solver::runIpm() {
   // After a speculative start on AS (FactorHighsSolver::chooseNla), the
-  // choice of Newton system is made as soon as NE analyse has finished, at the
-  // latest at iteration kNlaSpeculativeMaxIter or when the ipm stops. If it
-  // picks NE, the ipm restarts from scratch on NE.
+  // choice of Newton system (or of AS ordering) is made as soon as NE analyse
+  // (or the other AS orderings) has finished, at the latest at iteration
+  // kNlaSpeculativeMaxIter or when the ipm stops. If it picks NE (or another
+  // ordering), the ipm restarts from scratch on it.
   for (;;) {
     nla_restart_ = false;
     if (initialise()) {
       if (nla_restart_ || (pendingNla() && settleNla())) {
-        restartOnNE();
+        restartFresh();
         continue;
       }
       return;
@@ -219,7 +220,7 @@ void Solver::runIpm() {
     }
     if (!restart && pendingNla()) restart = settleNla();
     if (!restart) break;
-    restartOnNE();
+    restartFresh();
   }
   guard_cols_.clear();
   for (Int k = 0; k < kMaxDualPolish && !info_.error; ++k)
@@ -2294,11 +2295,15 @@ bool Solver::settleNla() {
   return restart;
 }
 
-void Solver::restartOnNE() {
-  // Start the ipm again from scratch, on NE, as if NE had been chosen before
-  // the first iteration: drop everything the iterations on AS changed.
+void Solver::restartFresh() {
+  // Start the ipm again from scratch, on NE or on another AS ordering, as if
+  // it had been chosen before the first iteration: drop everything the
+  // iterations on the speculative AS factor changed.
   nla_adopt_ = static_cast<FactorHighsSolver*>(LS_.get())->takeNla();
-  model_.restoreBoundsState(nla_bounds_);
+  const bool on_AS = nla_adopt_ && nla_adopt_->restart_ordering;
+  // Nothing saved when the switch to the up-looking solver settled the
+  // choice inside initialiseLinearSolver: the bounds have not moved yet.
+  if (!nla_bounds_.lower.empty()) model_.restoreBoundsState(nla_bounds_);
   nla_bounds_ = Model::BoundsState{};
 
   const double t_analyse = info_.times[kAnalyseTime];
@@ -2323,10 +2328,11 @@ void Solver::restartOnNE() {
   it_.reset(new Iterate(model_, info_, regul_));
 
   kkt_->S = Symbolic{};
-  kkt_->freeASmemory();
+  if (!on_AS) kkt_->freeASmemory();
   kkt_->hide_NE = false;
 
-  logger_.print("Restarting the ipm on NE\n");
+  logger_.print(on_AS ? "Restarting the ipm on the chosen AS ordering\n"
+                      : "Restarting the ipm on NE\n");
 }
 
 bool Solver::retryWithLargerReg(bool frozen) {

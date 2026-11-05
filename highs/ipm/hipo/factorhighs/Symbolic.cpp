@@ -47,6 +47,26 @@ Int64 Symbolic::cliqueSize(Int sn) const {
 Int64 Symbolic::maxStackSize() const { return max_stack_size_; }
 Int Symbolic::largestFront() const { return largest_front_; }
 double Symbolic::storage() const { return serial_storage_; }
+template <typename T>
+static double vectorBytes(const std::vector<T>& v) {
+  return static_cast<double>(v.capacity() * sizeof(T));
+}
+template <typename T>
+static double vectorBytes(const std::vector<std::vector<T>>& vv) {
+  double b = static_cast<double>(vv.capacity() * sizeof(std::vector<T>));
+  for (const std::vector<T>& v : vv) b += vectorBytes(v);
+  return b;
+}
+double Symbolic::memory() const {
+  return vectorBytes(iperm_) + vectorBytes(rows_) + vectorBytes(ptr_) +
+         vectorBytes(sn_parent_) + vectorBytes(sn_start_) +
+         vectorBytes(relind_cols_) + vectorBytes(relind_clique_) +
+         vectorBytes(consecutive_sums_) + vectorBytes(pivot_sign_) +
+         vectorBytes(clique_block_start_) + vectorBytes(stack_subtrees_) +
+         vectorBytes(subtree_ops_) + vectorBytes(first_desc_) +
+         vectorBytes(first_child_) + vectorBytes(next_child_) +
+         vectorBytes(first_child_reverse_) + vectorBytes(next_child_reverse_);
+}
 Int Symbolic::depth() const { return tree_depth_; }
 Int Symbolic::firstDesc(Int sn) const { return first_desc_[sn]; }
 Int64 Symbolic::stackSubtree(Int sn) const { return stack_subtrees_[sn]; }

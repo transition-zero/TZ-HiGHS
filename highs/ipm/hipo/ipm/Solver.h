@@ -415,7 +415,7 @@ class Solver {
   // speculative start on AS (FactorHighsSolver::chooseNla)
   FactorHighsSolver* pendingNla() const;
   bool settleNla();
-  void restartOnNE();
+  void restartFresh();
   bool canSwitchToMultifrontal() const;
   bool retryWithLargerReg(bool frozen = false);
   void resetToBestBeforeRetry();

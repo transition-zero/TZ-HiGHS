@@ -3,8 +3,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 
 #include "Info.h"
@@ -42,6 +44,26 @@ struct NlaChoice {
   // choice made after a speculative start: NE, to restart on
   bool restart_NE = false;
   std::string ordering_NE;
+  // Speculative ordering (AS only, NE skipped or impossible): the IPM starts
+  // on the ordering that would win among those finished while the other AS
+  // orderings finish; resolveNla() then compares it with the final choice and
+  // restarts the IPM on that choice if they differ.
+  bool spec_ordering_enabled = false;
+  bool spec_ordering = false;
+  std::atomic<bool> spec_ready{false};
+  Symbolic symb_spec{};
+  std::string ordering_spec;
+  std::string ordering_AS_final = "none";
+  // choice made after a speculative ordering start differs: restart on it
+  bool restart_ordering = false;
+  // the thread that runs chooseNla blocks on cv until AS analyse is claimed,
+  // the speculative symbolic is ready or AS analyse is done
+  std::mutex mtx;
+  std::condition_variable cv;
+  void notify() {
+    { std::lock_guard<std::mutex> lk(mtx); }
+    cv.notify_all();
+  }
   // AS and NE analyse tasks, with parallel analyse only
   std::unique_ptr<highs::parallel::TaskGroup> tg;
 };
@@ -84,8 +106,14 @@ class FactorHighsSolver : public LinearSolver {
   Int chooseOrdering(const std::vector<Int>& rows, const std::vector<Int>& ptr,
                      const std::vector<Int>& signs, Symbolic& S,
                      std::string& ordering, const std::string& nla,
-                     const std::function<void(Int)>& on_done = nullptr);
-  Int analyseAS(Symbolic& S, const std::function<void(Int)>& on_done = nullptr);
+                     const std::function<void(Int)>& on_done = nullptr,
+                     const std::function<void(const std::string&,
+                                              Symbolic&)>& on_first =
+                         nullptr);
+  Int analyseAS(Symbolic& S, const std::function<void(Int)>& on_done = nullptr,
+                std::string* ordering_out = nullptr,
+                const std::function<void(const std::string&, Symbolic&)>&
+                    on_first = nullptr);
   Int borderOrdering(const std::vector<Int>& rows, const std::vector<Int>& ptr,
                      Int* perm, Int& d) const;
   Int analyseNE(Symbolic& S);
@@ -108,11 +136,15 @@ class FactorHighsSolver : public LinearSolver {
   // been compared yet. nlaReady(): NE analyse has finished.
   bool nlaPending() const { return choice_ && choice_->pending; }
   bool nlaReady() const {
-    return choice_ && choice_->NE_done.load(std::memory_order_acquire);
+    if (!choice_) return false;
+    if (choice_->spec_ordering)
+      return choice_->AS_done.load(std::memory_order_acquire);
+    return choice_->NE_done.load(std::memory_order_acquire);
   }
-  // Wait for NE analyse and make the choice with the same rule as chooseNla.
-  // Returns true if NE is chosen: the solve must restart on NE (takeNla, then
-  // adoptNla on a new solver before its setup).
+  // Wait for NE analyse (or the other AS orderings) and make the choice with
+  // the same rule as chooseNla. Returns true if NE, or another AS ordering, is
+  // chosen: the solve must restart on it (takeNla, then adoptNla on a new
+  // solver before its setup).
   bool resolveNla();
   std::unique_ptr<NlaChoice> takeNla() { return std::move(choice_); }
   void adoptNla(std::unique_ptr<NlaChoice> c) { adopted_ = std::move(c); }
