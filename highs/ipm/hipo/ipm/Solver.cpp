@@ -134,6 +134,8 @@ void Solver::reset() {
   iter_ = 0;
   resetBreakdown();
   breakdown_retries_ = 0;
+  skip_ipm_handoff_ = false;
+  stagnation_accepted_ = false;
   alpha_primal_ = 0.0;
   alpha_dual_ = 0.0;
   sigma_ = 0.0;
@@ -322,6 +324,15 @@ isFailure Solver::initialise() {
 
   if (startingPoint()) return true;
 
+  if (!model_.qp()) {
+    start_x_ = it_->x;
+    start_xl_ = it_->xl;
+    start_xu_ = it_->xu;
+    start_y_ = it_->y;
+    start_zl_ = it_->zl;
+    start_zu_ = it_->zu;
+  }
+
   it_->residual1234();
   it_->computeMu();
   it_->indicators();
@@ -391,7 +402,7 @@ isFailure Solver::correctors() {
   return false;
 }
 
-isFailure Solver::prepareIpx() {
+isFailure Solver::prepareIpx(bool skip_ipm) {
   assert(!model_.qp());
 
   ipx::Parameters ipx_param;
@@ -417,6 +428,7 @@ isFailure Solver::prepareIpx() {
   // progress either, recover a basis by crossover from its final iterate, so
   // that simplex clean-up can start from it rather than from scratch.
   ipx_param.crossover_on_no_progress = 1;
+  ipx_param.ipm_skip_from_start = skip_ipm ? 1 : 0;
   ipx_lps_.SetParameters(ipx_param);
 
   ipx_lps_.SetCallback(control_.callback());
@@ -447,6 +459,25 @@ isFailure Solver::prepareIpxStartingPoint() {
   return false;
 }
 
+isFailure Solver::prepareIpxHipoStart() {
+  // load HiPO's starting point into IPX, leaving the iterate unchanged
+  if (start_x_.empty()) return true;
+  std::swap(it_->x, start_x_);
+  std::swap(it_->xl, start_xl_);
+  std::swap(it_->xu, start_xu_);
+  std::swap(it_->y, start_y_);
+  std::swap(it_->zl, start_zl_);
+  std::swap(it_->zu, start_zu_);
+  const isFailure failure = prepareIpxStartingPoint();
+  std::swap(it_->x, start_x_);
+  std::swap(it_->xl, start_xl_);
+  std::swap(it_->xu, start_xu_);
+  std::swap(it_->y, start_y_);
+  std::swap(it_->zl, start_zl_);
+  std::swap(it_->zu, start_zu_);
+  return failure;
+}
+
 void Solver::runIpx() {
   if (checkInterrupt()) return;
 
@@ -460,10 +491,40 @@ void Solver::runIpx() {
 }
 
 void Solver::refineWithIpx() {
-  if (prepareIpx()) return;
+  // After a stall with long steps the best iterate is (nearly) a fixed point
+  // of the Newton iteration: complementarity has converged while a residual
+  // that the regularisation absorbs stays (rows whose columns sit at their
+  // bounds, A Theta A^T << Rd: the direction moves y instead of x). IPX's IPM
+  // from that point takes zero steps until its own no-progress test stops
+  // it. Skip it: build IPX's starting basis at the point and cross over.
+  const bool skip_ipm = skip_ipm_handoff_;
+  if (prepareIpx(skip_ipm)) return;
   if (prepareIpxStartingPoint()) return;
   ipx_lps_.Solve();
   info_.ipx_info = ipx_lps_.GetInfo();
+
+  // Crossover from the starting basis did not produce a basis: run IPX's IPM
+  // from the same point as without the skip.
+  if (skip_ipm && info_.ipx_info.status_crossover != IPX_STATUS_optimal &&
+      info_.ipx_info.status_crossover != IPX_STATUS_imprecise) {
+    logger_.print("Crossover without IPX iterations failed: running IPX\n");
+    if (prepareIpx(false)) return;
+    if (prepareIpxStartingPoint()) return;
+    ipx_lps_.Solve();
+    info_.ipx_info = ipx_lps_.GetInfo();
+  } else if (!skip_ipm &&
+             info_.ipx_info.status_ipm == IPX_STATUS_failed &&
+             options_.crossover != kHighsOffString) {
+    // IPX's IPM failed from HiPO's iterate (after a breakdown the point can
+    // be too ill-conditioned for its first KKT solve): without a basis, the
+    // clean-up would be simplex from scratch. Cross over from the point
+    // instead, as after a stall.
+    logger_.print("IPX failed from HiPO's iterate: crossover from it\n");
+    if (prepareIpx(true)) return;
+    if (prepareIpxStartingPoint()) return;
+    ipx_lps_.Solve();
+    info_.ipx_info = ipx_lps_.GetInfo();
+  }
 
   // HiPO stopped without detecting infeasibility, so an infeasibility verdict
   // that IPX reaches from HiPO's (possibly poorly centred) iterate is not
@@ -486,6 +547,28 @@ void Solver::refineWithIpx() {
   if (info_.ipx_info.status_ipm == IPX_STATUS_no_progress &&
       info_.ipx_info.status_crossover == IPX_STATUS_failed)
     info_.ipx_info.status_crossover = IPX_STATUS_not_run;
+
+  // IPX's IPM made no progress from HiPO's stalled iterate and no basis was
+  // recovered from it: the point itself is the obstacle (IPX's own iterates
+  // stay where HiPO stopped). Solve again with IPX from HiPO's starting point
+  // before giving up with no progress.
+  if (info_.ipx_info.status_ipm == IPX_STATUS_no_progress &&
+      info_.ipx_info.status_crossover != IPX_STATUS_optimal &&
+      info_.ipx_info.status_crossover != IPX_STATUS_imprecise &&
+      !start_x_.empty()) {
+    logger_.print(
+        "IPX made no progress from HiPO's iterate: solving with IPX from "
+        "HiPO's starting point\n");
+    const ipxint warm_iter = info_.ipx_info.iter;
+    if (prepareIpx(false)) return;
+    if (prepareIpxHipoStart()) return;
+    ipx_lps_.Solve();
+    info_.ipx_info = ipx_lps_.GetInfo();
+    info_.ipx_info.iter += warm_iter;
+    if (info_.ipx_info.status_ipm == IPX_STATUS_no_progress &&
+        info_.ipx_info.status_crossover == IPX_STATUS_failed)
+      info_.ipx_info.status_crossover = IPX_STATUS_not_run;
+  }
 
   // Hipo status_1 is no progress. If ipx fails, leave current hipo status,
   // because no progress is better than failed status.
@@ -510,10 +593,29 @@ void Solver::refineWithIpx() {
 void Solver::crossoverWithIpx() {
   // at the moment this is almost identical to refineWithIpx, but in the
   // future it will use ipx_lps_.CrossoverFromStartingPoint
-  if (prepareIpx()) return;
+  //
+  // HiPO accepted a stagnated iterate (checkBadIter): IPX's IPM from that
+  // point cannot improve on it (HiPO has just stagnated there) and moves away
+  // from it before its own no-progress test stops it, so crossover would start
+  // from a worse point. Skip it: build IPX's starting basis at HiPO's point and
+  // cross over, as refineWithIpx does after a long-step stall.
+  const bool skip_ipm = stagnation_accepted_;
+  if (prepareIpx(skip_ipm)) return;
   if (prepareIpxStartingPoint()) return;
+
   ipx_lps_.Solve();
   info_.ipx_info = ipx_lps_.GetInfo();
+
+  // Crossover from the starting basis did not produce a basis: run IPX's IPM
+  // from the same point as without the skip.
+  if (skip_ipm && info_.ipx_info.status_crossover != IPX_STATUS_optimal &&
+      info_.ipx_info.status_crossover != IPX_STATUS_imprecise) {
+    logger_.print("Crossover without IPX iterations failed: running IPX\n");
+    if (prepareIpx(false)) return;
+    if (prepareIpxStartingPoint()) return;
+    ipx_lps_.Solve();
+    info_.ipx_info = ipx_lps_.GetInfo();
+  }
 
   // Hipo status_1 is optimal. If ipx fails, leave current hipo status,
   // because optimal without crossover is better than failed status.
@@ -1471,8 +1573,12 @@ shouldTerminate Solver::checkBadIter() {
   bool stagnation = iter_ > 0 ? checkStagnation() : false;
   const bool breakdown = iter_ > 0 && checkBreakdown();
   if (breakdown) stagnation = true;
-  if (!stagnation && noProgressAfterRetry()) stagnation = true;
-  if (iter_ > 0 && !stagnation && noProgressLongSteps()) stagnation = true;
+  const bool no_progress_after_retry =
+      !stagnation && noProgressAfterRetry();
+  if (no_progress_after_retry) stagnation = true;
+  const bool long_step_stall =
+      iter_ > 0 && !stagnation && noProgressLongSteps();
+  if (long_step_stall) stagnation = true;
 
   // Short steps alone do not stop the ipm while it is still converging at a
   // rate that reaches the tolerances soon (an IPX restart costs more).
@@ -1571,9 +1677,23 @@ shouldTerminate Solver::checkBadIter() {
                 "acceptable\n");
             logger_.print("=== Primal-dual feasible point found\n");
             setStatus1(kStatusOptimal);
+            stagnation_accepted_ = true;
           } else {
             setStatus1(kStatusNoProgress);
-            resetToBestBeforeRetry();
+            // A breakdown, or no progress after a retry, means kMaxBadIter
+            // iterations without progress: the iterate is frozen. If its
+            // best point is near-optimal, IPX's IPM from it is as stuck as
+            // HiPO (or fails on its first KKT solve): cross over from it
+            // directly, as after a long-step stall. Crossover only builds a
+            // basis from the point, so a point computed with the larger
+            // regularisation of a retry is kept: it is the closest one.
+            skip_ipm_handoff_ = long_step_stall;
+            if (!long_step_stall && (breakdown || no_progress_after_retry)) {
+              resetToBestIter(iter_);
+              skip_ipm_handoff_ = frozenNearOptimal();
+            }
+            if (!skip_ipm_handoff_ || long_step_stall)
+              resetToBestBeforeRetry();
           }
         }
 
@@ -1598,8 +1718,13 @@ shouldTerminate Solver::checkTermination() {
         logger_.print("=== Primal-dual feasible point found\n");
         setStatus1(kStatusOptimal);
       }
+      // Hand over only a point that IPX's start test accepts (else IPX runs
+      // IPM iterations of its own), and not before HiPO's own estimate says
+      // so: on its own, IPX's test can accept earlier iterates, from which
+      // crossover ends imprecise and the simplex clean-up is long.
       bool ready_for_crossover =
-          it_->infeasAfterDropping() < options_.crossover_tol;
+          it_->infeasAfterDropping() < options_.crossover_tol &&
+          ipxStartDropResidual() < options_.crossover_tol;
       if (ready_for_crossover) {
         logger_.print("=== Ready for crossover\n");
         terminate = true;
@@ -1904,6 +2029,24 @@ bool Solver::noProgressLongSteps() const {
   return true;
 }
 
+bool Solver::frozenNearOptimal() const {
+  // The point handed to IPX after a frozen end game is near-optimal if it is
+  // primal and dual feasible and its gap is within kFrozenHandoffGapMult
+  // times the acceptance guard's gap limit (kAcceptGapMult * optimality_tol):
+  // only the gap is missing, which crossover closes. A main-phase freeze
+  // (gap orders of magnitude above) still runs IPX's IPM.
+  const bool near_optimal =
+      it_->pinf <= options_.feasibility_tol &&
+      it_->dinf <= options_.feasibility_tol &&
+      it_->pdgap <=
+          kFrozenHandoffGapMult * kAcceptGapMult * options_.optimality_tol;
+  if (near_optimal) {
+    logger_.print(
+        "Frozen near-optimal iterate: crossover without IPX iterations\n");
+  }
+  return near_optimal;
+}
+
 bool Solver::canSwitchToMultifrontal() const {
   return LS_->type() == kUpLookingType && options_.factor == kHighsChooseString;
 }
@@ -2153,6 +2296,19 @@ bool Solver::statusNeedsRefinement() const {
 bool Solver::refinementIsOn() const {
   return options_.refine_with_ipx && !model_.qp();
 }
+double Solver::ipxStartDropResidual() const {
+  // HiPO hands IPX the point of getInteriorSolution (slack-multiplier
+  // mapping), and IPX goes straight to crossover only if its own start test
+  // accepts it. Evaluate that test on the same point, rather than HiPO's
+  // dropping estimate in HiPO's scaling.
+  std::vector<double> x, xl, xu, slack, y, zl, zu;
+  getInteriorSolution(x, xl, xu, slack, y, zl, zu, false);
+  double pres, dres;
+  const double value =
+      model_.ipxStartDropResidual(x, xl, xu, slack, y, zl, zu, &pres, &dres);
+  return value;
+}
+
 bool Solver::crossoverIsOn() const {
   return options_.crossover == kHighsOnString && !model_.qp();
 }

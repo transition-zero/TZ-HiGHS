@@ -79,6 +79,8 @@ public:
     ipxint run_crossover() const { return parameters_.run_crossover; }
     ipxint crossover_on_no_progress() const {
         return parameters_.crossover_on_no_progress; }
+    ipxint ipm_skip_from_start() const {
+        return parameters_.ipm_skip_from_start; }
     double start_crossover_tol() const { return parameters_.start_crossover_tol; }
     double pfeasibility_tol() const { return parameters_.pfeasibility_tol; }
     double dfeasibility_tol() const { return parameters_.dfeasibility_tol; }

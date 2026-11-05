@@ -67,6 +67,12 @@ struct ipx_parameters {
        from a HiPO iterate, so that a stalled solve still yields a basis) */
     ipxint crossover_on_no_progress;
 
+    /* Skip the IPM when starting from a user point: build the starting basis
+       at that point and stop with status no_progress (set when IPX continues
+       from a HiPO iterate at which HiPO stalled with long steps, so that an
+       IPM from it cannot move either; crossover then starts from it) */
+    ipxint ipm_skip_from_start;
+
     /* HiGHS logging parameters */
     bool highs_logging;
     bool timeless_log;

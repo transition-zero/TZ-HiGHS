@@ -60,6 +60,20 @@ class Solver {
   // number of breakdown retries with larger regularisation
   Int breakdown_retries_{};
 
+  // the ipm stopped because of a stall with long steps (noProgressLongSteps),
+  // or froze near-optimal (frozenNearOptimal), and hands its best iterate to
+  // IPX for crossover without IPX iterations
+  bool skip_ipm_handoff_{};
+
+  // the ipm stagnated and accepted its iterate (checkBadIter); with crossover
+  // on, crossoverWithIpx crosses over from it without running IPX's IPM
+  bool stagnation_accepted_{};
+
+  // HiPO's starting point (iteration 0): IPX restarts from it when its IPM
+  // makes no progress from HiPO's stalled iterate (refineWithIpx)
+  std::vector<double> start_x_, start_xl_, start_xu_, start_y_, start_zl_,
+      start_zu_;
+
   // pinf, dinf, gap of the iterations since the start or the last switch of
   // linear solver, and whether short-step stagnation was postponed
   std::vector<std::array<double, 3>> progress_hist_;
@@ -139,8 +153,9 @@ class Solver {
   // ===================================================================================
   // Interface with IPX
   // ===================================================================================
-  isFailure prepareIpx();
+  isFailure prepareIpx(bool skip_ipm = false);
   isFailure prepareIpxStartingPoint();
+  isFailure prepareIpxHipoStart();
   void runIpx();
   void refineWithIpx();
   void crossoverWithIpx();
@@ -340,6 +355,7 @@ class Solver {
   bool statusAllowsCrossover() const;
   bool refinementIsOn() const;
   bool crossoverIsOn() const;
+  double ipxStartDropResidual() const;
   bool errorOrInterrupt() const;
 
   void setStatus1(Status status);
@@ -368,6 +384,7 @@ class Solver {
   void resetToBestBeforeRetry();
   bool noProgressAfterRetry() const;
   bool noProgressLongSteps() const;
+  bool frozenNearOptimal() const;
   isSuccess switchToMultifrontal();
 
   void chooseAllowedParallelism(const HighsOptions& highs_options);

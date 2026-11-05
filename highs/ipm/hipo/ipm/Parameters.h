@@ -29,6 +29,10 @@ const Int kMaxBreakdownRetries = 2;
 // HiGHS's relaxed KKT acceptance allows); otherwise it is handed to IPX
 const double kAcceptRowResMult = 10.0;
 const double kAcceptGapMult = 500.0;
+// A frozen end-game iterate (breakdown, or no progress after a retry) that
+// is feasible and within kFrozenHandoffGapMult times that gap limit is
+// handed to IPX for crossover without IPX iterations
+const double kFrozenHandoffGapMult = 10.0;
 
 // Primal infeasibility verdict (dual objective diverging): y is accepted as a
 // Farkas certificate only if, with the artificial bounds of free variables

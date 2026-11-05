@@ -519,6 +519,17 @@ void HPresolve::chooseRules() {
       // HPresolve::detectParallelRowsAndCols
       ruleOffForPostsolve("basis", kPresolveRuleSparsify);
     }
+    if (!may_require_dual_postsolve_ && options->solver == kHipoString &&
+        options->run_crossover == kHighsOnString) {
+      // HiPO with run_crossover=on only needs basis postsolve, so
+      // these rules are safe, but keeping them gives HiPO a different
+      // reduced LP from run_crossover=choose, on which it can stall.
+      // Give HiPO the same reduced LP as under choose: crossover (or
+      // simplex) then yields a basis for postsolve as before
+      allow_rule_[kPresolveRuleWeaklyDominatedCol] = false;
+      allow_rule_[kPresolveRuleDualFixing] = false;
+      allow_rule_[kPresolveRuleZeroCostSingleton] = false;
+    }
     if (may_require_dual_postsolve_ || may_require_basis_postsolve_) {
       // Cannot use dominated column rule for either dual or basis
       // postsolve (see issue-3342)

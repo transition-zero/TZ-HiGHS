@@ -64,6 +64,16 @@ class Model {
 
   bool ready_ = false;
 
+  // IPX's scaled model data used by ipxStartDropResidual, built on first use
+  struct IpxScaledData {
+    bool ready = false;
+    std::vector<double> colscale, rowscale, colmax, lb, ub;
+    std::vector<char> constraints;
+    double norm_bounds = 0.0, norm_c = 0.0;
+  };
+  mutable IpxScaledData ipx_scaled_;
+  void buildIpxScaledData() const;
+
   Preprocessor preprocessor_;
 
   // norms of rows and cols of A
@@ -144,6 +154,21 @@ class Model {
   const std::vector<Int>& freeVars() const { return free_variables_; }
 
   Int loadIntoIpx(ipx::LpSolver& lps) const;
+
+  // IPX's start test for crossover (ipx::Iterate::term_crit_reached, the
+  // dropping part) evaluated on the point HiPO hands to IPX, given in the
+  // format of getInteriorSolution with the slack-multiplier mapping: IPX's
+  // scaling of the model, the row slacks, MakeIPMStartingPointValid and IPX's
+  // normalisation. Returns max(pres / (1 + norm_bounds), dres / (1 + norm_c)).
+  double ipxStartDropResidual(const std::vector<double>& x,
+                              const std::vector<double>& xl,
+                              const std::vector<double>& xu,
+                              const std::vector<double>& slack,
+                              const std::vector<double>& y,
+                              const std::vector<double>& zl,
+                              const std::vector<double>& zu,
+                              double* pres_out = nullptr,
+                              double* dres_out = nullptr) const;
 
   // classes for preprocessing
   friend struct PreprocessEmptyRows;

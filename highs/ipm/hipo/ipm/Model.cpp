@@ -1,5 +1,8 @@
 #include "Model.h"
 
+#include <algorithm>
+#include <cmath>
+
 #include "Parameters.h"
 #include "Status.h"
 #include "ipm/IpxWrapper.h"
@@ -372,6 +375,226 @@ Int Model::loadIntoIpx(ipx::LpSolver& lps) const {
       ipx_b.data(), ipx_constraints.data());
 
   return load_status;
+}
+
+namespace {
+// Copy of ipx::EquilibrationFactor (ipx/model.cc).
+double ipxEquilibrationFactor(int expmin, int expmax, int exp) {
+  if (exp < expmin) return std::ldexp(1.0, (expmin - exp + 1) / 2);
+  if (exp > expmax) return std::ldexp(1.0, -((exp - expmax + 1) / 2));
+  return 1.0;
+}
+}  // namespace
+
+void Model::buildIpxScaledData() const {
+  // The model IPX loads (loadIntoIpx), scaled as ipx::Model::ScaleModel does
+  // with IPX's default scale = 1 (EquilibrateMatrix). Flipping upper-bounded
+  // columns changes signs only and is not needed for the dropping residuals.
+  IpxScaledData& d = ipx_scaled_;
+  Int n, m;
+  double offset;
+  std::vector<double> b, c, lb, ub, Ax;
+  std::vector<Int> Ap, Ai;
+  fillInIpxData(*lp_orig_, n, m, offset, c, lb, ub, Ap, Ai, Ax, b,
+                d.constraints);
+
+  constexpr int expmin = 0;
+  constexpr int expmax = 3;
+  constexpr Int maxround = 10;
+
+  d.colscale.assign(n, 1.0);
+  d.rowscale.assign(m, 1.0);
+  bool out_of_range = false;
+  for (Int p = 0; p < Ap[n]; ++p) {
+    int exp;
+    std::frexp(std::abs(Ax[p]), &exp);
+    if (exp < expmin || exp > expmax) {
+      out_of_range = true;
+      break;
+    }
+  }
+  if (out_of_range) {
+    std::vector<double> colmax(n), rowmax(m);
+    for (Int round = 0; round < maxround; ++round) {
+      std::fill(rowmax.begin(), rowmax.end(), 0.0);
+      for (Int j = 0; j < n; ++j) {
+        colmax[j] = 0.0;
+        for (Int p = Ap[j]; p < Ap[j + 1]; ++p) {
+          const double xa = std::abs(Ax[p]);
+          colmax[j] = std::max(colmax[j], xa);
+          rowmax[Ai[p]] = std::max(rowmax[Ai[p]], xa);
+        }
+      }
+      bool changed = false;
+      for (Int i = 0; i < m; ++i) {
+        int exp;
+        std::frexp(rowmax[i], &exp);
+        rowmax[i] = ipxEquilibrationFactor(expmin, expmax, exp);
+        if (rowmax[i] != 1.0) {
+          changed = true;
+          d.rowscale[i] *= rowmax[i];
+        }
+      }
+      for (Int j = 0; j < n; ++j) {
+        int exp;
+        std::frexp(colmax[j], &exp);
+        colmax[j] = ipxEquilibrationFactor(expmin, expmax, exp);
+        if (colmax[j] != 1.0) {
+          changed = true;
+          d.colscale[j] *= colmax[j];
+        }
+      }
+      if (!changed) break;
+      for (Int j = 0; j < n; ++j)
+        for (Int p = Ap[j]; p < Ap[j + 1]; ++p) {
+          Ax[p] *= colmax[j];
+          Ax[p] *= rowmax[Ai[p]];
+        }
+    }
+  }
+
+  // largest scaled entry of each column (IPX: column of AI = [A I])
+  d.colmax.assign(n, 0.0);
+  for (Int j = 0; j < n; ++j)
+    for (Int p = Ap[j]; p < Ap[j + 1]; ++p)
+      d.colmax[j] = std::max(d.colmax[j], std::abs(Ax[p]));
+
+  // scaled bounds of the n + m columns and IPX's norms (ipx/model.cc Load)
+  d.lb.resize(n + m);
+  d.ub.resize(n + m);
+  d.norm_c = 0.0;
+  for (Int j = 0; j < n; ++j) {
+    d.lb[j] = lb[j] / d.colscale[j];
+    d.ub[j] = ub[j] / d.colscale[j];
+    d.norm_c = std::max(d.norm_c, std::abs(c[j] * d.colscale[j]));
+  }
+  d.norm_bounds = 0.0;
+  for (Int i = 0; i < m; ++i) {
+    d.norm_bounds = std::max(d.norm_bounds, std::abs(b[i] * d.rowscale[i]));
+    d.lb[n + i] = d.constraints[i] == '>' ? -kHighsInf : 0.0;
+    d.ub[n + i] = d.constraints[i] == '<' ? kHighsInf : 0.0;
+  }
+  for (Int j = 0; j < n + m; ++j) {
+    if (std::isfinite(d.lb[j]))
+      d.norm_bounds = std::max(d.norm_bounds, std::abs(d.lb[j]));
+    if (std::isfinite(d.ub[j]))
+      d.norm_bounds = std::max(d.norm_bounds, std::abs(d.ub[j]));
+  }
+  d.ready = true;
+}
+
+double Model::ipxStartDropResidual(
+    const std::vector<double>& x, const std::vector<double>& xl,
+    const std::vector<double>& xu, const std::vector<double>& slack,
+    const std::vector<double>& y, const std::vector<double>& zl,
+    const std::vector<double>& zu, double* pres_out, double* dres_out) const {
+  if (!ipx_scaled_.ready) buildIpxScaledData();
+  const IpxScaledData& d = ipx_scaled_;
+  const Int n = d.colscale.size();
+  const Int m = d.rowscale.size();
+
+  // The starting point as ipx::LpSolver::LoadIPMStartingPoint builds it:
+  // Model::ScalePoint, DualizeIPMStartingPoint (primal), then
+  // MakeIPMStartingPointValid.
+  std::vector<double> xs(n + m), xls(n + m), xus(n + m), zls(n + m),
+      zus(n + m);
+  for (Int j = 0; j < n; ++j) {
+    const double s = d.colscale[j];
+    xs[j] = x[j] / s;
+    xls[j] = xl[j] / s;
+    xus[j] = xu[j] / s;
+    zls[j] = zl[j] * s;
+    zus[j] = zu[j] * s;
+  }
+  for (Int i = 0; i < m; ++i) {
+    const double r = d.rowscale[i];
+    const double sl = slack[i] * r;
+    const double yi = y[i] / r;
+    const Int j = n + i;
+    xs[j] = sl;
+    switch (d.constraints[i]) {
+      case '<':
+        xls[j] = sl;
+        xus[j] = kHighsInf;
+        zls[j] = -yi;
+        zus[j] = 0.0;
+        break;
+      case '>':
+        xls[j] = kHighsInf;
+        xus[j] = -sl;
+        zls[j] = 0.0;
+        zus[j] = yi;
+        break;
+      default:
+        xls[j] = xus[j] = zls[j] = zus[j] = 0.0;
+    }
+  }
+
+  double sum = 0.0;
+  Int num = 0;
+  for (Int j = 0; j < n + m; ++j) {
+    if (xls[j] > 0.0 && zls[j] > 0.0) {
+      sum += xls[j] * zls[j];
+      ++num;
+    }
+    if (xus[j] > 0.0 && zus[j] > 0.0) {
+      sum += xus[j] * zus[j];
+      ++num;
+    }
+  }
+  const double mu = num ? sum / num : 1.0;
+  auto makeValid = [mu](double& xb, double& zb) {
+    if (xb == 0.0 && zb == 0.0)
+      xb = zb = std::sqrt(mu);
+    else if (xb == 0.0)
+      xb = mu / zb;
+    else if (zb == 0.0)
+      zb = mu / xb;
+  };
+
+  // ipx::Iterate::ResidualsFromDropping. Columns with equal bounds (fixed
+  // structurals, slacks of equality rows) are made nonbasic-fixed by IPX's
+  // starting basis and do not take part; free columns do not either.
+  double pres = 0.0, dres = 0.0;
+  for (Int j = 0; j < n + m; ++j) {
+    const bool has_lb = std::isfinite(d.lb[j]);
+    const bool has_ub = std::isfinite(d.ub[j]);
+    if (d.lb[j] == d.ub[j] || (!has_lb && !has_ub)) continue;
+    double xlj = xls[j], xuj = xus[j], zlj = zls[j], zuj = zus[j];
+    if (has_lb) makeValid(xlj, zlj);
+    if (has_ub) makeValid(xuj, zuj);
+
+    double xdrop = 0.0, zdrop = 0.0;
+    if (has_lb && has_ub) {
+      if (zlj / xlj >= zuj / xuj) {
+        if (zlj >= xlj)
+          xdrop = xs[j] - d.lb[j];
+        else
+          zdrop = zlj - zuj;
+      } else {
+        if (zuj >= xuj)
+          xdrop = xs[j] - d.ub[j];
+        else
+          zdrop = zlj - zuj;
+      }
+    } else if (has_lb) {
+      if (zlj >= xlj)
+        xdrop = xs[j] - d.lb[j];
+      else
+        zdrop = zlj;
+    } else {
+      if (zuj >= xuj)
+        xdrop = xs[j] - d.ub[j];
+      else
+        zdrop = -zuj;
+    }
+    const double amax = j < n ? d.colmax[j] : 1.0;
+    pres = std::max(pres, std::abs(xdrop) * amax);
+    dres = std::max(dres, std::abs(zdrop));
+  }
+  if (pres_out) *pres_out = pres;
+  if (dres_out) *dres_out = dres;
+  return std::max(pres / (1.0 + d.norm_bounds), dres / (1.0 + d.norm_c));
 }
 
 void Model::printDense() const {

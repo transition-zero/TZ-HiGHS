@@ -64,12 +64,14 @@ Int LpSolver::Solve() {
     const bool run_crossover =
       (info_.status_ipm == IPX_STATUS_optimal && run_crossover_on) ||
       (info_.status_ipm == IPX_STATUS_imprecise && run_crossover_not_off) ||
-      (info_.status_ipm == IPX_STATUS_no_progress && run_crossover_choose &&
+      (info_.status_ipm == IPX_STATUS_no_progress && run_crossover_not_off &&
        control_.crossover_on_no_progress() && basis_);
     //        if ((info_.status_ipm == IPX_STATUS_optimal ||
     //             info_.status_ipm == IPX_STATUS_imprecise) && run_crossover_on) {
     if (run_crossover) {
-      if (run_crossover_on) {
+      if (info_.status_ipm == IPX_STATUS_no_progress) {
+	control_.hLog("Running crossover since IPX made no progress\n");
+      } else if (run_crossover_on) {
 	control_.hLog("Running crossover as requested\n");
       } else if (run_crossover_choose) {
 	if (info_.status_ipm == IPX_STATUS_no_progress) {
@@ -406,6 +408,11 @@ void LpSolver::RunIPM() {
     if (info_.status_ipm != IPX_STATUS_not_run || 
         info_.centring_tried)
         return;
+    if (x_start_.size() != 0 && control_.ipm_skip_from_start()) {
+        control_.hLog(" Skipping IPM iterations from the starting point.\n");
+        info_.status_ipm = IPX_STATUS_no_progress;
+        return;
+    }
     RunMainIPM(ipm);
 }
 
