@@ -77,6 +77,8 @@ public:
     ipxint lu_kernel() const { return parameters_.lu_kernel; }
     double lu_pivottol() const { return parameters_.lu_pivottol; }
     ipxint run_crossover() const { return parameters_.run_crossover; }
+    ipxint crossover_on_no_progress() const {
+        return parameters_.crossover_on_no_progress; }
     double start_crossover_tol() const { return parameters_.start_crossover_tol; }
     double pfeasibility_tol() const { return parameters_.pfeasibility_tol; }
     double dfeasibility_tol() const { return parameters_.dfeasibility_tol; }

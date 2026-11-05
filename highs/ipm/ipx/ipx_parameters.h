@@ -62,6 +62,11 @@ struct ipx_parameters {
     double centring_alpha_scaling;
     ipxint bad_products_tolerance;
 
+    /* With run_crossover = choose, also run crossover from the final
+       iterate when the IPM stops without progress (set when IPX continues
+       from a HiPO iterate, so that a stalled solve still yields a basis) */
+    ipxint crossover_on_no_progress;
+
     /* HiGHS logging parameters */
     bool highs_logging;
     bool timeless_log;

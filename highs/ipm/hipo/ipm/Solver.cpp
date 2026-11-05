@@ -292,6 +292,10 @@ isFailure Solver::prepareIpx() {
   ipx_param.time_limit = options_.time_limit;
   ipx_param.timeless_log = options_.timeless_log;
   ipx_param.ipm_maxiter = options_.max_iter - iter_;
+  // IPX continues from a stalled HiPO iterate. If its IPM cannot make
+  // progress either, recover a basis by crossover from its final iterate, so
+  // that simplex clean-up can start from it rather than from scratch.
+  ipx_param.crossover_on_no_progress = 1;
   ipx_lps_.SetParameters(ipx_param);
 
   ipx_lps_.SetCallback(control_.callback());
@@ -338,6 +342,13 @@ void Solver::refineWithIpx() {
   if (prepareIpxStartingPoint()) return;
   ipx_lps_.Solve();
   info_.ipx_info = ipx_lps_.GetInfo();
+
+  // Crossover after an IPX IPM without progress is only a recovery attempt:
+  // if it does not produce a basis, discard it, so that the outcome is the
+  // same as without it (no progress, no basis).
+  if (info_.ipx_info.status_ipm == IPX_STATUS_no_progress &&
+      info_.ipx_info.status_crossover == IPX_STATUS_failed)
+    info_.ipx_info.status_crossover = IPX_STATUS_not_run;
 
   // Hipo status_1 is no progress. If ipx fails, leave current hipo status,
   // because no progress is better than failed status.
