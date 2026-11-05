@@ -61,8 +61,9 @@ class CliqueStack {
  public:
   void init(Int64 size);
   // on_top selects the part of the stack of the workspace; it must be the
-  // opposite of the part of the children of the supernode.
-  double* setup(Int64 clique_size, bool on_top, bool& reallocation);
+  // opposite of the part of the children of the supernode. If zero is false,
+  // the workspace is not initialised and the caller must write all of it.
+  double* setup(Int64 clique_size, bool on_top, bool zero, bool& reallocation);
   const double* getChild(Int& child_sn) const;
   void popChild();
   void pushWork(Int sn);

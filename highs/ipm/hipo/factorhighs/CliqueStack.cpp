@@ -17,7 +17,7 @@ void CliqueStack::init(Int64 stack_size) {
   stack_.resize(stack_size, 0.0);
 }
 
-double* CliqueStack::setup(Int64 clique_size, bool on_top,
+double* CliqueStack::setup(Int64 clique_size, bool on_top, bool zero,
                            bool& reallocation) {
   // Clear workspace
 
@@ -47,8 +47,8 @@ double* CliqueStack::setup(Int64 clique_size, bool on_top,
         on_top ? &stack_[top_top_ - clique_size] : &stack_[bottom_top_];
     worksize_ = clique_size;
 
-    // initialize workspace to zero
-    std::memset(workspace_, 0, worksize_ * sizeof(double));
+    // initialize workspace to zero, unless the caller writes all of it
+    if (zero) std::memset(workspace_, 0, worksize_ * sizeof(double));
   }
 
   return workspace_;

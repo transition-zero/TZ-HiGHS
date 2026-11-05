@@ -1,5 +1,6 @@
 #include "HybridHybridFormatHandler.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cstring>
 
@@ -7,17 +8,20 @@
 #include "DataCollector.h"
 #include "DenseFact.h"
 #include "ipm/hipo/auxiliary/Auxiliary.h"
+#include "parallel/HighsParallel.h"
 
 namespace hipo {
 
 HybridHybridFormatHandler::HybridHybridFormatHandler(
     const Symbolic& S, Int sn, DataCollector& data,
     std::vector<double>& frontal, double* clique_ptr, const FHoptions& FH_opt,
-    double* total_reg, std::vector<Int>& swaps, std::vector<double>& pivot_2x2)
+    double* total_reg, std::vector<Int>& swaps, std::vector<double>& pivot_2x2,
+    bool clique_init_by_child)
     : FormatHandler(S, sn, frontal, clique_ptr, FH_opt, total_reg, swaps,
                     pivot_2x2),
       data_{data},
-      nb_{FH_opt_.nb} {
+      nb_{FH_opt_.nb},
+      clique_init_by_child_{clique_init_by_child && clique_ptr != nullptr} {
   // initialise frontal and clique
   initFrontal();
 
@@ -28,13 +32,10 @@ HybridHybridFormatHandler::HybridHybridFormatHandler(
 
 void HybridHybridFormatHandler::initFrontal() {
   const Int n_blocks = (sn_size_ - 1) / nb_ + 1;
-  if (n_blocks > kInlineBlocks) {
-    diag_start_vec_.resize(n_blocks);
-    diag_start_ = diag_start_vec_.data();
-  }
-  Int64 frontal_size =
-      getDiagStart(ldf_, sn_size_, nb_, n_blocks, diag_start_) +
-      extra_space_frontal;
+  const Int last_jb = sn_size_ - (n_blocks - 1) * nb_;
+  Int64 frontal_size = diagStart(n_blocks - 1) +
+                       (Int64)(ldf_ - (n_blocks - 1) * nb_) * last_jb +
+                       extra_space_frontal;
   frontal_.resize(frontal_size);
   std::memset(frontal_.data(), 0, frontal_size * sizeof(double));
 
@@ -59,37 +60,7 @@ void HybridHybridFormatHandler::assembleFrontal(Int i, Int j, double val) {
   Int ldb = ldf_ - block_id * nb_;
   Int i_in_block = i - block_id * nb_;
   Int j_in_block = j - block_id * nb_;
-  frontal_[diag_start_[block_id] + i_in_block + ldb * j_in_block] = val;
-}
-
-void HybridHybridFormatHandler::assembleFrontalMultiple(
-    Int& num, const double* child_data, Int child_size, Int child_sn, Int row_c,
-    Int col_c, Int row_f, Int col_f) {
-  const Int block_child_id = col_c / nb_;
-  const Int jb_child = std::min(nb_, child_size - nb_ * block_child_id);
-  const Int row_c_local = row_c - block_child_id * nb_;
-  const Int col_c_local = col_c - block_child_id * nb_;
-  const Int64 start_block_child =
-      S_->cliqueBlockStart(child_sn, block_child_id);
-
-  Int block_frontal_id = col_f / nb_;
-  Int ldb = ldf_ - block_frontal_id * nb_;
-  Int row_f_local = row_f - block_frontal_id * nb_;
-  Int col_f_local = col_f - block_frontal_id * nb_;
-
-  if (num > kMinConsecutiveSums)
-    callAndTime_daxpy(
-        num, 1.0,
-        &child_data[start_block_child + col_c_local + jb_child * row_c_local],
-        jb_child,
-        &frontal_[diag_start_[block_frontal_id] + row_f_local +
-                  ldb * col_f_local],
-        1, data_);
-  else {
-    frontal_[diag_start_[block_frontal_id] + row_f_local + ldb * col_f_local] +=
-        child_data[start_block_child + col_c_local + jb_child * row_c_local];
-    num = 1;
-  }
+  frontal_[diagStart(block_id) + i_in_block + ldb * j_in_block] = val;
 }
 
 Int HybridHybridFormatHandler::denseFactorise(double reg_thresh) {
@@ -112,88 +83,205 @@ Int HybridHybridFormatHandler::denseFactorise(double reg_thresh) {
   return status;
 }
 
+namespace {
+// A run of consecutive columns of a child block of columns that go into
+// consecutive columns of one block of columns of the parent clique. Computed
+// once per block, then reused for every row of the child: the column-only
+// index work (relative index, run length, parent block, offsets) is not
+// repeated per (row, run).
+struct AssemblyRun {
+  Int col;       // first column of the run in the child
+  Int len;       // number of columns (before the cut at the diagonal)
+  Int ld_src;    // leading dimension of the child block
+  Int ld_dst;    // leading dimension of the parent block
+  Int64 src;     // child_data offset of the entry in row 0 (virtual)
+  Int64 dst;     // offset of the entry in row 0 (virtual) of the destination
+};
+}  // namespace
+
 void HybridHybridFormatHandler::assembleClique(const double* child_data,
                                                Int child_size, Int child_sn) {
   // assemble the child clique into the current clique by blocks of columns.
   // within a block, assemble by rows.
+  // Each entry of the clique receives at most one entry of the child, so the
+  // grouping of the entries into runs does not change any sum.
+
+  const Int* const relind = S_->relindCliqueData(child_sn);
+  const Int* const consecutive_sums = S_->consecutiveSumsData(child_sn);
+  const Int64* const child_block_start = S_->cliqueBlockStartData(child_sn);
+  const Int64* const block_start_clique = S_->cliqueBlockStartData(sn_);
+
+  // the child indices that go into the clique are [first, child_size)
+  // (the relative indices are increasing)
+  Int first = 0;
+  while (first < child_size && relind[first] < sn_size_) ++first;
 
   const Int blocks = (child_size - 1) / nb_ + 1;
 
-  Int row_start{};
+  // Each block of columns of the child writes a distinct set of columns of the
+  // clique, so with node parallelism the blocks of a large child are assembled
+  // in parallel (every entry receives the same single sum).
+  auto assemble_block = [&](Int block) {
+    const Int row_start = block * nb_;
+    const Int jb_child = std::min(nb_, child_size - row_start);
+    const Int col_end = row_start + jb_child;
+    const Int col_begin = std::max(row_start, first);
+    if (col_begin >= col_end) return;
 
-  // go through the blocks of columns of the child sn
-  for (Int block = 0; block < blocks; ++block) {
-    const Int64 block_start = S_->cliqueBlockStart(child_sn, block);
+    // runs of the columns of this block, cut at the edge of the block of the
+    // child and at the edge of the blocks of the parent
+    thread_local std::vector<AssemblyRun> runs;
+    runs.clear();
+    for (Int col = col_begin; col < col_end;) {
+      const Int col_clique = relind[col] - sn_size_;
+      const Int block_in_parent = col_clique / nb_;
+      const Int col_end_parent = std::min((block_in_parent + 1) * nb_, ldc_);
+      const Int len =
+          std::min(consecutive_sums[col],
+                   std::min(col_end - col, col_end_parent - col_clique));
+      const Int jb_clique = std::min(nb_, ldc_ - nb_ * block_in_parent);
+      AssemblyRun r;
+      r.col = col;
+      r.len = len;
+      r.ld_src = jb_child;
+      r.ld_dst = jb_clique;
+      r.src = child_block_start[block] + (col - row_start) -
+              (Int64)jb_child * row_start;
+      r.dst = block_start_clique[block_in_parent] +
+              (col_clique - block_in_parent * nb_) -
+              (Int64)jb_clique * (block_in_parent * nb_ + sn_size_);
+      runs.push_back(r);
+      col += len;
+    }
+    const AssemblyRun* const runs_begin = runs.data();
+    const AssemblyRun* const runs_end = runs_begin + runs.size();
 
-    const Int col_start = row_start;
-    const Int col_end = std::min(col_start + nb_, child_size);
+    // go through the rows within this block (the child stores the lower
+    // triangle of the diagonal block: entries of columns <= row)
+    for (Int row = col_begin; row < child_size; ++row) {
+      const Int64 row_clique = relind[row];
+      for (const AssemblyRun* r = runs_begin; r < runs_end; ++r) {
+        if (r->col > row) break;
+        const Int len = std::min(r->len, row + 1 - r->col);
+        const double* x = &child_data[r->src + (Int64)r->ld_src * row];
+        double* y = &clique_ptr_[r->dst + r->ld_dst * row_clique];
+        for (Int k = 0; k < len; ++k) y[k] += x[k];
+      }
+    }
+  };
 
-    // go through the rows within this block
-    for (Int row = row_start; row < child_size; ++row) {
-      const Int row_clique = S_->relindClique(child_sn, row) - sn_size_;
+  if (FH_opt_.parallel_node && child_size >= kNodeParallelAssembleSize) {
+    highs::parallel::for_each(
+        0, blocks,
+        [&](Int start, Int end) {
+          for (Int block = start; block < end; ++block) assemble_block(block);
+        },
+        1);
+  } else {
+    for (Int block = 0; block < blocks; ++block) assemble_block(block);
+  }
+}
 
-      // already assembled into frontal
-      if (row_clique < 0) continue;
+void HybridHybridFormatHandler::assembleCliqueInit(const double* child_data,
+                                                   Int child_size,
+                                                   Int child_sn) {
+  // Assemble the first child into a clique whose memory is not initialised.
+  // Every entry of the clique is written once: the entries that the child
+  // covers get 0.0 + child entry, the others get 0.0. This is exactly what
+  // zeroing the clique and then assembling the child gives (each entry of the
+  // clique receives at most one entry of a given child), but the clique is
+  // written in one sequential pass, block of columns by block of columns and
+  // row by row, instead of being zeroed first and summed into later.
 
-      // go through the columns of the block
-      Int col = col_start;
-      while (col < col_end) {
-        Int col_clique = S_->relindClique(child_sn, col);
-        if (col_clique < sn_size_) {
-          ++col;
-          continue;
-        }
-        col_clique -= sn_size_;
+  const Int* const relind_child = S_->relindCliqueData(child_sn);
+  const Int* const consecutive_sums = S_->consecutiveSumsData(child_sn);
+  const Int64* const child_block_start = S_->cliqueBlockStartData(child_sn);
+  const Int64* const block_start_clique = S_->cliqueBlockStartData(sn_);
 
-        // information and sizes of child sn
-        const Int jb_child = std::min(nb_, child_size - nb_ * block);
-        const Int row_local = row - block * nb_;
-        const Int col_local = col - block * nb_;
+  // parent clique index of child index i (negative: it goes into the frontal)
+  auto relind = [&](Int i) { return relind_child[i] - sn_size_; };
 
-        // sun consecutive entries in a row.
-        // consecutive need to be reduced, to account for edge of the block
-        const Int zeros_stored_row =
-            std::max((Int)0, jb_child - (row - row_start) - 1);
-        Int consecutive = S_->consecutiveSums(child_sn, col);
-        const Int left_in_child = col_end - col - zeros_stored_row;
-        consecutive = std::min(consecutive, left_in_child);
+  // the child indices that go into the clique are [first, child_size)
+  Int first = 0;
+  while (first < child_size && relind(first) < 0) ++first;
 
-        // consecutive need to account also for edge of block in parent
-        const Int block_in_parent = col_clique / nb_;
-        const Int col_end_parent = std::min((block_in_parent + 1) * nb_, ldc_);
-        const Int left_in_parent = col_end_parent - col_clique;
-        consecutive = std::min(consecutive, left_in_parent);
+  const Int blocks = ldc_ > 0 ? (ldc_ - 1) / nb_ + 1 : 0;
 
-        // needed to deal with zeros stored in upper right part of block
-        if (consecutive == 0) break;
+  // start in the child of the columns that go into each block of the clique
+  // (the relative indices are increasing)
+  std::vector<Int> col_begin(blocks + 1);
+  {
+    Int c = first;
+    for (Int pb = 0; pb < blocks; ++pb) {
+      col_begin[pb] = c;
+      while (c < child_size && relind(c) < (pb + 1) * nb_) ++c;
+    }
+    col_begin[blocks] = child_size;
+  }
 
-        // information and sizes of current sn
-        const Int jb_clique = std::min(nb_, ldc_ - nb_ * block_in_parent);
-        const Int row_clique_local = row_clique - block_in_parent * nb_;
-        const Int col_clique_local = col_clique - block_in_parent * nb_;
-        const Int64 block_start_clique =
-            S_->cliqueBlockStart(sn_, block_in_parent);
+  auto assemble_block = [&](Int pb) {
+    const Int jbp = std::min(nb_, ldc_ - nb_ * pb);
+    double* const block = &clique_ptr_[block_start_clique[pb]];
+    double* const block_end = &clique_ptr_[block_start_clique[pb + 1]];
+    double* zeroed = block;
 
-        if (consecutive > kMinConsecutiveSums) {
-          callAndTime_daxpy(
-              consecutive, 1.0,
-              &child_data[block_start + col_local + jb_child * row_local], 1,
-              &clique_ptr_[block_start_clique + col_clique_local +
-                           jb_clique * row_clique_local],
-              1, data_);
+    const Int c_begin = col_begin[pb];
+    const Int c_end = col_begin[pb + 1];
 
-          col += consecutive;
-        } else {
-          clique_ptr_[block_start_clique + col_clique_local +
-                      jb_clique * row_clique_local] +=
-              child_data[block_start + col_local + jb_child * row_local];
+    // runs of the columns [c_begin, c_end), cut at the edge of the blocks of
+    // the child; dst is relative to the row segment of the block
+    thread_local std::vector<AssemblyRun> runs;
+    runs.clear();
+    for (Int col = c_begin; col < c_end;) {
+      const Int cb = col / nb_;
+      const Int jb_child = std::min(nb_, child_size - nb_ * cb);
+      const Int len = std::min(consecutive_sums[col],
+                               std::min(c_end, nb_ * cb + jb_child) - col);
+      AssemblyRun r;
+      r.col = col;
+      r.len = len;
+      r.ld_src = jb_child;
+      r.ld_dst = 0;
+      r.src = child_block_start[cb] + (col - nb_ * cb) -
+              (Int64)jb_child * (nb_ * cb);
+      r.dst = relind(col) - nb_ * pb;
+      runs.push_back(r);
+      col += len;
+    }
+    const AssemblyRun* const runs_begin = runs.data();
+    const AssemblyRun* const runs_end = runs_begin + runs.size();
 
-          col++;
-        }
+    // rows of the child with entries in these columns (lower triangle)
+    for (Int row = c_begin; row < child_size && c_begin < c_end; ++row) {
+      double* const seg = block + (Int64)jbp * (relind(row) - nb_ * pb);
+
+      // zero the rows of the block up to and including this one
+      std::memset(zeroed, 0, (seg + jbp - zeroed) * sizeof(double));
+      zeroed = seg + jbp;
+
+      // sum the entries of the child in columns [c_begin, min(c_end, row+1))
+      for (const AssemblyRun* r = runs_begin; r < runs_end; ++r) {
+        if (r->col > row) break;
+        const Int len = std::min(r->len, row + 1 - r->col);
+        const double* src = &child_data[r->src + (Int64)r->ld_src * row];
+        double* dst = seg + r->dst;
+        for (Int k = 0; k < len; ++k) dst[k] += src[k];
       }
     }
 
-    row_start += nb_;
+    // zero the remaining rows of the block
+    std::memset(zeroed, 0, (block_end - zeroed) * sizeof(double));
+  };
+
+  if (FH_opt_.parallel_node && child_size >= kNodeParallelAssembleSize) {
+    highs::parallel::for_each(
+        0, blocks,
+        [&](Int start, Int end) {
+          for (Int pb = start; pb < end; ++pb) assemble_block(pb);
+        },
+        1);
+  } else {
+    for (Int pb = 0; pb < blocks; ++pb) assemble_block(pb);
   }
 }
 
@@ -207,38 +295,75 @@ void HybridHybridFormatHandler::assembleChild(Int child_sn,
   const Int child_clique_size =
       S_->ptr(child_sn + 1) - S_->ptr(child_sn) - child_sn_size;
 
+  const Int* const relind = S_->relindCliqueData(child_sn);
+  const Int* const consecutive_sums = S_->consecutiveSumsData(child_sn);
+  const Int64* const child_block_start = S_->cliqueBlockStartData(child_sn);
+
   // ASSEMBLE INTO FRONTAL
   HIPO_CLOCK_START(2);
-  // go through the columns of the contribution of the child
-  for (Int col = 0; col < child_clique_size; ++col) {
-    // relative index of column in the frontal matrix
-    Int col_f = S_->relindClique(child_sn, col);
+  // the columns of the contribution that go into the frontal come first
+  Int frontal_cols = 0;
+  while (frontal_cols < child_clique_size &&
+         relind[frontal_cols] < sn_size_)
+    ++frontal_cols;
 
-    if (col_f < sn_size_) {
-      // assemble into frontal
+  // assemble columns [c0, c1) of the contribution into the frontal; each
+  // column writes a distinct column of the frontal
+  auto assemble_cols = [&](Int c0, Int c1) {
+    for (Int col = c0; col < c1; ++col) {
+      // relative index of column in the frontal matrix
+      const Int col_f = relind[col];
 
-      // go through the rows of the contribution of the child
+      // column col of the child: its block of columns, and row 0 (virtual)
+      const Int block_child_id = col / nb_;
+      const Int jb_child =
+          std::min(nb_, child_clique_size - nb_ * block_child_id);
+      const Int64 x_col = child_block_start[block_child_id] +
+                          (col - block_child_id * nb_) -
+                          (Int64)jb_child * (block_child_id * nb_);
+
+      // column col_f of the frontal, row 0 (virtual)
+      const Int block_frontal_id = col_f / nb_;
+      const Int ldb = ldf_ - block_frontal_id * nb_;
+      const Int64 y_col = diagStart(block_frontal_id) -
+                          block_frontal_id * nb_ +
+                          (Int64)ldb * (col_f - block_frontal_id * nb_);
+
+      // go through the rows of the contribution of the child, by runs of
+      // consecutive rows of the frontal
       Int row = col;
       while (row < child_clique_size) {
-        // relative index of the entry in the matrix frontal
-        const Int row_f = S_->relindClique(child_sn, row);
-
-        // how many entries to sum
-        Int consecutive = S_->consecutiveSums(child_sn, row);
-
-        assembleFrontalMultiple(consecutive, child_data, child_clique_size,
-                                child_sn, row, col, row_f, col_f);
-
+        const Int consecutive = consecutive_sums[row];
+        const double* x = &child_data[x_col + (Int64)jb_child * row];
+        double* y = &frontal_[y_col + relind[row]];
+        for (Int k = 0; k < consecutive; ++k) y[k] += x[(Int64)jb_child * k];
         row += consecutive;
       }
-    } else
-      break;
+    }
+  };
+
+  if (FH_opt_.parallel_node && child_clique_size >= kNodeParallelAssembleSize &&
+      frontal_cols >= 2 * nb_) {
+    const Int col_chunks = (frontal_cols - 1) / nb_ + 1;
+    highs::parallel::for_each(
+        0, col_chunks,
+        [&](Int start, Int end) {
+          assemble_cols(start * nb_, std::min(end * nb_, frontal_cols));
+        },
+        1);
+  } else {
+    assemble_cols(0, frontal_cols);
   }
   HIPO_CLOCK_STOP(2, data_, kTimeFactoriseAssembleChildrenFrontal);
 
   // ASSEMBLE INTO CLIQUE
   HIPO_CLOCK_START(2);
-  assembleClique(child_data, child_clique_size, child_sn);
+  if (clique_init_by_child_) {
+    assembleCliqueInit(child_data, child_clique_size, child_sn);
+    clique_init_by_child_ = false;
+  } else {
+    assembleClique(child_data, child_clique_size, child_sn);
+  }
   HIPO_CLOCK_STOP(2, data_, kTimeFactoriseAssembleChildrenClique);
 }
 

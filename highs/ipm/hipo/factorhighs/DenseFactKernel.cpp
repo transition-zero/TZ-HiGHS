@@ -5,6 +5,7 @@
 #include "FactorHighsSettings.h"
 #include "ReturnValues.h"
 #include "Swaps.h"
+#include "TinyKernels.h"
 #include "ipm/hipo/auxiliary/Auxiliary.h"
 #include "util/HighsRandom.h"
 
@@ -238,16 +239,22 @@ Int denseFactK(char uplo, Int n, double* A, Int lda, Int* pivot_sign,
 
         const Int M = n - j - 1;
         if (M > 0) {
-          // make copy of row
-          callAndTime_dcopy(M, &A[j + (j + 1) * lda], lda, temp.data(), 1,
-                            data);
-
-          // scale row j
-          callAndTime_dscal(M, 1.0 / Ajj, &A[j + (j + 1) * lda], lda, data);
+          // make copy of row and scale row j (same operations as dcopy and
+          // dscal, without the calls)
+          double* const row_j = &A[j + (j + 1) * lda];
+          const double inv_Ajj = 1.0 / Ajj;
+          for (Int i = 0; i < M; ++i) {
+            temp[i] = row_j[(Int64)i * lda];
+            row_j[(Int64)i * lda] *= inv_Ajj;
+          }
 
           // update rest of the matrix
-          callAndTime_dger(M, M, -1.0, temp.data(), 1, &A[j + (j + 1) * lda],
-                           lda, &A[j + 1 + (j + 1) * lda], lda, data);
+          if (M <= kTinyGerSize)
+            tinyGerMinus(M, M, temp.data(), row_j, lda,
+                         &A[j + 1 + (j + 1) * lda], lda);
+          else
+            callAndTime_dger(M, M, -1.0, temp.data(), 1, row_j, lda,
+                             &A[j + 1 + (j + 1) * lda], lda, data);
         }
       } else {
         // 2x2 pivots
@@ -292,10 +299,16 @@ Int denseFactK(char uplo, Int n, double* A, Int lda, Int* pivot_sign,
           callAndTime_daxpy(M, i_off, temp.data(), 1, r2, lda, data);
 
           // update rest of the matrix
-          callAndTime_dger(M, M, -1.0, temp.data(), 1, r1, lda,
-                           &A[j + 2 + (j + 2) * lda], lda, data);
-          callAndTime_dger(M, M, -1.0, temp2.data(), 1, r2, lda,
-                           &A[j + 2 + (j + 2) * lda], lda, data);
+          double* const A22 = &A[j + 2 + (j + 2) * lda];
+          if (M <= kTinyGerSize) {
+            tinyGerMinus(M, M, temp.data(), r1, lda, A22, lda);
+            tinyGerMinus(M, M, temp2.data(), r2, lda, A22, lda);
+          } else {
+            callAndTime_dger(M, M, -1.0, temp.data(), 1, r1, lda, A22, lda,
+                             data);
+            callAndTime_dger(M, M, -1.0, temp2.data(), 1, r2, lda, A22, lda,
+                             data);
+          }
         }
 
         data.count2x2();

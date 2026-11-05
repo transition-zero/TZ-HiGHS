@@ -54,6 +54,17 @@ const Int kTreeMaxSpawnChildren = 2048;
 const double kAlphaBK = 0.01;  //(sqrt(17.0) + 1.0) / 8.0;
 const Int kBlockGrainSize = 1;
 const Int kBlockParallelThreshold = 5;
+// node parallelism: the blocks of columns updated after factorising a block of
+// jb columns with M rows below it are processed in parallel if the update
+// costs at least this much (jb * M * M, about twice the multiply-adds of the
+// update, i.e. at least ~0.1 ms of gemm).
+const double kNodeParallelMinOps = 4e6;
+// node parallelism: rows per task when solving the block of columns below a
+// diagonal block (used if there are at least two such chunks of rows).
+const Int kNodeParallelRows = 256;
+// node parallelism: a child contribution of at least this size is assembled
+// into the frontal matrix and clique of its parent in parallel.
+const Int kNodeParallelAssembleSize = 512;
 
 const Int kMinConsecutiveSums = 1;
 

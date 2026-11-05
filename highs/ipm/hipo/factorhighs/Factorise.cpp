@@ -268,9 +268,15 @@ void Factorise::processSupernode(Int sn, CliqueStack* st, Int subtree_root) {
   // When the tree is processed in serial, use CliqueStack to store the cliques.
   // Otherwise, use local storage in FormatHandler.
   double* clique_ptr = nullptr;
+  // A clique on the stack is zeroed only if sn has no children. Otherwise the
+  // first child assembled writes every entry of the clique (see
+  // HybridHybridFormatHandler::assembleCliqueInit).
+  const bool clique_init_by_child =
+      clique_on_stack && first_child_reverse_[sn] != -1;
   if (clique_on_stack) {
     bool reallocation = false;
-    clique_ptr = st->setup(S_.cliqueSize(sn), sn_on_top_[sn], reallocation);
+    clique_ptr = st->setup(S_.cliqueSize(sn), sn_on_top_[sn],
+                           !clique_init_by_child, reallocation);
     if (reallocation && logger_)
       logger_->printInfo("Reallocation of CliqueStack\n");
   }
@@ -279,7 +285,7 @@ void Factorise::processSupernode(Int sn, CliqueStack* st, Int subtree_root) {
   // this also allocates space for the frontal matrix and schur complement
   HybridHybridFormatHandler FH_obj(S_, sn, data_, sn_columns_[sn], clique_ptr,
                                    FH_opt_, total_reg_.data(), swaps_[sn],
-                                   pivot_2x2_[sn]);
+                                   pivot_2x2_[sn], clique_init_by_child);
   FormatHandler* FH = &FH_obj;
 
   HIPO_CLOCK_STOP(2, data_, kTimeFactorisePrepare);

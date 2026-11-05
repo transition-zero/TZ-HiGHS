@@ -1,10 +1,14 @@
+#include <algorithm>
+
 #include "CallAndTimeBlas.h"
 #include "DataCollector.h"
 #include "DenseFact.h"
 #include "DgemmParallel.h"
 #include "ReturnValues.h"
 #include "Swaps.h"
+#include "TinyKernels.h"
 #include "ipm/hipo/auxiliary/Auxiliary.h"
+#include "parallel/HighsParallel.h"
 
 namespace hipo {
 
@@ -35,18 +39,10 @@ Int denseFactFH(char format, Int n, Int k, double* A, double* B,
   // number of blocks of columns
   const Int n_blocks = (k - 1) / nb + 1;
 
-  // start of diagonal blocks (inline storage for the common case of few
-  // blocks; not thread-local, since node parallelism may run other calls on
-  // this thread while it is in use)
-  const Int kInlineBlocks = 4;
-  Int64 diag_start_inline[kInlineBlocks];
-  std::vector<Int64> diag_start_vec;
-  Int64* diag_start = diag_start_inline;
-  if (n_blocks > kInlineBlocks) {
-    diag_start_vec.resize(n_blocks);
-    diag_start = diag_start_vec.data();
-  }
-  getDiagStart(n, k, nb, n_blocks, diag_start);
+  // start of diagonal block j (closed form of getDiagStart, no storage)
+  auto diag_start = [n, nb](Int j) -> Int64 {
+    return (Int64)nb * ((Int64)j * n - (Int64)nb * j * (j - 1) / 2);
+  };
 
   // size of blocks
   const Int diag_size = nb * nb;
@@ -94,13 +90,13 @@ Int denseFactFH(char format, Int n, Int k, double* A, double* B,
     const Int this_full_size = nb * jb;
 
     // diagonal block j
-    double* D = &A[diag_start[j]];
+    double* D = &A[diag_start(j)];
 
     // number of rows left below block j
     const Int M = n - nb * j - jb;
 
     // block of columns below diagonal block j
-    const Int64 R_pos = diag_start[j] + this_diag_size;
+    const Int64 R_pos = diag_start(j) + this_diag_size;
     double* R = &A[R_pos];
 
     // ===========================================================================
@@ -124,23 +120,31 @@ Int denseFactFH(char format, Int n, Int k, double* A, double* B,
                           options);
     if (info != 0) return info;
 
-    if (options.pivoting) {
-      // swap columns in R
-      applySwaps(swaps_current, M, jb, R, data);
-
-      // unswap regularisation, to keep it with original ordering
+    // unswap regularisation, to keep it with original ordering
+    if (options.pivoting)
       permuteWithSwaps(regul_current, swaps_current, jb, true);
-    }
 
-    if (M > 0) {
-      // ===========================================================================
-      // SOLVE COLUMNS
-      // ===========================================================================
-      // solve block R with D
-      callAndTime_dtrsm('L', 'U', 'T', 'U', jb, M, 1.0, D, jb, R, jb, data);
+    // Process rows [r0, r1) of block R: apply the column swaps, solve with D,
+    // copy into T and solve with the pivots. Every row of R is processed
+    // independently, so the rows can be split among tasks.
+    auto solve_rows = [&](Int r0, Int r1) {
+      const Int m = r1 - r0;
+      double* const Rs = &R[(Int64)r0 * jb];
+
+      // swap columns in R
+      if (options.pivoting) applySwaps(swaps_current, m, jb, Rs, data);
+
+      // solve block R with D (unit diagonal: nothing to do if jb == 1)
+      if (jb > 1) {
+        if (jb <= kTinyMaxK && M <= kTinyTrsmCols)
+          tinyTrsmLUTunit(jb, m, D, Rs);
+        else
+          callAndTime_dtrsm('L', 'U', 'T', 'U', jb, m, 1.0, D, jb, Rs, jb,
+                            data);
+      }
 
       // make copy of partially solved columns
-      callAndTime_dcopy(jb * M, R, 1, T, 1, data);
+      std::copy(Rs, Rs + (Int64)jb * m, &T[(Int64)r0 * jb]);
 
       // solve block R with pivots
       Int step = 1;
@@ -148,32 +152,56 @@ Int denseFactFH(char format, Int n, Int k, double* A, double* B,
         if (pivot_2x2_current[col] == 0.0) {
           // 1x1 pivots
           step = 1;
-          callAndTime_dscal(M, D[col + jb * col], &R[col], jb, data);
+          // scale the column (same products as dscal, without the call)
+          const double d = D[col + jb * col];
+          double* const Rc = &Rs[col];
+          for (Int i = 0; i < m; ++i) Rc[(Int64)i * jb] *= d;
         } else {
           // 2x2 pivots
           step = 2;
 
           // columns affected
-          double* c1 = &R[col];
-          double* c2 = &R[col + 1];
+          double* c1 = &Rs[col];
+          double* c2 = &Rs[col + 1];
 
           // inverse of 2x2 pivot
           double i_d1 = D[col + jb * col];
           double i_d2 = D[col + 1 + jb * (col + 1)];
           double i_off = pivot_2x2_current[col];
 
-          // copy of original col1 (fully written by dcopy; thread-local
+          // copy of original col1 (fully written here; thread-local
           // scratch: only BLAS level 1 calls while it is in use)
           thread_local std::vector<double> c1_temp;
-          if ((Int)c1_temp.size() < M) c1_temp.resize(M);
-          callAndTime_dcopy(M, c1, jb, c1_temp.data(), 1, data);
+          if ((Int)c1_temp.size() < m) c1_temp.resize(m);
+          for (Int i = 0; i < m; ++i) c1_temp[i] = c1[(Int64)i * jb];
 
           // solve col and col+1
-          callAndTime_dscal(M, i_d1, c1, jb, data);
-          callAndTime_daxpy(M, i_off, c2, jb, c1, jb, data);
-          callAndTime_dscal(M, i_d2, c2, jb, data);
-          callAndTime_daxpy(M, i_off, c1_temp.data(), 1, c2, jb, data);
+          callAndTime_dscal(m, i_d1, c1, jb, data);
+          callAndTime_daxpy(m, i_off, c2, jb, c1, jb, data);
+          callAndTime_dscal(m, i_d2, c2, jb, data);
+          callAndTime_daxpy(m, i_off, c1_temp.data(), 1, c2, jb, data);
         }
+      }
+    };
+
+    if (M > 0) {
+      // ===========================================================================
+      // SOLVE COLUMNS
+      // ===========================================================================
+      const Int row_chunks = M / kNodeParallelRows;
+      if (options.parallel_node && row_chunks > 1) {
+        highs::parallel::for_each(
+            0, row_chunks,
+            [&](Int start, Int end) {
+              for (Int c = start; c < end; ++c) {
+                const Int r1 =
+                    c == row_chunks - 1 ? M : (c + 1) * kNodeParallelRows;
+                solve_rows(c * kNodeParallelRows, r1);
+              }
+            },
+            1);
+      } else {
+        solve_rows(0, M);
       }
 
       // check entries of L
@@ -184,20 +212,29 @@ Int denseFactFH(char format, Int n, Int k, double* A, double* B,
       if (max_in_R > 1e8) printf("%.1e, %5d %5d\n", max_in_R, jb, M);*/
 
       // ===========================================================================
-      // UPDATE FRONTAL
+      // UPDATE FRONTAL AND SCHUR COMPLEMENT
       // ===========================================================================
-      Int64 offset{};
+      // Each block of columns of the frontal (jj > j) and of the Schur
+      // complement (sb) is updated by its own gemm, which reads only T and R
+      // and writes a disjoint part of A or B. With node parallelism and enough
+      // work, the blocks are updated in parallel; every block still makes
+      // exactly the same calls as in serial, so the result is identical.
+      const Int n_frontal_upd = n_blocks - j - 1;
+      const Int n_schur_upd = k < n ? s_blocks : 0;
 
-      // go through remaining blocks of columns
-      for (Int jj = j + 1; jj < n_blocks; ++jj) {
-        // number of columns in block jj
+      // offset in T and R of the first block of the Schur complement: the
+      // frontal blocks jj > j have k - nb * j - jb columns in total.
+      const Int64 schur_offset = (Int64)jb * (k - nb * j - jb);
+
+      auto update_frontal = [&](Int jj) {
+        // number of columns and rows in block jj
         const Int col_jj = std::min(nb, k - nb * jj);
-
-        // number of rows in block jj
         const Int row_jj = n - nb * jj;
 
+        // all blocks before jj have nb columns
+        const Int64 offset = (Int64)jb * nb * (jj - j - 1);
         const double* P = &T[offset];
-        double* Q = &A[diag_start[jj]];
+        double* Q = &A[diag_start(jj)];
         const double* Rjj = &R[offset];
 
         // perform gemm (potentially) in parallel
@@ -206,41 +243,84 @@ Int denseFactFH(char format, Int n, Int k, double* A, double* B,
         else
           callAndTime_dgemm('T', 'N', col_jj, row_jj, jb, -1.0, P, jb, Rjj, jb,
                             1.0, Q, col_jj, data);
+      };
 
-        offset += jb * col_jj;
-      }
-      HIPO_CLOCK_STOP(2, data, kTimeDenseFact_main);
+      // only used with format 'H' (format 'P' shares schur_buf among blocks)
+      auto update_schur = [&](Int sb) {
+        // number of rows and columns of the block
+        const Int nrow = ns - nb * sb;
+        const Int ncol = std::min(nb, nrow);
 
-      // ===========================================================================
-      // UPDATE SCHUR COMPLEMENT
-      // ===========================================================================
-      HIPO_CLOCK_START(2);
-      if (k < n) {
-        Int64 B_offset{};
+        // all blocks before sb have nb columns
+        const Int64 offset = schur_offset + (Int64)jb * nb * sb;
+        const Int64 B_offset =
+            (Int64)nb * sb * ns - (Int64)nb * nb * sb * (sb - 1) / 2;
+        const double* P = &T[offset];
+        double* Q = &B[B_offset];
+        const double* Rjj = &R[offset];
 
-        // go through blocks of columns of the Schur complement
-        for (Int sb = 0; sb < s_blocks; ++sb) {
-          // number of rows of the block
-          const Int nrow = ns - nb * sb;
+        if (jb <= kTinyMaxK && (Int64)ncol * nrow <= kTinyGemmEntries)
+          tinyGemmTNminus(ncol, nrow, jb, P, Rjj, 1.0, Q, ncol);
+        else if (options.parallel_node)
+          dgemmParallel(P, Rjj, Q, ncol, jb, nrow, nb, 1.0, data);
+        else
+          callAndTime_dgemm('T', 'N', ncol, nrow, jb, -1.0, P, jb, Rjj, jb, 1.0,
+                            Q, ncol, data);
+      };
 
-          // number of columns of the block
-          const Int ncol = std::min(nb, nrow);
+      const Int n_upd = n_frontal_upd + n_schur_upd;
+      const bool parallel_blocks =
+          options.parallel_node && format == 'H' && n_upd > 1 &&
+          (double)jb * M * M >= kNodeParallelMinOps;
 
-          const double* P = &T[offset];
-          double* Q = format == 'P' ? schur_buf.data() : &B[B_offset];
-          const double* Rjj = &R[offset];
+      if (parallel_blocks) {
+        highs::parallel::for_each(
+            0, n_upd,
+            [&](Int start, Int end) {
+              for (Int b = start; b < end; ++b) {
+                if (b < n_frontal_upd)
+                  update_frontal(j + 1 + b);
+                else
+                  update_schur(b - n_frontal_upd);
+              }
+            },
+            1);
+        HIPO_CLOCK_STOP(2, data, kTimeDenseFact_main);
+      } else {
+        for (Int jj = j + 1; jj < n_blocks; ++jj) update_frontal(jj);
+        HIPO_CLOCK_STOP(2, data, kTimeDenseFact_main);
 
-          // beta is 0 to avoid initialising schur_buf if format=='P'
-          double beta = format == 'P' ? 0.0 : 1.0;
+        HIPO_CLOCK_START(2);
+        if (format == 'H') {
+          for (Int sb = 0; sb < n_schur_upd; ++sb) update_schur(sb);
+        } else if (k < n) {
+          Int64 offset = schur_offset;
+          Int64 B_offset{};
 
-          // perform gemm (potentially) in parallel
-          if (options.parallel_node)
-            dgemmParallel(P, Rjj, Q, ncol, jb, nrow, nb, beta, data);
-          else
-            callAndTime_dgemm('T', 'N', ncol, nrow, jb, -1.0, P, jb, Rjj, jb,
-                              beta, Q, ncol, data);
+          // go through blocks of columns of the Schur complement
+          for (Int sb = 0; sb < s_blocks; ++sb) {
+            // number of rows of the block
+            const Int nrow = ns - nb * sb;
 
-          if (format == 'P') {
+            // number of columns of the block
+            const Int ncol = std::min(nb, nrow);
+
+            const double* P = &T[offset];
+            double* Q = schur_buf.data();
+            const double* Rjj = &R[offset];
+
+            // beta is 0 to avoid initialising schur_buf
+            const double beta = 0.0;
+
+            // perform gemm (potentially) in parallel
+            if (jb <= kTinyMaxK && (Int64)ncol * nrow <= kTinyGemmEntries)
+              tinyGemmTNminus(ncol, nrow, jb, P, Rjj, beta, Q, ncol);
+            else if (options.parallel_node)
+              dgemmParallel(P, Rjj, Q, ncol, jb, nrow, nb, beta, data);
+            else
+              callAndTime_dgemm('T', 'N', ncol, nrow, jb, -1.0, P, jb, Rjj, jb,
+                                beta, Q, ncol, data);
+
             // schur_buf contains Schur complement in hybrid format (with full
             // diagonal blocks). Store it by columns in B (with full diagonal
             // blocks).
@@ -249,13 +329,13 @@ Int denseFactFH(char format, Int n, Int k, double* A, double* B,
               callAndTime_daxpy(N, 1.0, &schur_buf[buf_row * ncol], 1,
                                 &B[B_offset + buf_row], nrow, data);
             }
-          }
 
-          B_offset += nrow * ncol;
-          offset += jb * ncol;
+            B_offset += nrow * ncol;
+            offset += jb * ncol;
+          }
         }
+        HIPO_CLOCK_STOP(2, data, kTimeDenseFact_schur);
       }
-      HIPO_CLOCK_STOP(2, data, kTimeDenseFact_schur);
     }
   }
 
@@ -287,18 +367,26 @@ Int denseFactFP2FH(double* A, Int nrow, Int ncol, Int nb, DataCollector& data) {
     // Number of rows in the block
     const Int row_size = nrow - k * nb;
 
-    // Copy block into buf
-    callAndTime_dcopy(row_size * block_size, &A[startAtoBuf], 1, buf.data(), 1,
-                      data);
-    startAtoBuf += row_size * block_size;
+    const Int64 block_entries = (Int64)row_size * block_size;
 
-    // Copy columns back into A, row by row.
-    // One call of dcopy_ for each row of the block of columns.
-    for (Int i = 0; i < row_size; ++i) {
-      const Int N = block_size;
-      callAndTime_dcopy(N, &buf[i], row_size, &A[startBuftoA], 1, data);
-      startBuftoA += N;
+    // A block with one column is the same in both formats
+    if (block_size == 1) {
+      startAtoBuf += block_entries;
+      startBuftoA += block_entries;
+      continue;
     }
+
+    // Copy block into buf
+    std::copy(&A[startAtoBuf], &A[startAtoBuf] + block_entries, buf.data());
+    startAtoBuf += block_entries;
+
+    // Copy columns back into A, row by row (plain transpose loop)
+    const double* const b = buf.data();
+    double* const a = &A[startBuftoA];
+    for (Int i = 0; i < row_size; ++i)
+      for (Int jcol = 0; jcol < block_size; ++jcol)
+        a[(Int64)i * block_size + jcol] = b[i + (Int64)row_size * jcol];
+    startBuftoA += block_entries;
   }
 
   HIPO_CLOCK_STOP(2, data, kTimeDenseFact_convert);

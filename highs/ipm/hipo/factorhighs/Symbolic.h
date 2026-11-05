@@ -158,6 +158,11 @@ class Symbolic {
   Int relindClique(Int i, Int j) const;
   Int consecutiveSums(Int i, Int j) const;
   Int64 cliqueBlockStart(Int sn, Int bl) const;
+  // raw access to the per-supernode arrays, fetched once per child by the
+  // assembly (out of line, like the accessors above)
+  const Int* relindCliqueData(Int sn) const;
+  const Int* consecutiveSumsData(Int sn) const;
+  const Int64* cliqueBlockStartData(Int sn) const;
   Int64 cliqueSize(Int sn) const;
   Int64 maxStackSize() const;
   Int largestFront() const;

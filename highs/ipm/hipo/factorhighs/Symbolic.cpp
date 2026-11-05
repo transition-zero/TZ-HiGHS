@@ -32,6 +32,15 @@ Int Symbolic::consecutiveSums(Int i, Int j) const {
 Int64 Symbolic::cliqueBlockStart(Int sn, Int bl) const {
   return clique_block_start_[sn][bl];
 }
+const Int* Symbolic::relindCliqueData(Int sn) const {
+  return relind_clique_[sn].data();
+}
+const Int* Symbolic::consecutiveSumsData(Int sn) const {
+  return consecutive_sums_[sn].data();
+}
+const Int64* Symbolic::cliqueBlockStartData(Int sn) const {
+  return clique_block_start_[sn].data();
+}
 Int64 Symbolic::cliqueSize(Int sn) const {
   return clique_block_start_[sn].back();
 }
