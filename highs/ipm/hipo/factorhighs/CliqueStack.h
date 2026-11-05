@@ -1,7 +1,6 @@
 #ifndef FACTORHIGHS_CLIQUE_STACK_H
 #define FACTORHIGHS_CLIQUE_STACK_H
 
-#include <stack>
 #include <vector>
 
 #include "ipm/hipo/auxiliary/IntConfig.h"
@@ -30,19 +29,40 @@
 namespace hipo {
 
 class CliqueStack {
+  // The stack has two parts: the bottom part grows from the start of stack_
+  // upwards, the top part from the end of stack_ downwards, and the free space
+  // is in between. Entries are popped in the reverse order of pushing,
+  // whichever part they are on, so the last entry pushed is also the last
+  // entry of its part.
+  // If the children of a supernode are on one part and its workspace is built
+  // on the other part, the workspace never overlaps the children and is
+  // already at its final position when the children are popped: pushing it
+  // needs no copy. Putting each supernode on the part given by the parity of
+  // its depth in the tree achieves this for every supernode.
   std::vector<double> stack_;
-  double* workspace_;
-  Int64 worksize_;
+  double* workspace_ = nullptr;
+  Int64 worksize_ = 0;
+  bool work_on_top_ = false;
   bool empty_ = true;
 
-  // pairs (sn, size) of supernodes that got pushed
-  std::stack<std::pair<Int, Int64>> sn_pushed_{};
+  // supernodes that got pushed, in order
+  struct Entry {
+    Int sn;
+    Int64 size;
+    Int64 offset;
+    bool on_top;
+  };
+  std::vector<Entry> pushed_{};
 
-  Int64 top_{};
+  // end of the bottom part and start of the top part
+  Int64 bottom_top_{};
+  Int64 top_top_{};
 
  public:
   void init(Int64 size);
-  double* setup(Int64 clique_size, bool& reallocation);
+  // on_top selects the part of the stack of the workspace; it must be the
+  // opposite of the part of the children of the supernode.
+  double* setup(Int64 clique_size, bool on_top, bool& reallocation);
   const double* getChild(Int& child_sn) const;
   void popChild();
   void pushWork(Int sn);
@@ -51,33 +71,22 @@ class CliqueStack {
 
 }  // namespace hipo
 
-// Example: sn 7 has children 5,6 and the stack looks like this:
+// Example: sn 7 has children 5,6 (both on the bottom part) and the stack looks
+// like this (b and t are the tops of the bottom and top parts):
 //
-// | - - - | - - - - - - - | - | - - - - - - - ...
-// |   4   |       5       | 6 | t
-// | - - - | - - - - - - - | - | - - - - - - - ...
+// | - - - | - - - - - - - | - | b     free      t | - - - - |
+// |   4   |       5       | 6 |                   |    3    |
+// | - - - | - - - - - - - | - | - - - - - - - - - | - - - - |
 //
-// where t points to the top of the stack.
-// The information about the supernodes pushed (in sn_pushed_) is:
-// (sn 4, size 7), (sn 5, size 15), (sn 6, size 3)
+// The workspace of 7 is built in the free space next to t. After children 6
+// and 5 are assembled and popped, b moves back to the end of 4, and pushing 7
+// only moves t to the start of the workspace:
 //
-// The workspace starts at t and fits in the stack.
-// The clique of sn 7 is constructed in the workspace. After a child clique is
-// assembled, it is popped from the stack, by moving t back. After all children
-// are assembled and the dense factorization is done, the stack looks like this:
+// | - - - | b           free            t | - - - - - - | - - - - |
+// |   4   |                               |      7      |    3    |
+// | - - - | - - - - - - - - - - - - - - - | - - - - - - | - - - - |
 //
-// | - - - | - - - - - - - - - | - - - - - - - - - - - | - - ...
-// |   4   | t      free       |           7           |
-// | - - - | - - - - - - - - - | - - - - - - - - - - - | - - ...
-//
-// The clique 7 can then be pushed onto the stack by copying it at position t.
-// At the end, the stack looks like this:
-//
-// | - - - | - - - - - - - - - - - | - - - - - ...
-// |   4   |           7           | t
-// | - - - | - - - - - - - - - - - | - - - - - ...
-//
-// The information in sn_pushed_ is:
-// (sn 4, size 7), (sn 7, size 23)
+// The information in pushed_ is then:
+// (sn 4, bottom), (sn 3, top), (sn 7, top)
 
 #endif

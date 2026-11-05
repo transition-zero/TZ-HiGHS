@@ -25,11 +25,14 @@ struct PermutedMatrix {
 
   std::vector<Int> ptr{};
   std::vector<Int> rows{};
-  // map[k] is the position of input nonzero k in the permuted matrix, or -1 if
-  // the entry is discarded
-  std::vector<Int> map{};
+  // src[p] is the input nonzero stored in position p of the permuted matrix
+  std::vector<Int> src{};
   std::vector<double> val{};
   std::vector<double> one_norm_cols{};
+  // strictly lower entries by row: input nonzeros tsrc[tptr[i]..tptr[i+1]) are
+  // the entries in row i, in increasing order of column
+  std::vector<Int> tptr{};
+  std::vector<Int> tsrc{};
   bool valid{false};
 };
 
@@ -46,13 +49,13 @@ class Factorise {
   // symbolic factorisation
   const Symbolic& S_;
 
-  // children in supernodal elimination tree
-  std::vector<Int> first_child_{};
-  std::vector<Int> next_child_{};
+  // children in supernodal elimination tree (cached in S_)
+  const std::vector<Int>& first_child_;
+  const std::vector<Int>& next_child_;
 
-  // reverse linked lists of chidlren
-  std::vector<Int> first_child_reverse_{};
-  std::vector<Int> next_child_reverse_{};
+  // reverse linked lists of chidlren (cached in S_)
+  const std::vector<Int>& first_child_reverse_;
+  const std::vector<Int>& next_child_reverse_;
 
   // generated elements, aka Schur complements.
   std::vector<std::vector<double>> schur_contribution_{};
@@ -71,6 +74,10 @@ class Factorise {
   //  the off-diagonal pivot entry (of the 2x2 inverse).
   std::vector<std::vector<double>> pivot_2x2_{};
 
+  // any_swaps_[sn][j] nonzero if block j of supernode sn has a non-identical
+  // swap (see Numeric), computed when sn is factorised
+  std::vector<std::vector<char>> any_swaps_{};
+
   // largest diagonal element in the original matrix and norms of columns
   double max_diag_{};
   double min_diag_{};
@@ -88,9 +95,28 @@ class Factorise {
 
   CliqueStack* stack_;
 
+  // sn_on_top_[sn] is the parity of the depth of sn in the tree: the part of
+  // the CliqueStack that holds the clique of sn.
+  std::vector<char> sn_on_top_{};
+
   void processTreeSerial();
   void processTreeParallel();
-  void processSupernode(Int sn);
+  void processTreeSubtrees();
+  // st is the CliqueStack used for the cliques of the supernodes processed
+  // serially (null if the tree is processed in parallel above the cutoff).
+  // subtree_root is the root of the serial subtree being processed, or -1.
+  void processSupernode(Int sn, CliqueStack* st = nullptr,
+                        Int subtree_root = -1);
+  void processSubtree(Int root);
+
+  // serial_root_[sn] nonzero if sn is the root of a subtree processed serially
+  // in one task when the tree is processed in parallel.
+  // Cached in S_; empty unless the tree is processed in parallel.
+  const std::vector<char>* serial_root_{nullptr};
+
+  // With parallel_subtrees: the clique of a child that is a serial root is in
+  // schur_contribution_, also when its parent is processed with the stack.
+  bool subtree_cliques_{false};
 
  public:
   Factorise(const Symbolic& S, Int n, Int nz, const Int* rowsM, const Int* ptrM,

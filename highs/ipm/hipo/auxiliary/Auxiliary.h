@@ -1,6 +1,7 @@
 #ifndef HIPO_AUXILIARY_H
 #define HIPO_AUXILIARY_H
 
+#include <algorithm>
 #include <chrono>
 #include <fstream>
 #include <iomanip>
@@ -43,6 +44,29 @@ Int fullFromLower(Int n, Int nz, const Int* ptrL, const Int* rowsL,
                   std::vector<Int>& ptrF, std::vector<Int>& rowsF);
 double snFlops(double size, double clique_size);
 double snSpops(double clique_size);
+
+// Apply f(begin, end) to [0, len) in fixed blocks of kParallelBlockSize
+// entries, in parallel if parallel is true and there is more than one block.
+// Only for loops whose entries are independent: results are then bitwise
+// identical to f(0, len) for any number of threads.
+const Int64 kParallelBlockSize = 1 << 13;
+template <typename F>
+void parallelBlocks(bool parallel, Int64 len, const F& f) {
+  if (!parallel || len < 2 * kParallelBlockSize) {
+    f(0, len);
+    return;
+  }
+  const Int blocks = (Int)((len + kParallelBlockSize - 1) / kParallelBlockSize);
+  highs::parallel::for_each(
+      0, blocks,
+      [&](Int start, Int end) {
+        for (Int block = start; block < end; ++block) {
+          const Int64 begin = block * kParallelBlockSize;
+          f(begin, std::min(len, begin + kParallelBlockSize));
+        }
+      },
+      1);
+}
 
 template <typename T>
 void counts2Ptr(Int n, T* ptr, T* w) {

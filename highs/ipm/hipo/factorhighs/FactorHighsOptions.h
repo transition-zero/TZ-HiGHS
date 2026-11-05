@@ -14,6 +14,10 @@ struct FHoptions {
   bool one_indexing = false;
   bool parallel_tree = false;
   bool parallel_node = false;
+  // with parallel_tree off: the subtrees below the cutoff (see
+  // Symbolic::serialRoots) are processed in parallel first, then the rest of
+  // the tree serially
+  bool parallel_subtrees = false;
   bool parallel_forward = false;
   bool parallel_backward = false;
   bool parallel_diag = false;

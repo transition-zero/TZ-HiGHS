@@ -626,6 +626,7 @@ void FactorHighsSolver::setParallelBeforeSymbolic() {
 void FactorHighsSolver::setParallelAfterSymbolic() {
   bool parallel_tree = false;
   bool parallel_node = false;
+  bool parallel_subtrees = false;
 
   if (is_substring_case(HighsExtras::blas::getInfo()->provider, "apple")) {
     // Blas on Apple do not work well with parallel_node, but parallel_tree
@@ -637,24 +638,25 @@ void FactorHighsSolver::setParallelAfterSymbolic() {
     // frontal matrix is large enough anyway.
     parallel_node = true;
 
-    // parallel_tree instead is chosen with a heuristic
+    // parallel_tree is active unless the factorisation is tiny (few
+    // supernodes or few flops). Trees of small supernodes (as in LP KKT
+    // systems) also benefit, since serial subtrees below a cutoff are
+    // processed as a single task, so the per-supernode task overhead is low.
+    // There is no lower bound on the tree speedup (flops / critical ops):
+    // the tree runs the same serial subtrees in parallel as the subtrees mode
+    // below, and also overlaps them with the large fronts above the cutoff,
+    // which still use parallel_node. Measured on C4D, the tree was as fast or
+    // faster down to flops / critops = 1.02.
+    const bool enough_sn = kkt_.S.sn() > kParallelMinNumberSn;
+    const bool enough_flops = kkt_.S.flops() > kParallelLargeFlopsThresh;
+    parallel_tree = enough_sn && enough_flops;
 
-    double tree_speedup = kkt_.S.flops() / kkt_.S.critops();
-    double sn_size = (double)kkt_.S.size() / kkt_.S.sn();
-
-    bool enough_sn = kkt_.S.sn() > kParallelMinNumberSn;
-    bool enough_flops = kkt_.S.flops() > kParallelLargeFlopsThresh;
-    bool speedup_is_large = tree_speedup > kParallelLargeSpeedupThresh;
-    bool sn_are_large = sn_size > kParallelLargeSnThresh;
-    bool sn_are_not_small = sn_size > kParallelSmallSnThresh;
-
-    // parallel_tree is active if the supernodes are large, or if there is a
-    // large expected speedup and the supernodes are not too small, provided
-    // that the number of flops and supernodes is not too small.
-    if (enough_sn && enough_flops &&
-        (sn_are_large || (speedup_is_large && sn_are_not_small))) {
-      parallel_tree = true;
-    }
+    // When the tree is switched off below (depth guard), the subtrees of
+    // small fronts hanging off the critical path would still run one after
+    // another. They are independent, so they are processed in parallel first;
+    // the rest of the tree is then processed serially, with parallel_node.
+    // (only used if the tree ends up off: see parallel_subtrees_ below)
+    parallel_subtrees = enough_sn && enough_flops;
   }
 
   // If serial memory is too large, switch off tree parallelism to avoid
@@ -662,12 +664,20 @@ void FactorHighsSolver::setParallelAfterSymbolic() {
   double num_GB = kkt_.S.storage() / 1024 / 1024 / 1024;
   if (num_GB > kParallelLargeStorageGB) {
     parallel_tree = false;
+    parallel_subtrees = false;
   }
 
   // switch off tree parallelism if depth of recursion is too large
+  // (processing the subtrees in parallel does not recurse)
   if (kkt_.S.depth() > kParallelMaxTreeDepth) parallel_tree = false;
 
+  // only if the tree is left to choose (not forced on or off by the user)
+  const bool tree_by_default =
+      options_.parallel[static_cast<Int>(ParallelTechnique::kTree)] ==
+      ParallelType::kChoose;
   options_.chooseParallel(ParallelTechnique::kTree, parallel_tree);
+  parallel_subtrees_ = parallel_subtrees && tree_by_default &&
+                       !options_.getParallel(ParallelTechnique::kTree);
   options_.chooseParallel(ParallelTechnique::kNode, parallel_node);
 
   // choose parallelism for solve phase
@@ -693,7 +703,8 @@ void FactorHighsSolver::setParallelAfterSymbolic() {
            options_.parallel[i] == ParallelType::kOff);
 
   FH_.setParallel(options_.getParallel(ParallelTechnique::kTree),
-                  options_.getParallel(ParallelTechnique::kNode));
+                  options_.getParallel(ParallelTechnique::kNode),
+                  parallel_subtrees_);
 
   FH_.setParallelSolve(options_.getParallel(ParallelTechnique::kForwardSolve),
                        options_.getParallel(ParallelTechnique::kBackwardSolve),
@@ -709,7 +720,9 @@ void FactorHighsSolver::printParallel() const {
       << (options_.getParallel(ParallelTechnique::kOrderAS) ? "O" : "_") << "|"
       << (options_.getParallel(ParallelTechnique::kNEStruct) ? "S" : "_")
       << (options_.getParallel(ParallelTechnique::kNEValues) ? "V" : "_") << "|"
-      << (options_.getParallel(ParallelTechnique::kTree) ? "T" : "_")
+      << (options_.getParallel(ParallelTechnique::kTree)
+              ? "T"
+              : (parallel_subtrees_ ? "t" : "_"))
       << (options_.getParallel(ParallelTechnique::kNode) ? "N" : "_") << "|"
       << (options_.getParallel(ParallelTechnique::kForwardSolve) ? "F" : "_")
       << (options_.getParallel(ParallelTechnique::kDiagonalSolve) ? "D" : "_")

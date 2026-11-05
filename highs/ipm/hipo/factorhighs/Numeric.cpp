@@ -35,10 +35,26 @@ void Numeric::computeAnySwaps() {
 
 Int Numeric::prepare() {
   if (!sn_columns_ || !S_ || !data_ || !options_) return kRetInvalidPointer;
-  SH_.reset(new HybridSolveHandler(*S_, *sn_columns_, swaps_, any_swaps_,
-                                   pivot_2x2_, *data_, *options_));
-  if (!SH_) return kRetGeneric;
-  if (options_->pivoting) computeAnySwaps();
+  // The solve handler depends only on the symbolic factorisation, the options
+  // and references to the factors (whose storage is kept between
+  // factorisations): rebuild it only if one of these changed.
+  const bool reuse = SH_ && SH_symbolic_id_ == S_->id() &&
+                     SH_key_[0] == S_ && SH_key_[1] == sn_columns_ &&
+                     SH_key_[2] == data_ &&
+                     SH_parallel_[0] == options_->parallel_forward &&
+                     SH_parallel_[1] == options_->parallel_backward;
+  if (!reuse) {
+    SH_.reset(new HybridSolveHandler(*S_, *sn_columns_, swaps_, any_swaps_,
+                                     pivot_2x2_, *data_, *options_));
+    if (!SH_) return kRetGeneric;
+    SH_symbolic_id_ = S_->id();
+    SH_key_[0] = S_;
+    SH_key_[1] = sn_columns_;
+    SH_key_[2] = data_;
+    SH_parallel_[0] = options_->parallel_forward;
+    SH_parallel_[1] = options_->parallel_backward;
+  }
+  if (options_->pivoting && !any_swaps_ready_) computeAnySwaps();
   return kRetOk;
 }
 

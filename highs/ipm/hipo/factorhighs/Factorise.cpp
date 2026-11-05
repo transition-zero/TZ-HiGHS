@@ -53,8 +53,20 @@ static void buildPermutedMatrix(PermutedMatrix& pm, const Symbolic& S, Int n,
   idx.assign(nz, 0.0);
   transpose(temp_ptr, temp_rows, temp_val, pm.ptr, pm.rows, idx);
 
-  pm.map.assign(nz_in, -1);
-  for (Int p = 0; p < nz; ++p) pm.map[static_cast<Int>(idx[p])] = p;
+  pm.src.assign(nz, 0);
+  for (Int p = 0; p < nz; ++p) pm.src[p] = static_cast<Int>(idx[p]);
+
+  // input positions of the strictly lower entries by row, in increasing column
+  pm.tptr.assign(n + 1, 0);
+  for (Int col = 0; col < n; ++col)
+    for (Int el = pm.ptr[col]; el < pm.ptr[col + 1]; ++el)
+      if (pm.rows[el] != col) ++pm.tptr[pm.rows[el] + 1];
+  for (Int i = 0; i < n; ++i) pm.tptr[i + 1] += pm.tptr[i];
+  pm.tsrc.assign(pm.tptr[n], 0);
+  std::vector<Int> next(pm.tptr.begin(), pm.tptr.end() - 1);
+  for (Int col = 0; col < n; ++col)
+    for (Int el = pm.ptr[col]; el < pm.ptr[col + 1]; ++el)
+      if (pm.rows[el] != col) pm.tsrc[next[pm.rows[el]]++] = pm.src[el];
 
   pm.val.assign(nz, 0.0);
   pm.one_norm_cols.assign(n, 0.0);
@@ -63,13 +75,21 @@ static void buildPermutedMatrix(PermutedMatrix& pm, const Symbolic& S, Int n,
 
 static bool permutedMatrixMatches(const PermutedMatrix& pm, const Symbolic& S,
                                   Int n, Int nz_in, const Int* rowsM,
-                                  const Int* ptrM, bool one_indexing) {
-  return pm.valid && pm.S == &S && pm.one_indexing == one_indexing &&
-         static_cast<Int>(pm.in_ptr.size()) == n + 1 &&
-         static_cast<Int>(pm.in_rows.size()) == nz_in &&
-         std::equal(pm.in_ptr.begin(), pm.in_ptr.end(), ptrM) &&
-         std::equal(pm.in_rows.begin(), pm.in_rows.end(), rowsM) &&
-         pm.in_iperm == S.iperm();
+                                  const Int* ptrM, bool one_indexing,
+                                  bool parallel) {
+  if (!(pm.valid && pm.S == &S && pm.one_indexing == one_indexing &&
+        static_cast<Int>(pm.in_ptr.size()) == n + 1 &&
+        static_cast<Int>(pm.in_rows.size()) == nz_in &&
+        std::equal(pm.in_ptr.begin(), pm.in_ptr.end(), ptrM) &&
+        pm.in_iperm == S.iperm()))
+    return false;
+  std::atomic<bool> equal{true};
+  parallelBlocks(parallel, nz_in, [&](Int64 begin, Int64 end) {
+    if (!std::equal(pm.in_rows.begin() + begin, pm.in_rows.begin() + end,
+                    rowsM + begin))
+      equal.store(false, std::memory_order_relaxed);
+  });
+  return equal.load(std::memory_order_relaxed);
 }
 
 Factorise::Factorise(const Symbolic& S, Int n, Int nz, const Int* rowsM,
@@ -83,6 +103,10 @@ Factorise::Factorise(const Symbolic& S, Int n, Int nz, const Int* rowsM,
       ptrM_{pm.ptr},
       valM_{pm.val},
       S_{S},
+      first_child_{S.firstChild()},
+      next_child_{S.nextChild()},
+      first_child_reverse_{S.firstChildReverse()},
+      next_child_reverse_{S.nextChildReverse()},
       sn_columns_{sn_columns},
       logger_{logger},
       data_{data},
@@ -103,75 +127,133 @@ Factorise::Factorise(const Symbolic& S, Int n, Int nz, const Int* rowsM,
     return;
   }
 
-  // The permuted matrix has fixed pattern. Build it the first time, then only
-  // scatter the new values.
-  if (!permutedMatrixMatches(pm_, S_, n, nz, rowsM, ptrM,
-                             FH_opt_.one_indexing))
-    buildPermutedMatrix(pm_, S_, n, nz, rowsM, ptrM, FH_opt_.one_indexing);
+  // The work below is proportional to the size of the matrix and is done
+  // before every factorisation. When the tree is processed in parallel, split
+  // it into blocks of independent entries (columns), so that the results are
+  // identical to the serial loops.
+  const bool parallel = FH_opt_.parallel_tree || FH_opt_.parallel_subtrees;
 
-  for (Int k = 0; k < nz; ++k) {
-    const Int pos = pm_.map[k];
-    if (pos >= 0) pm_.val[pos] = valM[k];
-  }
+  // The permuted matrix has fixed pattern. Build it the first time, then only
+  // gather the new values.
+  if (!permutedMatrixMatches(pm_, S_, n, nz, rowsM, ptrM, FH_opt_.one_indexing,
+                             parallel))
+    buildPermutedMatrix(pm_, S_, n, nz, rowsM, ptrM, FH_opt_.one_indexing);
 
   nzM_ = ptrM_.back();
 
-  // create linked lists of children in supernodal elimination tree
-  childrenLinkedList(S_.snParent(), first_child_, next_child_);
+  // In one pass over the columns: gather the new values of column col, the
+  // largest and smallest diagonal entry in absolute value and the one norm of
+  // column col of M. The one norm sums the strictly lower entries of row col
+  // (in increasing order of column, read from the input), then the entries of
+  // column col (in their order), as the column-wise accumulation would.
+  std::vector<double>& val = pm_.val;
+  std::vector<double>& one_norm_cols = pm_.one_norm_cols;
+  const Int n_blocks =
+      std::max((Int)1, (Int)((n_ + kParallelBlockSize - 1) / kParallelBlockSize));
+  std::vector<double> block_max(n_blocks, 0.0);
+  std::vector<double> block_min(n_blocks, kHighsInf);
+  parallelBlocks(parallel, n_, [&](Int64 begin, Int64 end) {
+    const Int64 block = begin / kParallelBlockSize;
+    double max_diag = 0.0;
+    double min_diag = kHighsInf;
+    for (Int col = begin; col < end; ++col) {
+      double norm = 0.0;
+      for (Int p = pm_.tptr[col]; p < pm_.tptr[col + 1]; ++p)
+        norm += std::abs(valM[pm_.tsrc[p]]);
+      for (Int el = ptrM_[col]; el < ptrM_[col + 1]; ++el) {
+        const double v = valM[pm_.src[el]];
+        val[el] = v;
+        norm += std::abs(v);
+      }
+      one_norm_cols[col] = norm;
 
-  // create reverse linked lists of children
-  first_child_reverse_ = first_child_;
-  next_child_reverse_ = next_child_;
-  reverseLinkedList(first_child_reverse_, next_child_reverse_);
-
-  // compute largest diagonal entry in absolute value
+      const double diag = std::abs(val[ptrM_[col]]);
+      max_diag = std::max(max_diag, diag);
+      min_diag = std::min(min_diag, diag);
+    }
+    block_max[block] = max_diag;
+    block_min[block] = min_diag;
+  });
   max_diag_ = 0.0;
   min_diag_ = kHighsInf;
-  for (Int col = 0; col < n_; ++col) {
-    double val = std::abs(valM_[ptrM_[col]]);
-    max_diag_ = std::max(max_diag_, val);
-    min_diag_ = std::min(min_diag_, val);
-  }
-
-  // one norm of columns of M
-  std::vector<double>& one_norm_cols = pm_.one_norm_cols;
-  std::fill(one_norm_cols.begin(), one_norm_cols.end(), 0.0);
-  for (Int col = 0; col < n_; ++col) {
-    for (Int el = ptrM_[col]; el < ptrM_[col + 1]; ++el) {
-      Int row = rowsM_[el];
-      double val = valM_[el];
-      one_norm_cols[col] += std::abs(val);
-      if (row != col) one_norm_cols[row] += std::abs(val);
-    }
+  for (Int block = 0; block < n_blocks; ++block) {
+    max_diag_ = std::max(max_diag_, block_max[block]);
+    min_diag_ = std::min(min_diag_, block_min[block]);
   }
   M_norm1_ = *std::max_element(one_norm_cols.begin(), one_norm_cols.end());
 
   data_.setNorms(M_norm1_, max_diag_);
 }
 
-void Factorise::processSupernode(Int sn) {
+void Factorise::processSubtree(Int root) {
+  // Process the subtree rooted at root serially, using a local CliqueStack.
+  // The clique of root is not put on the stack, because it is used by tasks
+  // outside of this subtree.
+
+  CliqueStack stack;
+  stack.init(S_.stackSubtree(root));
+
+  for (Int sn = S_.firstDesc(root); sn <= root; ++sn) {
+    processSupernode(sn, &stack, root);
+    if (flag_stop_.load(std::memory_order_relaxed)) return;
+  }
+}
+
+void Factorise::processSupernode(Int sn, CliqueStack* st, Int subtree_root) {
   // Assemble frontal matrix for supernode sn, perform partial factorisation and
   // store the result.
 
   highs::parallel::TaskGroup tg;
   HIPO_CLOCK_CREATE;
 
-  const bool parallel = FH_opt_.parallel_tree;
-  const bool serial = !parallel;
+  // Cliques of children are found in schur_contribution_ if the tree is
+  // processed in parallel, in the CliqueStack otherwise.
+  const bool serial = st != nullptr;
+  const bool parallel = !serial;
+  // The clique of the supernode is stored in the CliqueStack, unless it is the
+  // root of a serial subtree.
+  const bool clique_on_stack = serial && sn != subtree_root;
 
   if (flag_stop_.load(std::memory_order_relaxed)) return;
 
+  if (parallel && serial_root_ && !serial_root_->empty() &&
+      (*serial_root_)[sn]) {
+    processSubtree(sn);
+    return;
+  }
+
+  // With many children, spawning one task per child in a loop would fill the
+  // task deque of this thread (beyond its capacity the remaining spawns run
+  // inline, i.e. serially). The children are then processed with a recursive
+  // split instead, and all of them are finished before any is assembled.
+  bool children_done = false;
   if (parallel) {
-    // spawn children of this supernode in forward order
-    Int child_to_spawn = first_child_[sn];
-    while (child_to_spawn != -1) {
-      tg.spawn([=]() { processSupernode(child_to_spawn); });
-      child_to_spawn = next_child_[child_to_spawn];
+    Int num_children = 0;
+    for (Int c = first_child_[sn]; c != -1; c = next_child_[c]) {
+      if (++num_children > kTreeMaxSpawnChildren) break;
     }
 
-    // wait for first child to finish, before starting the parent (if there is a
-    // first child)
-    if (first_child_[sn] != -1) tg.sync();
+    if (num_children > kTreeMaxSpawnChildren) {
+      std::vector<Int> children;
+      for (Int c = first_child_[sn]; c != -1; c = next_child_[c])
+        children.push_back(c);
+      highs::parallel::for_each(
+          0, (Int)children.size(), [&](Int begin, Int end) {
+            for (Int i = begin; i < end; ++i) processSupernode(children[i]);
+          });
+      children_done = true;
+    } else {
+      // spawn children of this supernode in forward order
+      Int child_to_spawn = first_child_[sn];
+      while (child_to_spawn != -1) {
+        tg.spawn([=]() { processSupernode(child_to_spawn); });
+        child_to_spawn = next_child_[child_to_spawn];
+      }
+
+      // wait for first child to finish, before starting the parent (if there
+      // is a first child)
+      if (first_child_[sn] != -1) tg.sync();
+    }
   }
 
   // ===================================================
@@ -186,9 +268,9 @@ void Factorise::processSupernode(Int sn) {
   // When the tree is processed in serial, use CliqueStack to store the cliques.
   // Otherwise, use local storage in FormatHandler.
   double* clique_ptr = nullptr;
-  if (serial) {
+  if (clique_on_stack) {
     bool reallocation = false;
-    clique_ptr = stack_->setup(S_.cliqueSize(sn), reallocation);
+    clique_ptr = st->setup(S_.cliqueSize(sn), sn_on_top_[sn], reallocation);
     if (reallocation && logger_)
       logger_->printInfo("Reallocation of CliqueStack\n");
   }
@@ -235,7 +317,7 @@ void Factorise::processSupernode(Int sn) {
 
     if (parallel) {
       // sync with spawned child, apart from the first one
-      if (child_sn != first_child_reverse_[sn]) tg.sync();
+      if (!children_done && child_sn != first_child_reverse_[sn]) tg.sync();
 
       if (flag_stop_.load(std::memory_order_relaxed)) return;
 
@@ -249,19 +331,28 @@ void Factorise::processSupernode(Int sn) {
         flag_stop_.store(true, std::memory_order_relaxed);
         return;
       }
+    } else if (subtree_cliques_ && (*serial_root_)[child_sn]) {
+      // root of a subtree processed in parallel before
+      child_clique = schur_contribution_[child_sn].data();
+      if (!child_clique) {
+        if (logger_)
+          logger_->printInfo("Missing child supernode contribution\n");
+        flag_stop_.store(true, std::memory_order_relaxed);
+        return;
+      }
     } else {
       Int child;
-      child_clique = stack_->getChild(child);
+      child_clique = st->getChild(child);
       assert(child == child_sn);
     }
 
     FH->assembleChild(child_sn, child_clique);
 
     // Schur contribution of the child is no longer needed
-    if (parallel) {
+    if (parallel || (subtree_cliques_ && (*serial_root_)[child_sn])) {
       freeVector(schur_contribution_[child_sn]);
     } else {
-      stack_->popChild();
+      st->popChild();
     }
 
     // move on to the next child
@@ -290,6 +381,23 @@ void Factorise::processSupernode(Int sn) {
   }
   HIPO_CLOCK_STOP(2, data_, kTimeFactoriseDenseFact);
 
+  if (FH_opt_.pivoting) {
+    // which blocks of columns of sn require swaps, while swaps_[sn] is hot
+    const Int nb = FH_opt_.nb;
+    const Int n_blocks = (sn_size - 1) / nb + 1;
+    std::vector<char>& any_swaps = any_swaps_[sn];
+    any_swaps.assign(n_blocks, 0);
+    for (Int j = 0; j < n_blocks; ++j) {
+      const Int jb = std::min(nb, sn_size - nb * j);
+      for (Int i = 0; i < jb; ++i) {
+        if (swaps_[sn][nb * j + i] != i) {
+          any_swaps[j] = 1;
+          break;
+        }
+      }
+    }
+  }
+
   HIPO_CLOCK_START(2);
   // compute largest elements in factorisation
   FH->extremeEntries();
@@ -297,7 +405,7 @@ void Factorise::processSupernode(Int sn) {
   // terminate the format handler
   FH->terminate(schur_contribution_[sn]);
 
-  if (serial) stack_->pushWork(sn);
+  if (clique_on_stack) st->pushWork(sn);
 
   TSAN_ANNOTATE_HAPPENS_BEFORE(&schur_contribution_[sn]);
 
@@ -310,21 +418,73 @@ void Factorise::processTreeSerial() {
     flag_stop_.store(true, std::memory_order_relaxed);
     return;
   }
-  if (stack_->empty()) stack_->init(S_.maxStackSize());
+  // reset the stack (it keeps its memory from previous factorisations)
+  stack_->init(S_.maxStackSize());
   for (Int sn = 0; sn < S_.sn(); ++sn) {
-    processSupernode(sn);
+    processSupernode(sn, stack_);
   }
 }
 
 void Factorise::processTreeParallel() {
-  highs::parallel::TaskGroup tg;
-  // spawn roots
+  serial_root_ = &S_.serialRoots(highs::parallel::num_threads());
+
+  // The roots are processed with a recursive split (a forest may have far more
+  // roots than the task deque of one thread can hold; spawning them in a loop
+  // would run all but the first few thousand serially).
+  std::vector<Int> roots;
   for (Int sn = 0; sn < S_.sn(); ++sn) {
-    if (S_.snParent(sn) == -1) {
-      tg.spawn([=]() { processSupernode(sn); });
-    }
+    if (S_.snParent(sn) == -1) roots.push_back(sn);
   }
-  tg.taskWait();
+  if ((Int)roots.size() > kTreeMaxSpawnChildren) {
+    highs::parallel::for_each(0, (Int)roots.size(), [&](Int begin, Int end) {
+      for (Int i = begin; i < end; ++i) processSupernode(roots[i]);
+    });
+  } else {
+    highs::parallel::TaskGroup tg;
+    for (Int sn : roots) tg.spawn([=]() { processSupernode(sn); });
+    tg.taskWait();
+  }
+}
+
+void Factorise::processTreeSubtrees() {
+  // The tree is not processed in parallel (its critical path is long), but the
+  // subtrees below the cutoff are independent of each other and of the rest of
+  // the tree: process them in parallel first, each serially with its own stack
+  // (as with the tree in parallel), leaving the clique of each subtree root in
+  // schur_contribution_. Then process the remaining supernodes serially with
+  // the CliqueStack, in the same order as processTreeSerial. Every supernode
+  // does the same operations in the same order as in processTreeSerial.
+  const std::vector<char>& serial_root =
+      S_.serialRoots(highs::parallel::num_threads());
+  if (serial_root.empty() || !stack_) {
+    processTreeSerial();
+    return;
+  }
+  serial_root_ = &serial_root;
+
+  std::vector<Int> roots;
+  for (Int sn = 0; sn < S_.sn(); ++sn)
+    if (serial_root[sn]) roots.push_back(sn);
+  highs::parallel::for_each(0, (Int)roots.size(), [&](Int begin, Int end) {
+    for (Int i = begin; i < end; ++i) processSubtree(roots[i]);
+  });
+  if (flag_stop_.load(std::memory_order_relaxed)) return;
+
+  subtree_cliques_ = true;
+  stack_->init(S_.maxStackSize());
+  // the subtrees are contiguous ranges of supernodes ending in their root
+  Int next = 0;
+  for (Int root : roots) {
+    for (Int sn = next; sn < S_.firstDesc(root); ++sn) {
+      processSupernode(sn, stack_);
+      if (flag_stop_.load(std::memory_order_relaxed)) return;
+    }
+    next = root + 1;
+  }
+  for (Int sn = next; sn < S_.sn(); ++sn) {
+    processSupernode(sn, stack_);
+    if (flag_stop_.load(std::memory_order_relaxed)) return;
+  }
 }
 
 bool Factorise::run(Numeric& num) {
@@ -337,6 +497,8 @@ bool Factorise::run(Numeric& num) {
   total_reg_ = std::move(num.total_reg_);
   swaps_ = std::move(num.swaps_);
   pivot_2x2_ = std::move(num.pivot_2x2_);
+  any_swaps_ = std::move(num.any_swaps_);
+  schur_contribution_ = std::move(num.schur_contribution_);
 
   total_reg_.assign(n_, 0.0);
 
@@ -344,13 +506,28 @@ bool Factorise::run(Numeric& num) {
   schur_contribution_.resize(S_.sn());
   swaps_.resize(S_.sn());
   pivot_2x2_.resize(S_.sn());
+  if (FH_opt_.pivoting) any_swaps_.resize(S_.sn());
 
   // This should actually allocate only the first time, then sn_columns_ reuses
   // the memory of previous factorisations.
   sn_columns_.resize(S_.sn());
 
+  // parity of the depth of each supernode (parents come after children)
+  sn_on_top_.resize(S_.sn());
+  for (Int sn = S_.sn() - 1; sn >= 0; --sn) {
+    const Int parent = S_.snParent(sn);
+    sn_on_top_[sn] = parent == -1 ? 0 : !sn_on_top_[parent];
+  }
+
   if (FH_opt_.parallel_tree) {
+    // Owners waiting on stolen children (e.g. the for_each over the children
+    // of a wide node) keep stealing instead of sleeping: the waits near the
+    // top of the tree are long chains, and sleeping owners leave cores idle.
+    HighsTaskExecutor::NoSleepScope no_sleep;
     processTreeParallel();
+  } else if (FH_opt_.parallel_subtrees) {
+    HighsTaskExecutor::NoSleepScope no_sleep;
+    processTreeSubtrees();
   } else {
     processTreeSerial();
   }
@@ -360,10 +537,28 @@ bool Factorise::run(Numeric& num) {
     num.total_reg_ = std::move(total_reg_);
     num.swaps_ = std::move(swaps_);
     num.pivot_2x2_ = std::move(pivot_2x2_);
+    num.any_swaps_ = std::move(any_swaps_);
+    num.any_swaps_ready_ = false;
+    // contributions left by the interrupted factorisation are not needed
+    for (std::vector<double>& clique : schur_contribution_) freeVector(clique);
+    num.schur_contribution_ = std::move(schur_contribution_);
     return true;
   }
 
-  permuteVector(total_reg_, S_.iperm());
+  // permuteVector(total_reg_, S_.iperm()), into the buffer kept in num
+  {
+    std::vector<double> permuted = std::move(num.total_reg_scratch_);
+    permuted.resize(n_);
+    const Int* iperm = S_.iperm().data();
+    const double* reg = total_reg_.data();
+    double* out = permuted.data();
+    parallelBlocks(FH_opt_.parallel_tree || FH_opt_.parallel_subtrees, n_,
+                   [&](Int64 begin, Int64 end) {
+      for (Int64 i = begin; i < end; ++i) out[i] = reg[iperm[i]];
+    });
+    num.total_reg_scratch_ = std::move(total_reg_);
+    total_reg_ = std::move(permuted);
+  }
 
   // move factorisation to numerical object
   num.S_ = &S_;
@@ -371,6 +566,11 @@ bool Factorise::run(Numeric& num) {
   num.total_reg_ = std::move(total_reg_);
   num.swaps_ = std::move(swaps_);
   num.pivot_2x2_ = std::move(pivot_2x2_);
+  num.any_swaps_ = std::move(any_swaps_);
+  num.any_swaps_ready_ = FH_opt_.pivoting;
+  // every contribution was freed when its parent assembled it (roots have no
+  // contribution), so the vector holds only empty entries
+  num.schur_contribution_ = std::move(schur_contribution_);
   num.data_ = &data_;
   num.options_ = &FH_opt_;
 

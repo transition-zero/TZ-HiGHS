@@ -25,6 +25,8 @@ class FactorHighsSolver : public LinearSolver {
   Options& options_;
 
   std::vector<double> as_buffer_;
+  // tree off, but its subtrees below the cutoff processed in parallel
+  bool parallel_subtrees_ = false;
 
   std::string ordering_AS_ = "none";
   std::string ordering_NE_ = "none";

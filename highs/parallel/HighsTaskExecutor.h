@@ -51,6 +51,9 @@ class HighsTaskExecutor {
 
   std::atomic<int> referenceCount;
   std::atomic<bool> hasStopped{false};
+  // number of active scopes in which a thread waiting for a stolen task keeps
+  // stealing instead of sleeping (see NoSleepScope)
+  std::atomic<int> noSleepScopes{0};
 
   cache_aligned::shared_ptr<HighsSplitDeque::WorkerBunk> workerBunk;
   std::vector<cache_aligned::unique_ptr<HighsSplitDeque>> workerDeques;
@@ -177,6 +180,33 @@ class HighsTaskExecutor {
     }
   }
 
+  // While at least one NoSleepScope is alive, a thread that waits for a task
+  // stolen from it keeps stealing work until that task finishes, instead of
+  // blocking after kMicroSecsBeforeSleep. Meant for parallel regions with deep
+  // chains of waits (e.g. a multifrontal factorisation), where sleeping owners
+  // leave cores idle. The setting is shared by all threads of the executor.
+  class NoSleepScope {
+    HighsTaskExecutor* executor;
+
+   public:
+    NoSleepScope() : executor(threadLocalExecutorHandle().ptr) {
+      if (executor)
+        executor->noSleepScopes.fetch_add(1, std::memory_order_relaxed);
+    }
+    ~NoSleepScope() {
+      if (executor)
+        executor->noSleepScopes.fetch_sub(1, std::memory_order_relaxed);
+    }
+    NoSleepScope(const NoSleepScope&) = delete;
+    NoSleepScope& operator=(const NoSleepScope&) = delete;
+  };
+
+  static bool noSleepActive() {
+    HighsTaskExecutor* executor = threadLocalExecutorHandle().ptr;
+    return executor &&
+           executor->noSleepScopes.load(std::memory_order_relaxed) > 0;
+  }
+
   static void sync_stolen_task(HighsSplitDeque* localDeque,
                                HighsTask* stolenTask) {
     HighsSplitDeque* stealer;
@@ -202,6 +232,10 @@ class HighsTaskExecutor {
 
         if (numMicroSecs < HighsSchedulerConstants::kMicroSecsBeforeSleep)
           numTries *= 2;
+        else if (noSleepActive())
+          // keep helping instead of sleeping, but give up the time slice
+          // between rounds in case threads are oversubscribed
+          std::this_thread::yield();
         else
           break;
       }

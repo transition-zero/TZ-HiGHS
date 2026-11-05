@@ -1,5 +1,6 @@
 #include "Symbolic.h"
 
+#include <algorithm>
 #include <iostream>
 
 #include "FactorHighsSettings.h"
@@ -38,6 +39,54 @@ Int64 Symbolic::maxStackSize() const { return max_stack_size_; }
 Int Symbolic::largestFront() const { return largest_front_; }
 double Symbolic::storage() const { return serial_storage_; }
 Int Symbolic::depth() const { return tree_depth_; }
+Int Symbolic::firstDesc(Int sn) const { return first_desc_[sn]; }
+Int64 Symbolic::stackSubtree(Int sn) const { return stack_subtrees_[sn]; }
+
+void Symbolic::serialRoots(Int threads, std::vector<char>& serial_root) const {
+  serial_root.clear();
+  if (sn_ == 0 || first_desc_.size() != (size_t)sn_ ||
+      stack_subtrees_.size() != (size_t)sn_)
+    return;
+
+  // Subtrees with little work are processed serially in a single task, to avoid
+  // spawning a task (and allocating cliques) for each supernode. The cost of a
+  // subtree is its dense flops plus a fixed cost per supernode, to account for
+  // assembly and task overheads. The cutoff is chosen so that, in total, there
+  // are plenty of tasks to balance the load among threads.
+  std::vector<double> cost(subtree_ops_);
+  std::vector<Int> count(sn_, 1);
+  for (Int sn = 0; sn < sn_; ++sn) {
+    const Int parent = sn_parent_[sn];
+    if (parent != -1) count[parent] += count[sn];
+  }
+  for (Int sn = 0; sn < sn_; ++sn) {
+    // check that the subtree is the contiguous range of supernodes ending in sn
+    if (count[sn] != sn - first_desc_[sn] + 1) return;
+    cost[sn] += kSubtreeNodeOps * count[sn];
+  }
+
+  double total_cost{};
+  for (Int sn = 0; sn < sn_; ++sn)
+    if (sn_parent_[sn] == -1) total_cost += cost[sn];
+
+  const double cutoff = std::max(
+      kSubtreeMinOps,
+      total_cost / (kSubtreeTasksPerThread * std::max(threads, (Int)1)));
+
+  serial_root.assign(sn_, 0);
+  for (Int sn = 0; sn < sn_; ++sn) {
+    const Int parent = sn_parent_[sn];
+    if (cost[sn] <= cutoff && (parent == -1 || cost[parent] > cutoff))
+      serial_root[sn] = 1;
+  }
+}
+const std::vector<char>& Symbolic::serialRoots(Int threads) const {
+  if (serial_root_threads_ != threads) {
+    serialRoots(threads, serial_root_cache_);
+    serial_root_threads_ = threads;
+  }
+  return serial_root_cache_;
+}
 double Symbolic::solveTreeSpeedup() const {
   return ops_solve_ / critops_solve_;
 }
@@ -79,6 +128,21 @@ void Symbolic::print(const Logger& logger, bool verbose) const {
     log_stream << textline("Max tree speedup:") << fix(flops_ / critops_, 0, 2)
                << '\n';
     log_stream << textline("Tree depth:") << integer(tree_depth_, 0) << '\n';
+    {
+      std::vector<Int> num_children(sn_, 0);
+      Int roots = 0;
+      for (Int sn = 0; sn < sn_; ++sn) {
+        if (sn_parent_[sn] == -1)
+          ++roots;
+        else
+          ++num_children[sn_parent_[sn]];
+      }
+      const Int max_children =
+          sn_ > 0 ? *std::max_element(num_children.begin(), num_children.end())
+                  : 0;
+      log_stream << textline("Tree roots:") << integer(roots, 0)
+                 << ", max children " << integer(max_children, 0) << '\n';
+    }
     log_stream << textline("Number of solve tasks:")
                << integer(schedule_solve_.count(), 0) << '\n';
     log_stream << textline("Solve tree speedup:")

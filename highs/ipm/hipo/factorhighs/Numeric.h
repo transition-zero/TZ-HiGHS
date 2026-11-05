@@ -26,17 +26,31 @@ class Numeric {
   // indicates whether a block of columns in a supernode has any non-identical
   // swap
   std::vector<std::vector<char>> any_swaps_{};
+  // true if any_swaps_ was filled by the factorisation that produced swaps_
+  bool any_swaps_ready_{false};
 
   std::vector<std::vector<double>> pivot_2x2_{};
   const Symbolic* S_;
   DataCollector* data_ = nullptr;
   const FHoptions* options_;
   std::unique_ptr<SolveHandler> SH_;
+  // what SH_ was built from; it is reused while these do not change
+  Int64 SH_symbolic_id_{-1};
+  const void* SH_key_[3]{};
+  bool SH_parallel_[2]{};
 
   friend class Factorise;
 
   // dynamic regularisation applied to the matrix
   std::vector<double> total_reg_{};
+
+  // Storage kept between factorisations, so that Factorise does not allocate
+  // and free it every time: the contributions of the supernodes (all empty
+  // when a factorisation ends).
+  std::vector<std::vector<double>> schur_contribution_{};
+  // the regularisation of the previous factorisation, reused as the buffer
+  // into which total_reg_ is permuted
+  std::vector<double> total_reg_scratch_{};
 
   void computeAnySwaps();
 

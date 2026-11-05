@@ -110,7 +110,30 @@ class Symbolic {
   std::vector<std::vector<Int64>> clique_block_start_{};
 
   Int64 max_stack_size_{};
+
+  // Subtree information (supernodes are in postorder, so the subtree of sn is
+  // the range [first_desc_[sn], sn]).
+  std::vector<Int64> stack_subtrees_{};
+  std::vector<double> subtree_ops_{};
+  std::vector<Int> first_desc_{};
+
   Int tree_depth_{};
+
+  // Linked lists of children in the supernodal elimination tree (forward and
+  // reverse order), computed once from sn_parent_ and used by every
+  // factorisation.
+  std::vector<Int> first_child_{};
+  std::vector<Int> next_child_{};
+  std::vector<Int> first_child_reverse_{};
+  std::vector<Int> next_child_reverse_{};
+
+  // Identifies the analyse that filled this object (distinct for every
+  // analyse in the process), so that objects built from it can be reused.
+  Int64 id_{};
+
+  // serialRoots(threads) for the last value of threads it was called with.
+  mutable std::vector<char> serial_root_cache_{};
+  mutable Int serial_root_threads_{-1};
 
   TreeSchedule schedule_solve_;
 
@@ -119,6 +142,7 @@ class Symbolic {
  public:
   // provide const access to symbolic factorisation
   bool empty() const { return empty_; }
+  Int64 id() const { return id_; }
   Int64 nz() const;
   double flops() const;
   double spops() const;
@@ -138,6 +162,23 @@ class Symbolic {
   Int64 maxStackSize() const;
   Int largestFront() const;
   Int depth() const;
+  Int firstDesc(Int sn) const;
+  Int64 stackSubtree(Int sn) const;
+  // For tree parallelism: serial_root[sn] is nonzero if the subtree rooted at
+  // sn is small enough to be processed serially, in one task, and sn is the
+  // root of a maximal such subtree. Empty if subtrees cannot be used.
+  void serialRoots(Int threads, std::vector<char>& serial_root) const;
+  // Same, computed only the first time it is called with a given number of
+  // threads. Not thread-safe: call it before spawning tasks.
+  const std::vector<char>& serialRoots(Int threads) const;
+  const std::vector<Int>& firstChild() const { return first_child_; }
+  const std::vector<Int>& nextChild() const { return next_child_; }
+  const std::vector<Int>& firstChildReverse() const {
+    return first_child_reverse_;
+  }
+  const std::vector<Int>& nextChildReverse() const {
+    return next_child_reverse_;
+  }
   double solveTreeSpeedup() const;
   double storage() const;
   const std::vector<Int64>& ptr() const;

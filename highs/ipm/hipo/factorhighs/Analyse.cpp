@@ -1,6 +1,7 @@
 #include "Analyse.h"
 
 #include <algorithm>
+#include <atomic>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -1205,7 +1206,8 @@ void Analyse::computeStackSize() {
   // serially.
 
   std::vector<Int64> clique_entries(sn_count_);
-  std::vector<Int64> stack_subtrees(sn_count_);
+  std::vector<Int64>& stack_subtrees = stack_subtrees_;
+  stack_subtrees.assign(sn_count_, 0);
   Int64 total_frontal{};
 
   // initialise data of supernodes
@@ -1264,6 +1266,23 @@ void Analyse::computeStackSize() {
   // factorisation and the maximum size of the stack. Times 8 to obtain the
   // number of bytes.
   serial_storage_ = (total_frontal + max_stack_size_) * 8;
+
+  // Subtree information, used to choose which subtrees are processed serially
+  // when the tree is processed in parallel. Supernodes are in postorder, so
+  // the subtree of sn is the range [first_desc_[sn], sn].
+  subtree_ops_.assign(sn_count_, 0.0);
+  first_desc_.resize(sn_count_);
+  for (Int sn = 0; sn < sn_count_; ++sn) first_desc_[sn] = sn;
+  for (Int sn = 0; sn < sn_count_; ++sn) {
+    const Int sz = sn_start_[sn + 1] - sn_start_[sn];
+    const Int fr = ptr_sn_[sn + 1] - ptr_sn_[sn];
+    subtree_ops_[sn] += snFlops(sz, fr - sz);
+    const Int parent = sn_parent_[sn];
+    if (parent != -1) {
+      subtree_ops_[parent] += subtree_ops_[sn];
+      first_desc_[parent] = std::min(first_desc_[parent], first_desc_[sn]);
+    }
+  }
 }
 
 void Analyse::computeTreeScheduleSolve() {
@@ -1415,6 +1434,9 @@ Int Analyse::run(Symbolic& S) {
   S.serial_storage_ = serial_storage_;
   S.flops_ = dense_ops_;
   S.max_stack_size_ = max_stack_size_;
+  S.stack_subtrees_ = std::move(stack_subtrees_);
+  S.subtree_ops_ = std::move(subtree_ops_);
+  S.first_desc_ = std::move(first_desc_);
   S.tree_depth_ = maxDepthTree(sn_parent_);
   S.ops_solve_ = ops_solve_;
   S.critops_solve_ = critical_ops_solve_;
@@ -1444,6 +1466,16 @@ Int Analyse::run(Symbolic& S) {
   S.rows_ = std::move(rows_sn_);
   S.ptr_ = std::move(ptr_sn_);
   S.sn_parent_ = std::move(sn_parent_);
+  childrenLinkedList(S.sn_parent_, S.first_child_, S.next_child_);
+  S.first_child_reverse_ = S.first_child_;
+  S.next_child_reverse_ = S.next_child_;
+  reverseLinkedList(S.first_child_reverse_, S.next_child_reverse_);
+  {
+    static std::atomic<Int64> analyse_count{0};
+    S.id_ = ++analyse_count;
+  }
+  S.serial_root_cache_.clear();
+  S.serial_root_threads_ = -1;
   S.sn_start_ = std::move(sn_start_);
   S.relind_cols_ = std::move(relind_cols_);
   S.relind_clique_ = std::move(relind_clique_);

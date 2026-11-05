@@ -37,6 +37,19 @@ const Int kMaxIterRelax = 20;
 const Int kSnSizeRelax = 16;
 const double kSpopsWeightSn = 50.0;
 
+// tree parallelism: subtrees with cost below the cutoff are processed serially
+// in a single task. Cost is dense flops plus kSubtreeNodeOps per supernode; the
+// cutoff is total cost / (kSubtreeTasksPerThread * threads), at least
+// kSubtreeMinOps.
+const double kSubtreeNodeOps = 2000.0;
+const double kSubtreeMinOps = 1e5;
+const double kSubtreeTasksPerThread = 16.0;
+// tree parallelism: a supernode with more children than this (and a forest
+// with more roots) processes them with a recursive split instead of one spawn
+// per child (the task deque of a thread holds 8192 tasks). Below it the spawn
+// loop is kept: the recursive split costs more on ordinary trees.
+const Int kTreeMaxSpawnChildren = 2048;
+
 // dense factorisation
 const double kAlphaBK = 0.01;  //(sqrt(17.0) + 1.0) / 8.0;
 const Int kBlockGrainSize = 1;

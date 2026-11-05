@@ -147,7 +147,7 @@ class FHsolver {
   // regularisation is applied.
   void setPivoting(bool pivoting);
 
-  void setParallel(bool tree, bool node);
+  void setParallel(bool tree, bool node, bool subtrees = false);
   void setParallelSolve(bool forward, bool backward, bool diag);
 
   // Pass the Logger object to be used for logging. Alternatively, printf can be

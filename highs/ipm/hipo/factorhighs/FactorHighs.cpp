@@ -59,9 +59,10 @@ void FHsolver::setRecordTotalReg(bool record_total) {
   options_.record_total_reg = record_total;
 }
 
-void FHsolver::setParallel(bool tree, bool node) {
+void FHsolver::setParallel(bool tree, bool node, bool subtrees) {
   options_.parallel_tree = tree;
   options_.parallel_node = node;
+  options_.parallel_subtrees = subtrees && !tree;
 }
 
 void FHsolver::setParallelSolve(bool forward, bool backward, bool diag) {

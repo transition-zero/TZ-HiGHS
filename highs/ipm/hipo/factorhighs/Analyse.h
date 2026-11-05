@@ -77,6 +77,9 @@ class Analyse {
   double serial_storage_{};
 
   Int64 max_stack_size_{};
+  std::vector<Int64> stack_subtrees_{};
+  std::vector<double> subtree_ops_{};
+  std::vector<Int> first_desc_{};
 
   std::vector<std::vector<Int64>> clique_block_start_{};
 
