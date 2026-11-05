@@ -394,8 +394,13 @@ Int FactorHighsSolver::chooseOrdering(const std::vector<Int>& rows,
 
   // compute full-format matrix without diagonal entries
   std::vector<Int> full_ptr, full_rows;
-  fullFromLower(ptr.size() - 1, rows.size(), ptr.data(), rows.data(), full_ptr,
-                full_rows);
+  if (fullFromLower(ptr.size() - 1, rows.size(), ptr.data(), rows.data(),
+                    full_ptr, full_rows)) {
+    // the orderings index the full matrix with Int
+    logger_.printInfo("Integer overflow forming full %s matrix for ordering\n",
+                      nla.c_str());
+    return kErrorOverflow;
+  }
   Int n = full_ptr.size() - 1;
   std::vector<Int> perm(n), iperm(n);
 
@@ -404,6 +409,7 @@ Int FactorHighsSolver::chooseOrdering(const std::vector<Int>& rows,
   std::vector<Symbolic> symbolics(k, S);
 
   auto run_ordering_and_analyse = [&](Int i) {
+    Int amd_status = 0;
     logger_.printInfo("Running %s for %s\n", orderings_to_try[i].c_str(),
                       nla.c_str());
 
@@ -418,7 +424,10 @@ Int FactorHighsSolver::chooseOrdering(const std::vector<Int>& rows,
         Int status =
             FH_.reorderAmd(n, rows.size(), full_rows.data(), full_ptr.data(),
                            permutations[i].data(), true);
-        if (status) failure[i] = true;
+        if (status) {
+          failure[i] = true;
+          amd_status = status;
+        }
 
       } else if (orderings_to_try[i] == kHipoRcmString) {
         Int status =
@@ -435,8 +444,19 @@ Int FactorHighsSolver::chooseOrdering(const std::vector<Int>& rows,
                       nla.c_str());
 
     if (failure[i]) {
-      logger_.printInfo("Error with %s for %s\n", orderings_to_try[i].c_str(),
-                        nla.c_str());
+      if (orderings_to_try[i] == kHipoAmdString) {
+        // AMD returns -1 also when n or nnz exceed what its integer type
+        // allows, and -2 for an invalid pattern.
+        logger_.printInfo(
+            "Error with %s for %s: status %d (%s), n %d, nnz %lld\n",
+            orderings_to_try[i].c_str(), nla.c_str(), (int)amd_status,
+            amd_status == -1 ? "problem too large or out of memory"
+                             : "invalid input",
+            (int)n, (long long)full_rows.size());
+      } else {
+        logger_.printInfo("Error with %s for %s\n", orderings_to_try[i].c_str(),
+                          nla.c_str());
+      }
       return;
     }
 
