@@ -14,13 +14,75 @@
 
 namespace hipo {
 
+// Build the permuted matrix pattern and the map from input positions to
+// permuted positions. The input values are replaced by their positions, so that
+// the same permute-and-sort code gives the map.
+static void buildPermutedMatrix(PermutedMatrix& pm, const Symbolic& S, Int n,
+                                Int nz_in, const Int* rowsM, const Int* ptrM,
+                                bool one_indexing) {
+  pm.S = &S;
+  pm.one_indexing = one_indexing;
+  pm.in_ptr.assign(ptrM, ptrM + n + 1);
+  pm.in_rows.assign(rowsM, rowsM + nz_in);
+  pm.in_iperm = S.iperm();
+
+  std::vector<Int> ptr = pm.in_ptr;
+  std::vector<Int> rows = pm.in_rows;
+
+  // adjust data if one-based indexing is used
+  if (one_indexing) {
+    for (Int& i : rows) --i;
+    for (Int& i : ptr) --i;
+  }
+
+  std::vector<double> idx(nz_in);
+  for (Int k = 0; k < nz_in; ++k) idx[k] = k;
+
+  // This also removes any entry not in the lower triangle.
+  permuteSym(S.iperm(), ptr, rows, idx, true);
+
+  const Int nz = ptr.back();
+
+  // Double transpose to sort columns
+  std::vector<Int> temp_ptr(n + 1);
+  std::vector<Int> temp_rows(nz);
+  std::vector<double> temp_val(nz);
+  transpose(ptr, rows, idx, temp_ptr, temp_rows, temp_val);
+  pm.ptr.assign(n + 1, 0);
+  pm.rows.assign(nz, 0);
+  idx.assign(nz, 0.0);
+  transpose(temp_ptr, temp_rows, temp_val, pm.ptr, pm.rows, idx);
+
+  pm.map.assign(nz_in, -1);
+  for (Int p = 0; p < nz; ++p) pm.map[static_cast<Int>(idx[p])] = p;
+
+  pm.val.assign(nz, 0.0);
+  pm.one_norm_cols.assign(n, 0.0);
+  pm.valid = true;
+}
+
+static bool permutedMatrixMatches(const PermutedMatrix& pm, const Symbolic& S,
+                                  Int n, Int nz_in, const Int* rowsM,
+                                  const Int* ptrM, bool one_indexing) {
+  return pm.valid && pm.S == &S && pm.one_indexing == one_indexing &&
+         static_cast<Int>(pm.in_ptr.size()) == n + 1 &&
+         static_cast<Int>(pm.in_rows.size()) == nz_in &&
+         std::equal(pm.in_ptr.begin(), pm.in_ptr.end(), ptrM) &&
+         std::equal(pm.in_rows.begin(), pm.in_rows.end(), rowsM) &&
+         pm.in_iperm == S.iperm();
+}
+
 Factorise::Factorise(const Symbolic& S, Int n, Int nz, const Int* rowsM,
                      const Int* ptrM, const double* valM,
                      const FHoptions& FH_opt, const Logger* logger,
                      DataCollector& data,
                      std::vector<std::vector<double>>& sn_columns,
-                     CliqueStack* stack)
-    : S_{S},
+                     CliqueStack* stack, PermutedMatrix& pm)
+    : pm_{pm},
+      rowsM_{pm.rows},
+      ptrM_{pm.ptr},
+      valM_{pm.val},
+      S_{S},
       sn_columns_{sn_columns},
       logger_{logger},
       data_{data},
@@ -41,29 +103,18 @@ Factorise::Factorise(const Symbolic& S, Int n, Int nz, const Int* rowsM,
     return;
   }
 
-  // Make a copy of the matrix to be factorised
-  rowsM_ = std::vector<Int>(rowsM, rowsM + nz);
-  valM_ = std::vector<double>(valM, valM + nz);
-  ptrM_ = std::vector<Int>(ptrM, ptrM + n + 1);
+  // The permuted matrix has fixed pattern. Build it the first time, then only
+  // scatter the new values.
+  if (!permutedMatrixMatches(pm_, S_, n, nz, rowsM, ptrM,
+                             FH_opt_.one_indexing))
+    buildPermutedMatrix(pm_, S_, n, nz, rowsM, ptrM, FH_opt_.one_indexing);
 
-  // adjust data if one-based indexing is used
-  if (FH_opt_.one_indexing) {
-    for (Int& i : rowsM_) --i;
-    for (Int& i : ptrM_) --i;
+  for (Int k = 0; k < nz; ++k) {
+    const Int pos = pm_.map[k];
+    if (pos >= 0) pm_.val[pos] = valM[k];
   }
 
-  // Permute the matrix.
-  // This also removes any entry not in the lower triangle.
-  permute(S_.iperm());
-
   nzM_ = ptrM_.back();
-
-  // Double transpose to sort columns
-  std::vector<Int> temp_ptr(n_ + 1);
-  std::vector<Int> temp_rows(nzM_);
-  std::vector<double> temp_val(nzM_);
-  transpose(ptrM_, rowsM_, valM_, temp_ptr, temp_rows, temp_val);
-  transpose(temp_ptr, temp_rows, temp_val, ptrM_, rowsM_, valM_);
 
   // create linked lists of children in supernodal elimination tree
   childrenLinkedList(S_.snParent(), first_child_, next_child_);
@@ -83,7 +134,8 @@ Factorise::Factorise(const Symbolic& S, Int n, Int nz, const Int* rowsM,
   }
 
   // one norm of columns of M
-  std::vector<double> one_norm_cols(n_, 0.0);
+  std::vector<double>& one_norm_cols = pm_.one_norm_cols;
+  std::fill(one_norm_cols.begin(), one_norm_cols.end(), 0.0);
   for (Int col = 0; col < n_; ++col) {
     for (Int el = ptrM_[col]; el < ptrM_[col + 1]; ++el) {
       Int row = rowsM_[el];
@@ -95,10 +147,6 @@ Factorise::Factorise(const Symbolic& S, Int n, Int nz, const Int* rowsM,
   M_norm1_ = *std::max_element(one_norm_cols.begin(), one_norm_cols.end());
 
   data_.setNorms(M_norm1_, max_diag_);
-}
-
-void Factorise::permute(const std::vector<Int>& iperm) {
-  permuteSym(iperm, ptrM_, rowsM_, valM_, true);
 }
 
 void Factorise::processSupernode(Int sn) {

@@ -12,12 +12,34 @@
 
 namespace hipo {
 
+// Permuted, column-sorted lower triangular copy of the matrix to factorise.
+// The pattern and the map from input nonzeros to permuted positions are
+// computed once and reused by all factorisations of the same matrix pattern.
+struct PermutedMatrix {
+  // identification of the input the cache was built for
+  const Symbolic* S{};
+  bool one_indexing{false};
+  std::vector<Int> in_ptr{};
+  std::vector<Int> in_rows{};
+  std::vector<Int> in_iperm{};
+
+  std::vector<Int> ptr{};
+  std::vector<Int> rows{};
+  // map[k] is the position of input nonzero k in the permuted matrix, or -1 if
+  // the entry is discarded
+  std::vector<Int> map{};
+  std::vector<double> val{};
+  std::vector<double> one_norm_cols{};
+  bool valid{false};
+};
+
 class Factorise {
  public:
   // matrix to factorise
-  std::vector<Int> rowsM_{};
-  std::vector<Int> ptrM_{};
-  std::vector<double> valM_{};
+  PermutedMatrix& pm_;
+  const std::vector<Int>& rowsM_;
+  const std::vector<Int>& ptrM_;
+  const std::vector<double>& valM_;
   Int n_{};
   Int nzM_{};
 
@@ -66,7 +88,6 @@ class Factorise {
 
   CliqueStack* stack_;
 
-  void permute(const std::vector<Int>& iperm);
   void processTreeSerial();
   void processTreeParallel();
   void processSupernode(Int sn);
@@ -75,7 +96,7 @@ class Factorise {
   Factorise(const Symbolic& S, Int n, Int nz, const Int* rowsM, const Int* ptrM,
             const double* valM, const FHoptions& FH_opt, const Logger* logger,
             DataCollector& data, std::vector<std::vector<double>>& sn_columns,
-            CliqueStack* stack);
+            CliqueStack* stack, PermutedMatrix& pm);
 
   bool run(Numeric& num);
 };

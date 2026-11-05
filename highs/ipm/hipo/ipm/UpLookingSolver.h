@@ -33,6 +33,15 @@ class UpLookingSolver : public LinearSolver {
   const double reg_value_ = 2e-7;
 
   std::vector<Int> parent_;
+
+  // pattern-only data computed in setup
+  std::vector<Int> ptrT_, rowsT_;   // permuted upper triangle pattern
+  std::vector<Int64> map_;          // position in val_ of each entry of valT_
+  std::vector<double> valT_;        // permuted upper triangle values
+  std::vector<Int64> patptr_;       // pattern of rows of L
+  std::vector<Int> pat_;
+  std::vector<double> x_;           // factorisation work space
+  std::vector<Int64> next_;
   double flops_;
 
   std::vector<double> as_buffer_;
@@ -44,8 +53,8 @@ class UpLookingSolver : public LinearSolver {
 
   void etreeAndCounts(const std::vector<Int>& ptr, const std::vector<Int>& rows,
                       std::vector<Int64>& colcount);
-  void factor(const std::vector<Int>& ptr, const std::vector<Int>& rows,
-              const std::vector<double>& val);
+  void computeRowPatterns();
+  void factor(const std::vector<double>& val);
   void solve(std::vector<double>& x);
 
  public:

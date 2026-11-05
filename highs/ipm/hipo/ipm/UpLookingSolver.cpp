@@ -42,13 +42,23 @@ void UpLookingSolver::etreeAndCounts(const std::vector<Int>& ptr,
 Int UpLookingSolver::setup() {
   // KktMatrix stores lower triangle, unpermuted.
   // Transform it into upper triangle and permute it.
-  std::vector<Int> ptrT(ptr_.size()), rowsT(rows_.size());
-  transpose(ptr_, rows_, ptrT, rowsT);
-  std::vector<double> empty_val;
-  permuteSym(kkt_.iperm(), ptrT, rowsT, empty_val, false);
+  // Carry the position of each entry in val_ through transpose and
+  // permuteSym, to build a map that is reused at every factorisation.
+  {
+    std::vector<double> idx(rows_.size());
+    for (size_t i = 0; i < idx.size(); ++i) idx[i] = static_cast<double>(i);
+    ptrT_.assign(ptr_.size(), 0);
+    rowsT_.assign(rows_.size(), 0);
+    valT_.assign(rows_.size(), 0.0);
+    transpose(ptr_, rows_, idx, ptrT_, rowsT_, valT_);
+    permuteSym(kkt_.iperm(), ptrT_, rowsT_, valT_, false);
+    map_.resize(valT_.size());
+    for (size_t i = 0; i < valT_.size(); ++i)
+      map_[i] = static_cast<Int64>(valT_[i]);
+  }
 
   std::vector<Int64> colcount;
-  etreeAndCounts(ptrT, rowsT, colcount);
+  etreeAndCounts(ptrT_, rowsT_, colcount);
 
   Int64 nzL{};
   flops_ = 0.0;
@@ -63,6 +73,8 @@ Int UpLookingSolver::setup() {
 
   counts2Ptr(n_, ptrL_.data(), colcount.data());
 
+  computeRowPatterns();
+
   regularisation_.assign(n_, 0.0);
 
   signs_.assign(n_, 1.0);
@@ -73,44 +85,26 @@ Int UpLookingSolver::setup() {
   return kOk;
 }
 
-void UpLookingSolver::factor(const std::vector<Int>& ptr,
-                             const std::vector<Int>& rows,
-                             const std::vector<double>& val) {
-  // Up-looking factorisation.
-  // It computes L one row at a time.
-  // If the first k rows have been computed, then we already have a
-  // factorisation of M(1:k,1:k) = LDL^T (in Matlab notation). The next row of L
-  // is [l^T 1], the next element of D is d, and the next row of M is [b^T a]:
-  //
-  // [ L   ] [D  ] [L^T l] = [ M  b]
-  // [l^T 1] [  d] [    1]   [b^T a]
-  //
-  // Then
-  // - l is found solving LDl = b
-  // - d is found solving l^TDl + d = a
-  //
-  // A must be upper triangular.
-  // L is computed as lower triangular. The diagonal of L is used to store D^-1.
-
+void UpLookingSolver::computeRowPatterns() {
+  // Sparsity pattern of each row of L, by traversing the row subtree (see
+  // ereach in Davis' book). It only depends on the pattern, so it is computed
+  // once. Also fills rowsL_.
   std::vector<HighsBool> mark(n_, false);
   std::vector<Int> stack(n_);
-  Int top = 0;
   std::vector<Int> revpattern(n_);
-  std::vector<double> x(n_, 0.0);
   std::vector<Int64> next = ptrL_;
 
+  patptr_.assign(n_ + 1, 0);
+  pat_.clear();
+  pat_.reserve(rowsL_.size() > static_cast<size_t>(n_)
+                   ? rowsL_.size() - static_cast<size_t>(n_)
+                   : 0);
+
   for (Int row = 0; row < n_; ++row) {
-    // ===================================================================
-    //  Sparsity pattern of row of L
-    // ===================================================================
-    // Compute the sparsity pattern of current row of L by traversing the row
-    // subtree (see ereach in Davis' book)
-
     Int rowcount = 0;
-
-    for (Int el = ptr[row]; el < ptr[row + 1]; ++el) {
-      Int i = rows[el];
-      top = 0;
+    for (Int el = ptrT_[row]; el < ptrT_[row + 1]; ++el) {
+      Int i = rowsT_[el];
+      Int top = 0;
 
       assert(i <= row);
 
@@ -127,33 +121,71 @@ void UpLookingSolver::factor(const std::vector<Int>& ptr,
       }
     }
 
+    for (Int i = 0; i < rowcount; ++i) {
+      const Int col = revpattern[rowcount - 1 - i];
+      pat_.push_back(col);
+      rowsL_[next[col]] = row;
+      next[col]++;
+      mark[col] = false;
+    }
+    patptr_[row + 1] = pat_.size();
+
+    rowsL_[next[row]] = row;
+    next[row]++;
+  }
+}
+
+void UpLookingSolver::factor(const std::vector<double>& val) {
+  // Up-looking factorisation.
+  // It computes L one row at a time.
+  // If the first k rows have been computed, then we already have a
+  // factorisation of M(1:k,1:k) = LDL^T (in Matlab notation). The next row of L
+  // is [l^T 1], the next element of D is d, and the next row of M is [b^T a]:
+  //
+  // [ L   ] [D  ] [L^T l] = [ M  b]
+  // [l^T 1] [  d] [    1]   [b^T a]
+  //
+  // Then
+  // - l is found solving LDl = b
+  // - d is found solving l^TDl + d = a
+  //
+  // A must be upper triangular (ptrT_, rowsT_, permuted).
+  // L is computed as lower triangular. The diagonal of L is used to store D^-1.
+  // The patterns of L and of its rows are computed in setup.
+
+  x_.assign(n_, 0.0);
+  next_ = ptrL_;
+  const Int* rows = rowsT_.data();
+  const Int* pat = pat_.data();
+
+  for (Int row = 0; row < n_; ++row) {
     // ===================================================================
     //  Values of row of L
     // ===================================================================
     // Compute l, by computing L^-1 * b in x, and then multiplying by Dinv
 
-    x[row] = 0.0;
-    for (Int el = ptr[row]; el < ptr[row + 1]; ++el) x[rows[el]] = val[el];
-    double d = x[row];
-    x[row] = 0.0;
+    x_[row] = 0.0;
+    for (Int el = ptrT_[row]; el < ptrT_[row + 1]; ++el)
+      x_[rows[el]] = val[el];
+    double d = x_[row];
+    x_[row] = 0.0;
 
-    for (Int i = 0; i < rowcount; ++i) {
-      const Int col = revpattern[rowcount - 1 - i];
+    const Int64 pbegin = patptr_[row];
+    const Int64 pend = patptr_[row + 1];
+    for (Int64 k = pbegin; k < pend; ++k) {
+      const Int col = pat[k];
 
-      double value = x[col];
-      x[col] = 0.0;
+      double value = x_[col];
+      x_[col] = 0.0;
       assert(rowsL_[ptrL_[col]] == col);
-      for (Int el = ptrL_[col] + 1; el < next[col]; ++el)
-        x[rowsL_[el]] -= valL_[el] * value;
+      for (Int64 el = ptrL_[col] + 1; el < next_[col]; ++el)
+        x_[rowsL_[el]] -= valL_[el] * value;
 
       const double Dinv = valL_[ptrL_[col]];
-      rowsL_[next[col]] = row;
-      valL_[next[col]] = value * Dinv;
+      valL_[next_[col]] = value * Dinv;
 
-      d -= value * valL_[next[col]];
-      next[col]++;
-
-      mark[col] = false;
+      d -= value * valL_[next_[col]];
+      next_[col]++;
     }
 
     // diagonal entry
@@ -170,8 +202,7 @@ void UpLookingSolver::factor(const std::vector<Int>& ptr,
     regularisation_[row] = d - old_pivot;
 
     valL_[ptrL_[row]] = 1.0 / d;
-    rowsL_[next[row]] = row;
-    next[row]++;
+    next_[row]++;
   }
 }
 
@@ -204,14 +235,11 @@ Int UpLookingSolver::factorAS(const std::vector<double>& scaling) {
   kkt_.buildASvalues(scaling);
   info_.times[kMatrixValuesTime] += clock.stop();
 
-  // construct permuted upper triangle
-  std::vector<Int> ptrT(ptr_.size()), rowsT(rows_.size());
-  std::vector<double> valT(val_.size());
-  transpose(ptr_, rows_, val_, ptrT, rowsT, valT);
-  permuteSym(kkt_.iperm(), ptrT, rowsT, valT, false);
+  // values of permuted upper triangle, through cached map
+  for (size_t i = 0; i < map_.size(); ++i) valT_[i] = val_[map_[i]];
 
   clock.start();
-  factor(ptrT, rowsT, valT);
+  factor(valT_);
   info_.times[kFactoriseTime] += clock.stop();
   info_.factor_number++;
 
@@ -226,14 +254,11 @@ Int UpLookingSolver::factorNE(const std::vector<double>& scaling) {
   kkt_.buildNEvalues(scaling);
   info_.times[kMatrixValuesTime] += clock.stop();
 
-  // construct permuted upper triangle
-  std::vector<Int> ptrT(ptr_.size()), rowsT(rows_.size());
-  std::vector<double> valT(val_.size());
-  transpose(ptr_, rows_, val_, ptrT, rowsT, valT);
-  permuteSym(kkt_.iperm(), ptrT, rowsT, valT, false);
+  // values of permuted upper triangle, through cached map
+  for (size_t i = 0; i < map_.size(); ++i) valT_[i] = val_[map_[i]];
 
   clock.start();
-  factor(ptrT, rowsT, valT);
+  factor(valT_);
   info_.times[kFactoriseTime] += clock.stop();
   info_.factor_number++;
 

@@ -4,6 +4,7 @@
 #include "CliqueStack.h"
 #include "DataCollector.h"
 #include "FactorHighsOptions.h"
+#include "Factorise.h"
 #include "Numeric.h"
 #include "Symbolic.h"
 #include "ipm/hipo/auxiliary/Logger.h"
@@ -92,6 +93,9 @@ class FHsolver {
   // This memory is allocated the first time that it is used. Subsequent
   // factorisations reuse the same memory.
   std::vector<std::vector<double>> sn_columns_;
+
+  // Permuted matrix pattern and value map, reused by all factorisations.
+  PermutedMatrix perm_matrix_;
 
  public:
   // Print collected data (if any) and terminate DataCollector
