@@ -159,7 +159,8 @@ Int FHsolver::reorderMetis(Int n, Int nz, const Int* rows, const Int* ptr,
 
   // threads for METIS's RNG-free kernels (dedicated pool inside METIS, not
   // HiGHS tasks); the ordering is identical for any thread count
-  options[METIS_OPTION_NTHREADS] = highs::parallel::num_threads();
+  options[METIS_OPTION_NTHREADS] =
+      metis_threads_ > 0 ? metis_threads_ : highs::parallel::num_threads();
 
   std::vector<Int> iperm(n);
 

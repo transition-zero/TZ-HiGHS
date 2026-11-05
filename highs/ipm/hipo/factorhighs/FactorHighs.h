@@ -89,6 +89,10 @@ class FHsolver {
 
   FHoptions options_{};
 
+  // threads for METIS (0: the HiGHS scheduler's count, read on the calling
+  // thread, which must then be a HiGHS worker)
+  Int metis_threads_ = 0;
+
   // Columns of factorisation, stored by supernode.
   // This memory is allocated the first time that it is used. Subsequent
   // factorisations reuse the same memory.
@@ -146,6 +150,10 @@ class FHsolver {
 
   // Set block size for dense linear algebra
   void setBlockSize(Int nb);
+
+  // Set the thread count passed to METIS, so that reorderMetis can run on a
+  // thread outside the HiGHS scheduler (0: the scheduler's count)
+  void setMetisThreads(Int nthreads) { metis_threads_ = nthreads; }
 
   // Set pivoting optins, on by default.
   // It uses a static variation of Bunch-Kaufman pivoting, with potential

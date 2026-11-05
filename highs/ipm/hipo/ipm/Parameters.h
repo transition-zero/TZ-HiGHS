@@ -223,6 +223,12 @@ const Int kNlaSpeculativeMaxIter = 25;
 // sets the peak already and the overlap mostly fits under it.
 const double kNlaSpeculativeNzRatio = 0.5;
 
+// Orderings of a matrix with at least this many nonzeros (lower triangle) run
+// each on its own thread, outside the HiGHS scheduler: a spawned task is
+// only picked up by an idle worker, so with every worker busy (the other
+// matrix's orderings) the second ordering would wait for the first.
+const Int64 kOrderingThreadMinNnz = 100000;
+
 // Speculative ordering start (AS only): the IPM starts on the ordering that
 // would be chosen among those finished while the others still run, only if
 // the memory that analyse still holds (full pattern, plus the symbolic of an

@@ -336,6 +336,8 @@ Int FactorHighsSolver::setup() {
   if (kkt_.S.empty()) {
     Clock clock;
     setParallelBeforeSymbolic();
+    // orderings may run outside the HiGHS scheduler (chooseOrdering)
+    FH_.setMetisThreads(highs::parallel::num_threads());
     if (Int status = setNla()) return status;
     setParallelAfterSymbolic();
     printParallel();
@@ -529,7 +531,21 @@ Int FactorHighsSolver::chooseNla() {
       }
     }
     bool NE_spawned = false;
-    if (!c.failure_NE) {
+    // NE can never be interrupted when it has fewer nonzeros than
+    // kSystemSymbNzMult x nzAS: every AS factor holds at least the lower
+    // triangle of the AS matrix, nzAS() entries. Then start NE analyse at
+    // once, without waiting for the first AS factor.
+    if (!c.failure_NE && highs::parallel::num_threads() > 1 &&
+        static_cast<double>(kkt_.ptrNE.back()) <
+            static_cast<double>(model_.nzAS()) * kSystemSymbNzMult) {
+      c.tg->spawn([this, &c]() {
+        runAnalyseNE(c);
+        c.NE_done.store(true, std::memory_order_release);
+      });
+      NE_spawned = true;
+      claimAndRunAS(c);
+    }
+    if (!c.failure_NE && !NE_spawned) {
       claimAndRunAS(c);
       Int64 hint = -1;
       while (!c.AS_done.load(std::memory_order_acquire) &&
@@ -1210,7 +1226,18 @@ Int FactorHighsSolver::chooseOrdering(const std::vector<Int>& rows,
     if (remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) finish();
   };
 
-  if (parallel_ordering) {
+  if (parallel_ordering && k > 1 && highs::parallel::num_threads() > 1 &&
+      static_cast<Int64>(rows.size()) >= kOrderingThreadMinNnz) {
+    // orderings 1..k-1 on their own threads, so that none waits for a free
+    // worker; nothing in run_one uses the HiGHS scheduler (METIS gets its
+    // thread count from setMetisThreads)
+    std::vector<std::thread> threads;
+    threads.reserve(k - 1);
+    for (Int i = 1; i < k; ++i)
+      threads.emplace_back([&run_one, i]() { run_one(i); });
+    run_one(0);
+    for (std::thread& t : threads) t.join();
+  } else if (parallel_ordering) {
     highs::parallel::for_each(
         0, k, [&](Int start, Int end) { run_one(start); }, 1);
   } else {
