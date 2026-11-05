@@ -728,6 +728,20 @@ Int FactorHighsSolver::chooseOrdering(const std::vector<Int>& rows,
 
   std::vector<Symbolic> symbolics(k, S);
   Int border_d = 0;
+  // rows AMD ordered last under the lower dense threshold (0: AMD's own)
+  Int amd_low_rows = 0;
+  // AMD with its own dense threshold, and its symbolic factorisation
+  std::vector<Int> perm_amd_def;
+  Symbolic symb_amd_def = S;
+  bool amd_def_failed = false;
+  auto run_amd_default = [&]() {
+    perm_amd_def.resize(n);
+    amd_def_failed =
+        FH_.reorderAmd(n, rows.size(), full_rows.data(), full_ptr.data(),
+                       perm_amd_def.data(), true) ||
+        FH_.analyse(symb_amd_def, ptr.size() - 1, rows.size(), rows.data(),
+                    ptr.data(), signs.data(), perm_amd_def.data());
+  };
 
   auto run_ordering_and_analyse = [&](Int i) {
     Int amd_status = 0;
@@ -742,9 +756,43 @@ Int FactorHighsSolver::chooseOrdering(const std::vector<Int>& rows,
         if (status) failure[i] = true;
 
       } else if (orderings_to_try[i] == kHipoAmdString) {
+        // Lower dense threshold (kAmdDenseAlpha) only if some row has a
+        // degree between it and AMD's own; otherwise both give the same
+        // ordering. AMD decides dense rows on their initial degree.
+        double dense_alpha = 10.0;
+        const double sqrt_n =
+            std::sqrt(static_cast<double>(std::max<Int>(n, 1)));
+        const double alpha_low = std::min(
+            10.0, std::max(kAmdDenseAlpha, kAmdDenseMinDegree / sqrt_n));
+        const double thresh_low = std::max(16.0, alpha_low * sqrt_n);
+        const double thresh_def = std::max(16.0, 10.0 * sqrt_n);
+        // Rows in the band are rescanned when a neighbour pivots: about
+        // degree^2 work each. Screen only when that work is large enough for
+        // AMD to run for minutes (kAmdScreenWork); otherwise AMD with its own
+        // threshold, as without the screen.
+        Int band = 0;
+        double work = 0.0;
+        for (Int j = 0; j < n; ++j) {
+          const double d = full_ptr[j + 1] - full_ptr[j];
+          if (d > thresh_low && d <= thresh_def) {
+            ++band;
+            work += d * d;
+          }
+        }
+        const bool screen = band > 0 && work >= kAmdScreenWork;
+        if (band > 0)
+          logger_.printInfo(
+              "AMD for %s: %d near-dense rows, rescan work %.2e: %s\n",
+              nla.c_str(), (int)band, work,
+              screen ? "screen with the lower dense threshold"
+                     : "AMD's own dense threshold");
+        if (screen) {
+          dense_alpha = alpha_low;
+          amd_low_rows = band;
+        }
         Int status =
             FH_.reorderAmd(n, rows.size(), full_rows.data(), full_ptr.data(),
-                           permutations[i].data(), true);
+                           permutations[i].data(), true, dense_alpha);
         if (status) {
           failure[i] = true;
           amd_status = status;
@@ -817,6 +865,38 @@ Int FactorHighsSolver::chooseOrdering(const std::vector<Int>& rows,
   std::atomic<Int> remaining{k};
   Int result = kErrorAnalyse;
   auto finish = [&]() {
+    // AMD ran with the lower dense threshold: if it may compete (its flops
+    // within kAmdRecheckRatio of the best other ordering), run it again with
+    // AMD's own threshold, so that the factor that can be chosen is the
+    // default AMD one (see kAmdRecheckRatio).
+    if (amd_low_rows > 0) {
+      Int ia = -1;
+      for (Int i = 0; i < k; ++i)
+        if (orderings_to_try[i] == kHipoAmdString) ia = i;
+      if (ia >= 0) {
+        double best_other = kHighsInf;
+        for (Int j = 0; j < k; ++j) {
+          if (j != ia && !failure[j])
+            best_other = std::min(best_other, symbolics[j].flops());
+        }
+        const bool recheck =
+            failure[ia] || best_other == kHighsInf ||
+            symbolics[ia].flops() <= kAmdRecheckRatio * best_other;
+        logger_.printInfo(
+            "AMD for %s with %d near-dense rows ordered last: %.2e flops, "
+            "best other %.2e: %s\n",
+            nla.c_str(), (int)amd_low_rows,
+            failure[ia] ? 0.0 : symbolics[ia].flops(), best_other,
+            recheck ? "rerun with AMD's own dense threshold" : "kept");
+        if (recheck) {
+          run_amd_default();
+          permutations[ia] = std::move(perm_amd_def);
+          symbolics[ia] = std::move(symb_amd_def);
+          failure[ia] = amd_def_failed;
+        }
+      }
+    }
+
     // The border ordering is kept only if it is clearly cheaper than the
     // standard orderings (outside the flops tie band), so that instances where
     // the dense columns do not drive the fill keep their ordering, and only for

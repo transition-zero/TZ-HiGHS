@@ -173,7 +173,8 @@ Int FHsolver::reorderMetis(Int n, Int nz, const Int* rows, const Int* ptr,
 }
 
 Int FHsolver::reorderAmd(Int n, Int nz, const Int* rows, const Int* ptr,
-                         Int* perm, bool full_matrix_0) const {
+                         Int* perm, bool full_matrix_0,
+                         double dense_alpha) const {
   const Int *full_ptr, *full_rows;
   std::vector<Int> full_ptr_v, full_rows_v;
   if (full_matrix_0) {
@@ -189,6 +190,7 @@ Int FHsolver::reorderAmd(Int n, Int nz, const Int* rows, const Int* ptr,
 
   double control[AMD_CONTROL];
   HighsExtras::amd::set_defaults(control);
+  control[AMD_DENSE] = dense_alpha;
   double info[AMD_INFO];
 
   Int status =

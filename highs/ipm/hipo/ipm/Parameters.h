@@ -108,6 +108,28 @@ const double kParallelMaxTreeDepth = 1000;
 // parameters for choice of ordering
 const double kOrderingFlopsThresh = 1.2;
 
+// AMD first runs with rows of more than
+//   min(10 sqrt(n), max(kAmdDenseAlpha sqrt(n), kAmdDenseMinDegree))
+// entries treated as dense and ordered last (AMD's own threshold is
+// 10 sqrt(n)). Rows just below 10 sqrt(n) are rescanned in the degree update
+// of every neighbour that pivots, which makes AMD's run time quadratic in their
+// degree on large systems (seen on large energy-system LPs). The lower threshold only serves to
+// show cheaply that AMD is not competitive: if its flops are within
+// kAmdRecheckRatio of the best other ordering, AMD is run again with its own
+// threshold and that ordering competes, so the factor is the one AMD's default
+// gives wherever AMD can be chosen (ordering the near-dense rows last changed
+// the path of one large energy-system LP from Optimal to a timeout).
+const double kAmdDenseAlpha = 2.0;
+const double kAmdDenseMinDegree = 1024.0;
+const double kAmdRecheckRatio = 4.0;
+// The screen runs only when the rescan work of the near-dense rows (sum of
+// their degree^2) is at least this much, i.e. where AMD with its own threshold
+// is expected to run for minutes (measured: ~3e8 rescanned entries / s, so
+// 1e11 is ~5 min). Below it, AMD runs once with its own threshold, exactly as
+// without the screen, so the screen and its rerun cost nothing where they
+// cannot save much.
+const double kAmdScreenWork = 1e11;
+
 // parameters for choice of factorisation
 const double kUplookFlopsThresh = 1e6;
 const double kUplookNzPerColLower = 10;

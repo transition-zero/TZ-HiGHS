@@ -186,8 +186,10 @@ class FHsolver {
   // indexing.
   Int reorderMetis(Int n, Int nz, const Int* rows, const Int* ptr, Int* perm,
                    bool full_matrix_0, Int seed) const;
+  // dense_alpha: AMD treats rows with more than max(16, dense_alpha *
+  // sqrt(n)) entries as dense (AMD's default is 10).
   Int reorderAmd(Int n, Int nz, const Int* rows, const Int* ptr, Int* perm,
-                 bool full_matrix_0) const;
+                 bool full_matrix_0, double dense_alpha = 10.0) const;
   Int reorderRcm(Int n, Int nz, const Int* rows, const Int* ptr, Int* perm,
                  bool full_matrix_0) const;
 };
