@@ -17,6 +17,10 @@ struct FHoptions {
   bool parallel_forward = false;
   bool parallel_backward = false;
   bool parallel_diag = false;
+  // with pivoting, record the total regularisation applied to a 1x1 pivot
+  // (Bunch-Kaufman shift plus the kernel's static shift) instead of only the
+  // kernel's static shift
+  bool record_total_reg = false;
 };
 
 }  // namespace hipo

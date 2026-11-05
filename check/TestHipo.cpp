@@ -7,6 +7,7 @@
 #include "HighsExternalApi.h"
 #include "catch.hpp"
 #include "io/Filereader.h"
+#include "ipm/hipo/factorhighs/DenseFact.h"
 #include "ipm/hipo/factorhighs/FactorHighs_c_api.h"
 #include "ipm/hipo/ipm/Solver.h"
 #include "ipm/hipo/ipm/Status.h"
@@ -274,4 +275,147 @@ TEST_CASE("test-hipo-serial-blas", "[highs_hipo]") {
 
   HighsExtras::blas::openblas_set_num_threads(initial_threads);
   highs.resetThreadScheduler(true);
+}
+
+// Factorise the dense symmetric 3x3 matrix A (row-major, full) with the
+// Bunch-Kaufman kernel denseFactK and return the factor reconstructed in the
+// original ordering, M = P^T (U^T D U) P, with P given by the recorded swaps.
+// Off-diagonal entries of M must equal those of A (regularisation only touches
+// the diagonal); diagonal entries of M minus A are the regularisation applied.
+static std::vector<double> bkFactorReconstruct(const std::vector<double>& A,
+                                               const std::vector<hipo::Int>& sgn,
+                                               const hipo::FHoptions& options) {
+  const hipo::Int n = 3;
+  std::vector<double> F(A);  // symmetric, so row/col major does not matter
+  std::vector<hipo::Int> sign(sgn);
+  std::vector<double> totalreg(n, 0.0);
+  std::vector<hipo::Int> swaps(n, -1);
+  const double kUnset = 12345.0;
+  std::vector<double> pivot_2x2(n, kUnset);
+  hipo::DataCollector data;
+  hipo::Int status = hipo::denseFactK('U', n, F.data(), n, sign.data(), 0.0,
+                                      totalreg.data(), swaps.data(),
+                                      pivot_2x2.data(), data, options);
+  REQUIRE(status == 0);
+
+  // U unit upper triangular, D block diagonal, in pivoted order
+  std::vector<double> U(n * n, 0.0), D(n * n, 0.0);
+  for (hipo::Int j = 0; j < n;) {
+    if (pivot_2x2[j] == kUnset) {
+      D[j + n * j] = 1.0 / F[j + n * j];
+      U[j + n * j] = 1.0;
+      for (hipo::Int k = j + 1; k < n; ++k) U[j + n * k] = F[j + n * k];
+      j += 1;
+    } else {
+      const double a = F[j + n * j], b = pivot_2x2[j],
+                   c = F[j + 1 + n * (j + 1)];
+      const double det = a * c - b * b;
+      D[j + n * j] = c / det;
+      D[j + 1 + n * (j + 1)] = a / det;
+      D[j + n * (j + 1)] = D[j + 1 + n * j] = -b / det;
+      U[j + n * j] = U[j + 1 + n * (j + 1)] = 1.0;
+      for (hipo::Int k = j + 2; k < n; ++k) {
+        U[j + n * k] = F[j + n * k];
+        U[j + 1 + n * k] = F[j + 1 + n * k];
+      }
+      j += 2;
+    }
+  }
+  // M_piv = U^T D U
+  std::vector<double> Mpiv(n * n, 0.0);
+  for (hipo::Int i = 0; i < n; ++i)
+    for (hipo::Int k = 0; k < n; ++k) {
+      double v = 0.0;
+      for (hipo::Int p = 0; p < n; ++p)
+        for (hipo::Int q = 0; q < n; ++q)
+          v += U[p + n * i] * D[p + n * q] * U[q + n * k];
+      Mpiv[i + n * k] = v;
+    }
+  // position i of the pivoted order holds original index perm[i]
+  std::vector<hipo::Int> perm(n);
+  for (hipo::Int i = 0; i < n; ++i) perm[i] = i;
+  for (hipo::Int i = 0; i < n; ++i) std::swap(perm[i], perm[swaps[i]]);
+  std::vector<double> M(n * n, 0.0);
+  for (hipo::Int i = 0; i < n; ++i)
+    for (hipo::Int k = 0; k < n; ++k)
+      M[perm[i] + n * perm[k]] = Mpiv[i + n * k];
+  return M;
+}
+
+TEST_CASE("test-hipo-bk-use-pivot-r", "[highs_hipo]") {
+  // Bunch-Kaufman kernel, "use pivot r" case. The column with the largest
+  // diagonal (index 1, sign +1) is moved to position 0, but its regularised
+  // pivot is too small, while the regularised diagonal of the column holding
+  // the largest off-diagonal entry (sign -1) is large enough: that column must
+  // be used as a 1x1 pivot. The recorded swaps must describe the permutation
+  // actually applied, and the pivot must get the regularisation of its own
+  // sign.
+  // loads the BLAS used by the kernel
+  if (FactorHighs_initialise(0) != 0) return;
+
+  hipo::FHoptions options;
+  options.reg_p = 0.1;
+  options.reg_d = 1.0;
+  options.pivoting = true;
+  const std::vector<hipo::Int> sign{-1, 1, -1};
+
+  // regularisation applied to a 1x1 pivot of sign -1 on the ordinary path
+  double ref_reg_neg;
+  {
+    std::vector<double> F{-5e-4};
+    std::vector<hipo::Int> s{-1}, swaps(1);
+    std::vector<double> totalreg(1), pivot_2x2(1);
+    hipo::DataCollector data;
+    REQUIRE(hipo::denseFactK('U', 1, F.data(), 1, s.data(), 0.0,
+                             totalreg.data(), swaps.data(), pivot_2x2.data(),
+                             data, options) == 0);
+    ref_reg_neg = 1.0 / F[0] - (-5e-4);
+  }
+  REQUIRE(ref_reg_neg < 0);
+
+  // pivot r = 2: after the max-diagonal swap (0,1) the chosen column is
+  // the original column 2, so two interchanges are involved
+  // pivot r = 1: the chosen column is the original column 0, so the
+  // max-diagonal swap must be undone
+  for (int test = 0; test < 2; ++test) {
+    const double a01 = test == 0 ? 10.0 : 50.0;
+    const double a12 = test == 0 ? 50.0 : 10.0;
+    const double a02 = 25.0;
+    const double d0 = test == 0 ? 0.0 : -5e-4;
+    const double d2 = test == 0 ? -5e-4 : 0.0;
+    const std::vector<double> A{d0, a01, a02, a01, 1e-3, a12, a02, a12, d2};
+    const hipo::Int r_orig = test == 0 ? 2 : 0;
+
+    std::vector<double> M = bkFactorReconstruct(A, sign, options);
+    for (int i = 0; i < 3; ++i)
+      for (int k = 0; k < 3; ++k)
+        if (i != k) REQUIRE(std::abs(M[i + 3 * k] - A[i + 3 * k]) < 1e-9);
+    const double applied = M[r_orig + 3 * r_orig] - A[r_orig + 3 * r_orig];
+    REQUIRE(std::abs(applied - ref_reg_neg) < 1e-9);
+  }
+
+  FactorHighs_terminate();
+}
+
+TEST_CASE("test-hipo-bk-2x2-sign", "[highs_hipo]") {
+  if (FactorHighs_initialise(0) != 0) return;
+
+  // 2x2 pivot (0,2): the column that was at position 2 (sign -1) moves to
+  // position 1 and must be regularised with its own sign, not with the sign
+  // of the column it replaced (sign +1). 2x2 pivots are regularised once.
+  {
+    hipo::FHoptions opt2;
+    opt2.reg_p = 1e-4;
+    opt2.reg_d = 1e-3;
+    opt2.pivoting = true;
+    const std::vector<hipo::Int> sign2{1, 1, -1};
+    const std::vector<double> A{1e-3, 1.0, 50.0, 1.0, 0.0, 0.0, 50.0, 0.0, 0.0};
+    std::vector<double> M = bkFactorReconstruct(A, sign2, opt2);
+    for (int i = 0; i < 3; ++i)
+      for (int k = 0; k < 3; ++k)
+        if (i != k) REQUIRE(std::abs(M[i + 3 * k] - A[i + 3 * k]) < 1e-9);
+    REQUIRE(std::abs(M[0] - A[0] - opt2.reg_p) < 1e-12);
+    REQUIRE(std::abs(M[2 + 3 * 2] - A[2 + 3 * 2] + opt2.reg_d) < 1e-12);
+  }
+  FactorHighs_terminate();
 }

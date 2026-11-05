@@ -87,8 +87,9 @@ static bool blockBunchKaufman(const Int j, Int n, double* A, Int lda,
   double gamma_j = res.second;
   const Int r = res.first;
   const Int sign_j = sign[j] != 0 ? sign[j] : (A[j + lda * j] > 0 ? 1 : -1);
-  double Ajj = sign_j > 0 ? A[j + lda * j] + options.reg_d
-                          : A[j + lda * j] - options.reg_p;
+  // regularised value of the pivot, consistent with staticReg (and with Arr)
+  double Ajj = sign_j > 0 ? A[j + lda * j] + options.reg_p
+                          : A[j + lda * j] - options.reg_d;
 
   if (std::max(std::abs(Ajj), gamma_j) <= thresh || sign_j * Ajj < 0 ||
       j == n - 1) {
@@ -126,26 +127,35 @@ static bool blockBunchKaufman(const Int j, Int n, double* A, Int lda,
       if (sign_j * A[j + lda * j] < 0) data.setWrongSign(A[j + lda * j]);
 
     } else if (std::abs(Arr) >= kAlphaBK * gamma_r) {
-      // Use pivot r
+      // Use pivot r.
+      // swaps[j] records a single interchange, so the swap with the largest
+      // diagonal entry cannot be followed by a second swap at position j:
+      // undo it, then bring the column chosen as pivot to position j (it is
+      // at position r, or at position j after the undo if r == ind_max_diag).
+      Int r_orig = r;
+      if (ind_max_diag != j) {
+        swapCols('U', n, A, lda, j, ind_max_diag, swaps, sign, data);
+        swaps[j] = j;
+        if (r == ind_max_diag) r_orig = j;
+      }
+      swapCols('U', n, A, lda, j, r_orig, swaps, sign, data);
 
-      swapCols('U', n, A, lda, j, r, swaps, sign, data);
-      staticReg(A[j + lda * j], sign_j, options, totalreg[j]);
+      // the pivot is the column that was at r: regularise with its sign
+      staticReg(A[j + lda * j], sign_r, options, totalreg[j]);
 
-      if (sign_j * A[j + lda * j] < 0) data.setWrongSign(A[j + lda * j]);
+      if (sign_r * A[j + lda * j] < 0) data.setWrongSign(A[j + lda * j]);
 
     } else {
       // Use 2x2 pivot (j,r)
 
-      const Int sign_jp1 = sign[j + 1] != 0
-                               ? sign[j + 1]
-                               : (A[j + 1 + lda * (j + 1)] > 0 ? 1 : -1);
+      // the column that was at r moves to j+1: regularise it with its sign
       swapCols('U', n, A, lda, j + 1, r, swaps, sign, data);
       flag_2x2 = true;
       staticReg(A[j + lda * j], sign_j, options, totalreg[j]);
-      staticReg(A[j + 1 + lda * (j + 1)], sign_jp1, options, totalreg[j + 1]);
+      staticReg(A[j + 1 + lda * (j + 1)], sign_r, options, totalreg[j + 1]);
 
       if (sign_j * A[j + lda * j] < 0) data.setWrongSign(A[j + lda * j]);
-      if (sign_jp1 * A[j + 1 + lda * (j + 1)] < 0)
+      if (sign_r * A[j + 1 + lda * (j + 1)] < 0)
         data.setWrongSign(A[j + 1 + lda * (j + 1)]);
     }
   }
@@ -205,8 +215,13 @@ Int denseFactK(char uplo, Int n, double* A, Int lda, Int* pivot_sign,
 
         if (std::isnan(Ajj)) return kRetInvalidPivot;
 
-        // add regularisation
+        // add regularisation; with pivoting, blockBunchKaufman has already
+        // regularised (and possibly perturbed) this pivot and recorded it in
+        // totalreg[j]: optionally record the total change
+        const double reg_before =
+            options.pivoting && options.record_total_reg ? totalreg[j] : 0.0;
         staticReg(Ajj, pivot_sign[j], options, totalreg[j]);
+        totalreg[j] += reg_before;
 
         if (!options.pivoting) {
           // add static regularisation

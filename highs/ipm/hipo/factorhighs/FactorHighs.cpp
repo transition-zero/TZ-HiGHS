@@ -54,6 +54,10 @@ void FHsolver::setBlockSize(Int nb) {
 
 void FHsolver::setPivoting(bool pivoting) { options_.pivoting = pivoting; }
 
+void FHsolver::setRecordTotalReg(bool record_total) {
+  options_.record_total_reg = record_total;
+}
+
 void FHsolver::setParallel(bool tree, bool node) {
   options_.parallel_tree = tree;
   options_.parallel_node = node;

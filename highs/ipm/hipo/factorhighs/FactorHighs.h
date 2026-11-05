@@ -126,6 +126,11 @@ class FHsolver {
   // If regularisation is already added to the matrix, ignore.
   void setRegularisation(double reg_p = 0.0, double reg_d = 0.0);
 
+  // With pivoting, a 1x1 pivot is regularised twice (Bunch-Kaufman and the
+  // kernel). If true, getRegularisation reports the total change; otherwise
+  // only the kernel's static shift (default).
+  void setRecordTotalReg(bool record_total);
+
   // Extract the regularisation values used, including static and dynamic.
   void getRegularisation(double* reg);
 

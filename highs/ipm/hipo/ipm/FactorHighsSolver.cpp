@@ -89,6 +89,9 @@ Int FactorHighsSolver::factorAS(const std::vector<double>& scaling) {
 
   // set static regularisation, since it may have changed
   FH_.setRegularisation(regul_.primal, regul_.dual);
+  // Refinement targets the recorded regularisation: record all of it, so that
+  // refinement and the factor agree (otherwise refinement work grows).
+  FH_.setRecordTotalReg(true);
 
   Clock clock;
   if (FH_.factorise(kkt_.S, kkt_.n(), kkt_.nz(), kkt_.rowsAS.data(),
@@ -109,6 +112,10 @@ Int FactorHighsSolver::factorNE(const std::vector<double>& scaling) {
 
   // set static regularisation, since it may have changed
   FH_.setRegularisation(regul_.primal, regul_.dual);
+  // Normal equations: record only the static shift, so that refinement
+  // removes part of the doubled regularisation of the SPD factor (more
+  // accurate directions; recording the total costs iterations).
+  FH_.setRecordTotalReg(false);
 
   Clock clock;
   if (FH_.factorise(kkt_.S, kkt_.n(), kkt_.nz(), kkt_.rowsNE.data(),
