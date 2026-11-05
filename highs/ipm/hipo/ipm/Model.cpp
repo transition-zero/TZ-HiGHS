@@ -8,7 +8,10 @@
 
 namespace hipo {
 
-Int Model::init(const HighsLp& lp, const HighsHessian& Q) {
+Int Model::init(const HighsLp& lp, const HighsHessian& Q,
+                 double feasibility_tol, bool scaling_implied_bounds) {
+  feasibility_tol_ = feasibility_tol;
+  scaling_implied_bounds_ = scaling_implied_bounds;
   fillInIpxData(lp, n_, m_, offset_, c_, lower_, upper_, A_.start_, A_.index_,
                 A_.value_, b_, constraints_);
   rhs_orig_ = b_;

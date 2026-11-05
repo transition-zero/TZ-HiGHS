@@ -25,6 +25,7 @@ struct Options {
   bool refine_with_ipx = true;
   double time_limit = -1.0;
   Int block_size = 0;
+  bool scaling_implied_bounds = true;
   Int random_seed = 0;
   ParallelType parallel[static_cast<Int>(ParallelTechnique::kCount)];
 

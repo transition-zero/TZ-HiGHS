@@ -14,7 +14,8 @@
 namespace hipo {
 
 Int Solver::load(const HighsLp& lp, const HighsHessian& Q) {
-  if (model_.init(lp, Q)) {
+  if (model_.init(lp, Q, options_.feasibility_tol,
+                  options_.scaling_implied_bounds)) {
     logger_.printInfo("Error with model\n");
     return kErrorModel;
   }
@@ -96,6 +97,8 @@ void Solver::setOptions(const HighsOptions& highs_options) {
   options_.ordering = highs_options.hipo_ordering;
   options_.factor = highs_options.hipo_factor;
   options_.block_size = highs_options.hipo_block_size;
+  options_.scaling_implied_bounds =
+      highs_options.hipo_scaling_implied_bounds;
   options_.random_seed = highs_options.random_seed + 42;
   chooseAllowedParallelism(highs_options);
 

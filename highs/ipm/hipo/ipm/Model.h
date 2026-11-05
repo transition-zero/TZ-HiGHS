@@ -54,6 +54,11 @@ class Model {
 
   std::vector<double> colscale_, rowscale_;
 
+  // feasibility tolerance of the solve, and whether the scaling uses
+  // row-implied bounds (option hipo_scaling_implied_bounds)
+  double feasibility_tol_{};
+  bool scaling_implied_bounds_{true};
+
   double norm_unscaled_rhs_, norm_scaled_rhs_, norm_unscaled_obj_,
       norm_scaled_obj_;
 
@@ -75,7 +80,8 @@ class Model {
   void computeNorms();
 
  public:
-  Int init(const HighsLp& lp, const HighsHessian& Q);
+  Int init(const HighsLp& lp, const HighsHessian& Q, double feasibility_tol,
+           bool scaling_implied_bounds);
 
   void print(const Logger& logger) const;
 

@@ -409,6 +409,7 @@ struct HighsOptionsStruct {
   HighsInt hipo_parallel_force;
   HighsInt hipo_parallel_forbid;
   bool hipo_serial_blas;
+  bool hipo_scaling_implied_bounds;
 
   // Options for PDLP solver
   HighsInt pdlp_features_off;
@@ -596,6 +597,7 @@ struct HighsOptionsStruct {
         hipo_parallel_force(0),
         hipo_parallel_forbid(0),
         hipo_serial_blas(true),
+        hipo_scaling_implied_bounds(true),
         pdlp_features_off(0),
         pdlp_iteration_limit(0),
         pdlp_scaling_mode(0),
@@ -1380,6 +1382,14 @@ class HighsOptions : public HighsOptionsStruct {
         "Force OpenBLAS to run in serial when used by HiPO. This setting is "
         "process-wide, so affects any other use of OpenBLAS",
         advanced, &hipo_serial_blas, true);
+    records.push_back(record_bool);
+
+    record_bool = new OptionRecordBool(
+        "hipo_scaling_implied_bounds",
+        "Scale a column whose bound range implied by the rows is below 1e3 "
+        "times the feasibility tolerance like a column with narrow explicit "
+        "bounds",
+        advanced, &hipo_scaling_implied_bounds, true);
     records.push_back(record_bool);
 
     record_int = new OptionRecordInt(

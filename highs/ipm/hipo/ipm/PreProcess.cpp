@@ -1,5 +1,7 @@
 #include "PreProcess.h"
 
+#include <limits>
+
 #include "Iterate.h"
 #include "Model.h"
 #include "model/HighsHessianUtils.h"
@@ -303,6 +305,86 @@ static double roundToPowerOf2(double d) {
   return std::ldexp(1.0, exp);
 }
 
+// Bounds on each column implied by the rows and the other columns' bounds
+// (a few passes of activity-based propagation). They are used only to choose
+// the column scaling, so they need not be exact: any scaling is undone
+// exactly.
+static void impliedBounds(const HighsSparseMatrix& A,
+                          const std::vector<double>& b,
+                          const std::vector<char>& constraints,
+                          const std::vector<double>& lower,
+                          const std::vector<double>& upper,
+                          std::vector<double>& ilb, std::vector<double>& iub) {
+  const Int m = b.size();
+  ilb = lower;
+  iub = upper;
+  HighsSparseMatrix At = A;
+  At.ensureRowwise();
+  const double eps = std::numeric_limits<double>::epsilon();
+  const Int num_passes = 10;
+  for (Int pass = 0; pass < num_passes; ++pass) {
+    bool changed = false;
+    for (Int i = 0; i < m; ++i) {
+      // activity bounds: finite part, number of infinite terms, abs sum
+      double minact = 0.0, maxact = 0.0, absum = std::abs(b[i]);
+      Int mininf = 0, maxinf = 0;
+      for (Int el = At.start_[i]; el < At.start_[i + 1]; ++el) {
+        const Int j = At.index_[el];
+        const double a = At.value_[el];
+        const double lo = a > 0 ? ilb[j] : iub[j];
+        const double hi = a > 0 ? iub[j] : ilb[j];
+        if (std::isfinite(lo)) {
+          minact += a * lo;
+          absum += std::abs(a * lo);
+        } else
+          ++mininf;
+        if (std::isfinite(hi)) {
+          maxact += a * hi;
+          absum += std::abs(a * hi);
+        } else
+          ++maxinf;
+      }
+      const bool has_upper = constraints[i] != '>';  // a'x <= b
+      const bool has_lower = constraints[i] != '<';  // a'x >= b
+      const double guard = 1e3 * eps * absum;
+      for (Int el = At.start_[i]; el < At.start_[i + 1]; ++el) {
+        const Int j = At.index_[el];
+        const double a = At.value_[el];
+        const double lo = a > 0 ? ilb[j] : iub[j];
+        const double hi = a > 0 ? iub[j] : ilb[j];
+        const double tol = guard / std::abs(a);
+        // a x_j <= b - (min activity of the other columns)
+        if (has_upper && (mininf == 0 || (mininf == 1 && !std::isfinite(lo)))) {
+          const double rest = std::isfinite(lo) ? minact - a * lo : minact;
+          const double v = (b[i] - rest) / a;
+          if (a > 0 && v + tol < iub[j]) {
+            iub[j] = v + tol;
+            changed = true;
+          }
+          if (a < 0 && v - tol > ilb[j]) {
+            ilb[j] = v - tol;
+            changed = true;
+          }
+        }
+        // a x_j >= b - (max activity of the other columns)
+        if (has_lower && (maxinf == 0 || (maxinf == 1 && !std::isfinite(hi)))) {
+          const double rest = std::isfinite(hi) ? maxact - a * hi : maxact;
+          const double v = (b[i] - rest) / a;
+          if (a > 0 && v - tol > ilb[j]) {
+            ilb[j] = v - tol;
+            changed = true;
+          }
+          if (a < 0 && v + tol < iub[j]) {
+            iub[j] = v + tol;
+            changed = true;
+          }
+        }
+      }
+    }
+    if (!changed) break;
+  }
+}
+
 void PreprocessScaling::apply(Model& model) {
   Int& n = model.n_;
   Int& m = model.m_;
@@ -337,6 +419,24 @@ void PreprocessScaling::apply(Model& model) {
   colscale.assign(n, 1.0);
   rowscale.assign(m, 1.0);
 
+  // Bounds used by the narrow-bound rule below: the explicit bounds, or the
+  // bounds implied by the rows when the implied range is so narrow that the
+  // feasibility tolerance exceeds kScalingSmallBoundDiff times it. Such
+  // columns (e.g. flows tied by the rows to a capacity of ~1e-7) are otherwise
+  // left at O(1) scale, where the IPM cannot resolve them relative to its
+  // tolerances. Off with option hipo_scaling_implied_bounds = false.
+  std::vector<double> ilb = lower, iub = upper;
+  if (model.scaling_implied_bounds_) {
+    impliedBounds(A, b, model.constraints_, lower, upper, ilb, iub);
+    const double tiny_range = model.feasibility_tol_ / kScalingSmallBoundDiff;
+    for (Int i = 0; i < n; ++i) {
+      if (!(iub[i] - ilb[i] < tiny_range)) {
+        ilb[i] = lower[i];
+        iub[i] = upper[i];
+      }
+    }
+  }
+
   auto colScaling = [&]() {
     // infinity norm of columns
     std::vector<double> norm_cols(n);
@@ -363,9 +463,9 @@ void PreprocessScaling::apply(Model& model) {
 
       // if bounds interval is too small, use geomean of norm scaling
       // and maximum scaling allowed by bounds
-      if (std::isfinite(lower[i]) && std::isfinite(upper[i])) {
-        const double l = lower[i] / colscale[i];
-        const double u = upper[i] / colscale[i];
+      if (std::isfinite(ilb[i]) && std::isfinite(iub[i]) && iub[i] > ilb[i]) {
+        const double l = ilb[i] / colscale[i];
+        const double u = iub[i] / colscale[i];
         const double diff = std::abs(u - l);
 
         if (diff / coeff < kScalingSmallBoundDiff)
