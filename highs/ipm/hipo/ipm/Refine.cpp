@@ -106,6 +106,33 @@ void Solver::refine(NewtonDir& delta, double tol, Int max_iter) {
   it_->data.back().omega = std::max(it_->data.back().omega, omega);
 }
 
+double Solver::refineTol() const {
+  // Inexact Newton: the direction only needs a backward error that is small
+  // compared with how far the iterate still is from convergence. Tolerance
+  // kRefineForcing * max(pinf, dinf, gap), clamped to [kRefineTol,
+  // kRefineTolMax]; near convergence it tightens to kRefineTol.
+  //
+  // Full refinement (kRefineTol) where the directions are fragile or cheap:
+  // - the first iteration, and after a short step (bad iteration);
+  // - near a linear-solver breakdown (window of inaccurate iterations) and
+  //   after a breakdown retry, where the directions are those of a more
+  //   regularised system and refinement against the true system is needed;
+  // - when the previous iteration's refinement did not reach kRefineTolMax
+  //   (ill-conditioned KKT system);
+  // - when the factorisation is cheap compared with a pass over A: there a
+  //   refinement step costs little, and the small instances in this class
+  //   have fragile (chaotic) stall tails.
+  if (iter_ <= 1 || it_->bad_iter_ > 0) return kRefineTol;
+  if (!it_->refine_factor_heavy) return kRefineTol;
+  if (breakdown_iter_ > 0 || breakdown_retries_ > 0) return kRefineTol;
+  const std::vector<IpmIterData>& rec = it_->data.record;
+  if (rec.size() >= 2 && rec[rec.size() - 2].omega > kRefineTolMax)
+    return kRefineTol;
+
+  const double measure = std::max({it_->pinf, it_->dinf, it_->pdgap});
+  return std::max(kRefineTol, std::min(kRefineTolMax, kRefineForcing * measure));
+}
+
 // Replace omega by max(omega, num / den), skipping the division when its
 // result certainly cannot exceed omega (the maximum rarely increases, and the
 // divisions dominate the cost of computeOmega). The result is the same as

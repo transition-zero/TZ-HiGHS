@@ -863,7 +863,7 @@ isFailure Solver::solveNewtonSystem(NewtonDir& delta) {
   bool terminate = info_.error;
 
   if (!terminate) {
-    refine(delta);
+    refine(delta, refineTol());
     const bool finite = refine_dir_finite_ >= 0 ? refine_dir_finite_ == 1
                                                 : it_->isDirFinite(delta);
     if (finite) {

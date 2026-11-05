@@ -150,6 +150,10 @@ const double kSkipNENzBoundsRatio = 20.0;
 // parameters for iterative refinement
 const Int kRefineMaxIter = 3;
 const double kRefineTol = 1e-12;
+// adaptive refinement stop: tolerance kRefineForcing * max(pinf, dinf, gap),
+// at most kRefineTolMax (Solver::refineTol)
+const double kRefineForcing = 1e-2;
+const double kRefineTolMax = 1e-6;
 
 // parameters for scaling
 const double kScalingSmallCoeff = 1e-4;

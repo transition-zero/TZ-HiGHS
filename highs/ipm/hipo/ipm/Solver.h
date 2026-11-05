@@ -255,6 +255,7 @@ class Solver {
   // ===================================================================================
   void refine(NewtonDir& delta, double tol = kRefineTol,
               Int max_iter = kRefineMaxIter);
+  double refineTol() const;
   // Componentwise backward error of delta. If stop_at is given, the
   // computation may stop as soon as the result is known to be >= stop_at, and
   // then returns some value >= stop_at.
