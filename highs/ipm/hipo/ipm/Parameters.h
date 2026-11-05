@@ -38,7 +38,20 @@ const double kLargeProduct = 1e3;
 
 // parameters for choice of AS or NE
 const double kSystemSpopsWeight = 30.0;
-const double kSystemRatioOpsThresh = 10.0;
+// Fixed cost of a supernode, in flop equivalents: every supernode pays task
+// scheduling, frontal allocation, assembly bookkeeping and short BLAS calls in
+// each factorisation, plus short triangular solves in each of the several
+// solves per iteration. AS typically has 5-30x more (and much smaller)
+// supernodes than NE, so comparing flops alone underestimates its cost.
+const double kSystemSnOverhead = 3e4;
+// AS is chosen when NE needs more than kSystemRatioOpsThresh times the
+// estimated cost of AS (flops + weighted spops + supernode overhead).
+// Fitted on forced NE/AS solves of energy-system LPs: the estimate
+// overstates the advantage of AS by ~1.2-1.5x, so per-iteration time
+// favours NE up to a ratio of ~1.05 and AS from ~1.4 on.
+const double kSystemRatioOpsThresh = 1.3;
+// Lower bound on ops_NE/ops_AS for AS to be chosen for its larger supernodes
+const double kSystemRatioOpsMin = 0.1;
 const double kSystemRatioSnThresh = 1.5;
 const double kSystemSymbNzMult = 5.0;
 
@@ -60,6 +73,13 @@ const double kUplookSpopsRatioUpper = 100;
 
 // parameters for skipping AS or NE
 const double kSkipSystemNzBoundsRatio = 50.0;
+// NE is skipped (not formed, not analysed) when the lower bound on nnz(A*A^T)
+// exceeds this multiple of nnz(AS). In analyse-only surveys of energy-system
+// LPs, NE was chosen only up to a ratio of ~4, while AS was chosen at every
+// ratio above ~10 where both were analysed. Analysing a large NE matrix is costly
+// (pypsa-eur-elec-100-12h, ratio 35: NE METIS 85-98 s, 17 GB peak footprint,
+// AS alone 16 s, 10 GB).
+const double kSkipNENzBoundsRatio = 20.0;
 
 // parameters for iterative refinement
 const Int kRefineMaxIter = 3;

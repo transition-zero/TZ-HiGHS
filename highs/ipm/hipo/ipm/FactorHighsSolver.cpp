@@ -1,6 +1,7 @@
 #include "FactorHighsSolver.h"
 
 #include <limits>
+#include <thread>
 
 #include "HighsExternalApi.h"
 #include "Status.h"
@@ -241,7 +242,7 @@ Int FactorHighsSolver::chooseNla() {
   const bool NE_possible = !model_.nonSeparableQp();
 
   const bool expect_AS_much_cheaper =
-      model_.nzNElb() > model_.nzAS() * kSkipSystemNzBoundsRatio;
+      model_.nzNElb() > model_.nzAS() * kSkipNENzBoundsRatio;
   const bool expect_NE_much_cheaper =
       model_.nzAS() > model_.nzNEub() * kSkipSystemNzBoundsRatio;
 
@@ -268,8 +269,10 @@ Int FactorHighsSolver::chooseNla() {
     }
   };
 
+  bool NE_analysed = false;
   auto run_analyse_NE = [&]() {
-    if (failure_NE) return;
+    if (failure_NE || NE_analysed) return;
+    NE_analysed = true;
     Int NE_status = analyseNE(symb_NE);
     if (NE_status) failure_NE = true;
   };
@@ -295,14 +298,49 @@ Int FactorHighsSolver::chooseNla() {
     }
   };
 
-  // In parallel, run AS analyse and build NE structure. NE analyse runs only
-  // after AS analyse is finished, so that it can be skipped based on the number
-  // of nz of NE matrix and AS factor.
+  // In parallel, run AS analyse and build NE structure. NE analyse is started
+  // speculatively, without waiting for AS analyse to finish, as soon as the
+  // first AS ordering has been analysed, if the NE matrix does not have too many
+  // nz compared to that AS factor (this avoids wasting work when NE is
+  // interrupted later). If NE analysed speculatively turns out to have too many
+  // nz compared to the final AS factor, the NE result is discarded below,
+  // exactly as if NE analyse had been interrupted, so that the outcome is the
+  // same as running them in sequence.
   if (options_.getParallel(ParallelTechnique::kAnalyse)) {
+    AS_first_nz_.store(-1, std::memory_order_relaxed);
+    std::atomic<bool> AS_done{false};
+    // AS analyse runs on whichever thread claims it first. The scheduler does
+    // not guarantee that a spawned task is ever stolen (a worker going to
+    // sleep can miss the wake-up); only the owner's taskWait runs it for
+    // sure. So the wait below must not spin on a task nobody has started:
+    // if no worker has claimed AS analyse by then, this thread runs it.
+    std::atomic<bool> AS_claimed{false};
+    auto claim_and_run_AS = [&]() {
+      if (AS_claimed.exchange(true, std::memory_order_acq_rel)) return;
+      run_analyse_AS();
+      AS_done.store(true, std::memory_order_release);
+    };
     highs::parallel::TaskGroup tg;
-    tg.spawn([&]() { run_analyse_AS(); });
-    tg.spawn([&]() { run_structure_NE(); });
+    tg.spawn([&]() { claim_and_run_AS(); });
+    run_structure_NE();
+    if (!failure_NE) {
+      claim_and_run_AS();
+      Int64 hint = -1;
+      while (!AS_done.load(std::memory_order_acquire) &&
+             (hint = AS_first_nz_.load(std::memory_order_acquire)) < 0)
+        std::this_thread::yield();
+      if (hint < 0) hint = AS_first_nz_.load(std::memory_order_acquire);
+      if (hint >= 0 && static_cast<double>(kkt_.ptrNE.back()) <
+                           hint * kSystemSymbNzMult)
+        tg.spawn([&]() { run_analyse_NE(); });
+    }
     tg.taskWait();
+
+    if (NE_analysed && !failure_NE &&
+        kkt_.ptrNE.back() >= kkt_.NE_nz_limit.load(std::memory_order_relaxed)) {
+      logger_.printInfo("NE interrupted\n");
+      failure_NE = true;
+    }
   } else {
     run_analyse_AS();
     run_structure_NE();
@@ -328,7 +366,13 @@ Int FactorHighsSolver::chooseNla() {
 
   if (failure_NE && !failure_AS) {
     options_.nla = kHipoAugmentedString;
-    log_stream << textline("Newton system:") << "AS preferred (NE failed)\n";
+    if (skip_NE && allow_skip_NE)
+      log_stream << textline("Newton system:")
+                 << "AS preferred (NE skipped: nnz(AA^T) >= " <<
+                 std::to_string(static_cast<int>(kSkipNENzBoundsRatio))
+                 << " x nnz(AS))\n";
+    else
+      log_stream << textline("Newton system:") << "AS preferred (NE failed)\n";
   } else if (failure_AS && !failure_NE) {
     options_.nla = kHipoNormalEqString;
     log_stream << textline("Newton system:") << "NE preferred (AS failed)\n";
@@ -351,8 +395,13 @@ Int FactorHighsSolver::chooseNla() {
     double ratio_ops = ops_NE / ops_AS;
     double ratio_sn = sn_size_AS / sn_size_NE;
 
-    bool NE_much_more_expensive = ratio_ops > kSystemRatioOpsThresh;
-    bool AS_not_too_expensive = ratio_ops > 1.0 / kSystemRatioOpsThresh;
+    // estimated cost, including a fixed overhead per supernode
+    double cost_NE = ops_NE + symb_NE.sn() * kSystemSnOverhead;
+    double cost_AS = ops_AS + symb_AS.sn() * kSystemSnOverhead;
+    double ratio_cost = cost_NE / cost_AS;
+
+    bool NE_much_more_expensive = ratio_cost > kSystemRatioOpsThresh;
+    bool AS_not_too_expensive = ratio_ops > kSystemRatioOpsMin;
     bool sn_AS_larger_than_NE = ratio_sn > kSystemRatioSnThresh;
 
     if (NE_much_more_expensive ||
@@ -481,6 +530,13 @@ Int FactorHighsSolver::chooseOrdering(const std::vector<Int>& rows,
     failure[i] =
         FH_.analyse(symbolics[i], ptr.size() - 1, rows.size(), rows.data(),
                     ptr.data(), signs.data(), permutations[i].data());
+
+    // Let chooseNla know the size of the first AS factor available.
+    if (nla == "AS" && !failure[i]) {
+      Int64 expected = -1;
+      AS_first_nz_.compare_exchange_strong(expected, symbolics[i].nz(),
+                                           std::memory_order_acq_rel);
+    }
 
     if (failure[i] && logger_.debug(2)) {
       logger_.print("Failed symbolic:");

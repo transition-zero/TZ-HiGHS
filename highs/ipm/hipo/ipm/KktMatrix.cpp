@@ -1,5 +1,8 @@
 #include "KktMatrix.h"
 
+#include <algorithm>
+#include <new>
+
 #include "ipm/hipo/auxiliary/Auxiliary.h"
 
 namespace hipo {
@@ -223,11 +226,21 @@ Int KktMatrix::buildNEstructure() {
       rowsNE.insert(rowsNE.end(), v.begin(), v.end());
 
   } else {
-    rowsNE.reserve(model.nzNElb());
-    std::vector<char> is_nz(m, false);
-    std::vector<Int> temp_index(m);
-    for (Int row = 0; row < m; ++row) {
-      process_row(row, is_nz, temp_index, rowsNE);
+    // do not reserve beyond the limit: the build stops at NE_nz_limit anyway,
+    // and reserving the lower bound can exhaust memory on a forced NE
+    // If memory runs out anyway, fail cleanly as for an overflow.
+    try {
+      rowsNE.reserve(std::min<Int64>(
+          model.nzNElb(), NE_nz_limit.load(std::memory_order_relaxed)));
+      std::vector<char> is_nz(m, false);
+      std::vector<Int> temp_index(m);
+      for (Int row = 0; row < m; ++row) {
+        process_row(row, is_nz, temp_index, rowsNE);
+      }
+    } catch (const std::bad_alloc&) {
+      std::vector<Int>().swap(rowsNE);
+      info.times[kMatrixStructureTime_NE] = clock.stop();
+      return kErrorOverflow;
     }
 
     if (overflow) {

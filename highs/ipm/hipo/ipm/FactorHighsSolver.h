@@ -29,6 +29,7 @@ class FactorHighsSolver : public LinearSolver {
   bool parallel_subtrees_ = false;
 
   std::string ordering_AS_ = "none";
+  std::atomic<Int64> AS_first_nz_{-1};
   std::string ordering_NE_ = "none";
 
   Int chooseNla();
