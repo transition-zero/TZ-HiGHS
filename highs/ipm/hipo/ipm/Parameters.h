@@ -153,6 +153,33 @@ const double kParallelRefineMinFlopsPerNnz = 500;
 const double kRegAugmentedFactorHighsPrimal = 1e-9;  // x block
 const double kRegAugmentedFactorHighsDual = 1e-8;    // y block
 
+// Rows whose primal residual the y-block regularisation absorbs: if the
+// residual of a row exceeds the feasibility tolerance (relative to 1 + |b_i|)
+// while its diagonal of A Theta A^T is below the y-block regularisation Rd,
+// the direction satisfies A dx + Rd dy = r1 with A dx ~ 0 on that row: y
+// moves by r1 / Rd instead of x fixing the row, and the iterate stalls on a
+// perturbed problem late in the solve. From the first such row on, the
+// y-block regularisation is multiplied by kAbsorbedRowRegScale.
+const double kAbsorbedRowRegScale = 0.1;
+// The scaling is not applied while the dual objective exceeds the primal one
+// by more than kAbsorbedDivergeGap * (1 + |pobj|): y is then already moving
+// by r1 / Rd on the absorbed rows, and a smaller Rd only speeds that up.
+const double kAbsorbedDivergeGap = 1.0;
+
+// Short-step guard (augmented system with FactorHighs): if the predictor's
+// step is below kGuardAlpha and nearly free columns (Theta^-1 below
+// kGuardNearFree * kRegAugmentedFactorHighsPrimal) would move by more than
+// 1 / kGuardRatio times their distance to a bound (or their z by more than
+// 1 / kGuardRatio times z), those columns get an extra x-block
+// regularisation kGuardReg * kRegAugmentedFactorHighsPrimal and the
+// predictor is solved again with a new factorisation, at most kGuardPasses
+// times per iteration. The columns keep it while they stay nearly free.
+const double kGuardAlpha = 0.01;
+const double kGuardNearFree = 1e3;
+const double kGuardRatio = 0.1;
+const double kGuardReg = 30.0;
+const Int kGuardPasses = 2;
+
 // dual polish after convergence: number of steps, and scale of the x-block
 // regularisation of their factorisations
 const Int kMaxDualPolish = 1;

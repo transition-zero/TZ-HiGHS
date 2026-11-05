@@ -57,6 +57,8 @@ void FHsolver::setBlockSize(Int nb) {
 
 void FHsolver::setPivoting(bool pivoting) { options_.pivoting = pivoting; }
 
+void FHsolver::setDropBadPivots(bool drop) { options_.drop_bad_pivots = drop; }
+
 void FHsolver::setRecordTotalReg(bool record_total) {
   options_.record_total_reg = record_total;
 }

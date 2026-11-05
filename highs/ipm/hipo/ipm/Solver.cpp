@@ -134,8 +134,10 @@ void Solver::reset() {
   iter_ = 0;
   resetBreakdown();
   breakdown_retries_ = 0;
+  dropping_bad_pivots_ = false;
   skip_ipm_handoff_ = false;
   stagnation_accepted_ = false;
+  absorbed_rows_found_ = false;
   alpha_primal_ = 0.0;
   alpha_dual_ = 0.0;
   sigma_ = 0.0;
@@ -185,11 +187,15 @@ void Solver::runIpm() {
 
   while (iter_ < options_.max_iter) {
     if (prepareIter()) break;
-    if (predictor()) break;
+    bool fail = predictor();
+    for (Int pass = 0; !fail && pass < kGuardPasses && shortStepGuard(); ++pass)
+      fail = predictor();
+    if (fail) break;
     if (correctors()) break;
     makeStep();
     printOutput();
   }
+  guard_cols_.clear();
   for (Int k = 0; k < kMaxDualPolish && !info_.error; ++k)
     if (!polishDual()) break;
 }
@@ -371,9 +377,51 @@ shouldTerminate Solver::prepareIter() {
   it_->data.back().factorisation_used = LS_->type();
 
   it_->computeScaling();
+  checkAbsorbedRows();
+  keepGuardColumns();
 
   info_.times[kPrepareTime] += clock.stop();
   return false;
+}
+
+void Solver::checkAbsorbedRows() {
+  // Augmented system with FactorHighs only: the up-looking factorisation and
+  // the normal equations use regul_ instead.
+  if (options_.nla == kHipoNormalEqString || LS_->type() == kUpLookingType)
+    return;
+  if (absorbed_rows_found_) {
+    // also after a change of linear solver
+    LS_->setDualRegScale(kAbsorbedRowRegScale);
+    return;
+  }
+  // diagonal of A Theta A^T, with Theta^-1 as in the factorised matrix
+  const HighsSparseMatrix& A = model_.A();
+  std::vector<double>& diag = absorbed_work_;
+  diag.assign(m_, 0.0);
+  for (Int j = 0; j < n_; ++j) {
+    const double theta = 1.0 / (it_->scaling[j] + kRegAugmentedFactorHighsPrimal);
+    for (Int el = A.start_[j]; el < A.start_[j + 1]; ++el)
+      diag[A.index_[el]] += A.value_[el] * A.value_[el] * theta;
+  }
+  Int num_rows = 0;
+  for (Int i = 0; i < m_; ++i)
+    if (diag[i] < kRegAugmentedFactorHighsDual &&
+        std::abs(it_->res.r1[i]) >
+            options_.feasibility_tol * (1.0 + std::abs(model_.b()[i])))
+      ++num_rows;
+  if (num_rows == 0) return;
+  // dual objective already diverging on these rows: a smaller Rd would only
+  // speed it up (checked again at the next iteration)
+  if (it_->dobj - it_->pobj >
+      kAbsorbedDivergeGap * (1.0 + std::abs(it_->pobj)))
+    return;
+  absorbed_rows_found_ = true;
+  std::vector<double>().swap(absorbed_work_);
+  LS_->setDualRegScale(kAbsorbedRowRegScale);
+  logger_.print(
+      "%d rows with residual absorbed by the regularisation at iteration %d: "
+      "y-block regularisation scaled by %.1e\n",
+      (int)num_rows, (int)iter_, kAbsorbedRowRegScale);
 }
 
 isFailure Solver::predictor() {
@@ -718,12 +766,22 @@ void Solver::solve2x2(NewtonDir& delta, const Residuals& rhs) {
   // AUGMENTED SYSTEM
   else {
     if (!LS_->valid_) {
-      info_.error = LS_->factorAS(theta_inv);
+      const double guard_reg = kGuardReg * kRegAugmentedFactorHighsPrimal;
+      if (guard_cols_.empty()) {
+        info_.error = LS_->factorAS(theta_inv);
+      } else {
+        guard_scaling_ = theta_inv;
+        for (Int j : guard_cols_) guard_scaling_[j] += guard_reg;
+        info_.error = LS_->factorAS(guard_scaling_);
+      }
       if (info_.error) {
         logger_.printInfo("Error while factorising augmented system\n");
         return;
       }
       it_->getReg(*LS_, options_.nla);
+      // the guard's regularisation is part of the system that refinement
+      // targets
+      for (Int j : guard_cols_) it_->Rp[j] += guard_reg;
     }
 
     info_.error = LS_->solveAS(res7, rhs.r1, delta.x, delta.y);
@@ -1245,6 +1303,63 @@ void Solver::residualsMcc() {
   info_.times[kResidualsTime] += clock.stop();
 }
 
+bool Solver::shortStepGuard() {
+  // Late in the solve, columns far from both bounds with tiny z (Theta^-1
+  // far below the x-block regularisation scale) can form directions in which
+  // A dx is nearly zero (e.g. flows around a loop of uncongested links). The
+  // pivots of the x block give them almost no curvature, so the Newton
+  // direction moves them by many times their distance to the bounds and the
+  // step collapses to 1e-6..1e-3 for many iterations, each injecting
+  // alpha * (solve error) into the residuals; refinement does not help, the
+  // direction is accurate for its system. If the predictor's step is short
+  // and such columns block it, give them a larger x-block regularisation
+  // (a proximal term on those columns only) and solve the predictor again.
+  if (options_.nla == kHipoNormalEqString || LS_->type() == kUpLookingType ||
+      model_.qp())
+    return false;
+  double alpha_p, alpha_d;
+  stepsToBoundary(alpha_p, alpha_d, it_->delta);
+  if (std::min(alpha_p, alpha_d) >= kGuardAlpha) return false;
+
+  const NewtonDir& d = it_->delta;
+  const double near_free = kGuardNearFree * kRegAugmentedFactorHighsPrimal;
+  guard_mark_.assign(n_, 0);
+  for (Int j : guard_cols_) guard_mark_[j] = 1;
+  Int added = 0;
+  for (Int j = 0; j < n_; ++j) {
+    if (guard_mark_[j] || !(it_->scaling[j] < near_free)) continue;
+    double ratio = 1.0;
+    if (model_.hasLb(j)) {
+      if (d.xl[j] < 0) ratio = std::min(ratio, -it_->xl[j] / d.xl[j]);
+      if (d.zl[j] < 0) ratio = std::min(ratio, -it_->zl[j] / d.zl[j]);
+    }
+    if (model_.hasUb(j)) {
+      if (d.xu[j] < 0) ratio = std::min(ratio, -it_->xu[j] / d.xu[j]);
+      if (d.zu[j] < 0) ratio = std::min(ratio, -it_->zu[j] / d.zu[j]);
+    }
+    if (ratio < kGuardRatio) {
+      guard_cols_.push_back(j);
+      ++added;
+    }
+  }
+  if (added == 0) return false;
+  logger_.printInfo(
+      "Short-step guard at iteration %d: steps %.1e/%.1e, %d columns (%d)\n",
+      (int)iter_, alpha_p, alpha_d, (int)added, (int)guard_cols_.size());
+  LS_->clear();
+  return true;
+}
+
+void Solver::keepGuardColumns() {
+  // the guard's columns keep their regularisation while they are nearly free
+  if (guard_cols_.empty()) return;
+  const double near_free = kGuardNearFree * kRegAugmentedFactorHighsPrimal;
+  size_t k = 0;
+  for (Int j : guard_cols_)
+    if (it_->scaling[j] < near_free) guard_cols_[k++] = j;
+  guard_cols_.resize(k);
+}
+
 isFailure Solver::centralityCorrectors() {
   // compute stepsizes of current direction
   double alpha_p_old, alpha_d_old;
@@ -1531,12 +1646,29 @@ bool Solver::checkBreakdown() {
 
   ++breakdown_iter_;
   // a short step inside the window of inaccurate iterations
-  if (it_->bad_iter_ > 0) breakdown_short_step_ = true;
+  if (it_->bad_iter_ > 0) {
+    breakdown_short_step_ = true;
+    dropBadPivots();
+  }
   if (breakdown_iter_ > kMaxBadIter) {
     logger_.print("Linear solver breakdown, backward error %.1e\n", omega);
     return true;
   }
   return false;
+}
+
+void Solver::dropBadPivots() {
+  // An inaccurate direction that blocks the step, on the normal equations:
+  // from now on, factorise A Theta A^T with the pivots that dynamic
+  // regularisation would perturb (a column below the threshold: rows whose
+  // columns are all at their bounds) replaced by a huge value. The threshold
+  // value amplifies the components of dy along them (directions of 1e9-1e19
+  // that block the step after a few e-14 of it); the huge value drops them
+  // (Wright 1999).
+  if (dropping_bad_pivots_ || options_.nla != kHipoNormalEqString) return;
+  if (!LS_->dropBadPivots()) return;
+  dropping_bad_pivots_ = true;
+  logger_.print("Inaccurate short steps: dropping bad pivots\n");
 }
 
 bool Solver::stillProgressing() {

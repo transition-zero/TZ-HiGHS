@@ -82,6 +82,10 @@ class LinearSolver {
 
   virtual LinearSolverType type() const = 0;
 
+  // Drop (instead of perturb) bad pivots in later factorisations, where the
+  // factorisation supports it; returns false if it does not.
+  virtual bool dropBadPivots() { return false; }
+
   // =================================================================
   // Virtual functions.
   // These may be overridden by derived classes, if needed.
@@ -94,6 +98,7 @@ class LinearSolver {
   // scale applied to the static primal (x block) regularisation of the next
   // augmented-system factorisations (1 = default)
   virtual void setPrimalRegScale(double scale) {}
+  virtual void setDualRegScale(double scale) {}
 };
 
 inline std::string LinearSolverTypeToString(LinearSolverType t) {

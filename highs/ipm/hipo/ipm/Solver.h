@@ -40,6 +40,9 @@ class Solver {
   Int m_{}, n_{};
   Int iter_{};
   double alpha_primal_{}, alpha_dual_{};
+  // rows whose residual the y-block regularisation absorbs were found
+  bool absorbed_rows_found_ = false;
+  std::vector<double> absorbed_work_;
   double sigma_{};
   Regularisation regul_{};
   Info info_;
@@ -59,6 +62,8 @@ class Solver {
   bool breakdown_short_step_{};
   // number of breakdown retries with larger regularisation
   Int breakdown_retries_{};
+  // the normal equations factorisation drops bad pivots (dropBadPivots)
+  bool dropping_bad_pivots_{};
 
   // the ipm stopped because of a stall with long steps (noProgressLongSteps),
   // or froze near-optimal (frozenNearOptimal), and hands its best iterate to
@@ -80,6 +85,12 @@ class Solver {
   bool postponed_{};
   // pobj, dobj of the same iterations
   std::vector<std::array<double, 2>> obj_hist_;
+
+  // short-step guard: columns with the extra x-block regularisation
+  // kGuardReg in this iteration's factorisation (Solver::shortStepGuard)
+  std::vector<Int> guard_cols_;
+  std::vector<char> guard_mark_;
+  std::vector<double> guard_scaling_;
 
   // Status of ipm iterations up to pd feas solution found (potentially using
   // ipx to refine, in which case the ipx status_ipm is converted to hipo
@@ -301,6 +312,8 @@ class Solver {
   // Multiple Centrality Correctors for Interior Point Methods".
   // ===================================================================================
   isFailure centralityCorrectors();
+  bool shortStepGuard();
+  void keepGuardColumns();
 
   // ===================================================================================
   // Given the current direction delta and the latest corrector, compute the
@@ -331,6 +344,7 @@ class Solver {
   bool checkBreakdown();
   void resetBreakdown();
   bool stillProgressing();
+  void dropBadPivots();
 
   // ===================================================================================
   // Check the termination criterion:
@@ -385,6 +399,7 @@ class Solver {
   bool noProgressAfterRetry() const;
   bool noProgressLongSteps() const;
   bool frozenNearOptimal() const;
+  void checkAbsorbedRows();
   isSuccess switchToMultifrontal();
 
   void chooseAllowedParallelism(const HighsOptions& highs_options);

@@ -105,7 +105,8 @@ static bool blockBunchKaufman(const Int j, Int n, double* A, Int lda,
 
     if (std::max(std::abs(Ajj), gamma_j) < thresh) {
       // perturbe pivot
-      A[j + lda * j] = sign_j * thresh;
+      A[j + lda * j] =
+          sign_j * (options.drop_bad_pivots ? kDroppedPivot : thresh);
       data.countRegPiv();
     }
     totalreg[j] = A[j + lda * j] - old_pivot;

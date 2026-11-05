@@ -25,6 +25,11 @@ struct FHoptions {
   // (Bunch-Kaufman shift plus the kernel's static shift) instead of only the
   // kernel's static shift
   bool record_total_reg = false;
+  // with pivoting, a 1x1 pivot that must be accepted although its column is
+  // below the dynamic regularisation threshold is replaced by kDroppedPivot
+  // instead of the threshold (Wright, SIAM J. Optim. 9(4), 1999: the component
+  // of the solution along it is dropped instead of amplified)
+  bool drop_bad_pivots = false;
 };
 
 }  // namespace hipo
