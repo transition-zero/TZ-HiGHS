@@ -119,6 +119,24 @@ class Model {
   void saveFallbackBounds();
   void restoreFallbackBounds();
 
+  // all the bounds the ipm may move, to restart it from scratch
+  struct BoundsState {
+    std::vector<double> lower, upper, best_lower, best_upper, fallback_lower,
+        fallback_upper;
+  };
+  BoundsState boundsState() const {
+    return {lower_,      upper_,          best_lower_,
+            best_upper_, fallback_lower_, fallback_upper_};
+  }
+  void restoreBoundsState(const BoundsState& b) {
+    lower_ = b.lower;
+    upper_ = b.upper;
+    best_lower_ = b.best_lower;
+    best_upper_ = b.best_upper;
+    fallback_lower_ = b.fallback_lower;
+    fallback_upper_ = b.fallback_upper;
+  }
+
   bool hasLb(Int j) const { return std::isfinite(lower_[j]); }
   bool hasUb(Int j) const { return std::isfinite(upper_[j]); }
 

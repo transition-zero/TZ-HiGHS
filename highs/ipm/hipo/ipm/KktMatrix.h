@@ -28,6 +28,11 @@ struct KktMatrix {
 
   Symbolic S;
 
+  // The IPM runs on AS while NE analyse still runs (speculative start, see
+  // FactorHighsSolver::chooseNla): the NE structure exists but is not the
+  // system in use.
+  bool hide_NE = false;
+
   const Model& model;
   const Regularisation& regul;
   Info& info;

@@ -184,17 +184,42 @@ void Solver::doSolve() {
 }
 
 void Solver::runIpm() {
-  if (initialise()) return;
+  // After a speculative start on AS (FactorHighsSolver::chooseNla), the
+  // choice of Newton system is made as soon as NE analyse has finished, at the
+  // latest at iteration kNlaSpeculativeMaxIter or when the ipm stops. If it
+  // picks NE, the ipm restarts from scratch on NE.
+  for (;;) {
+    nla_restart_ = false;
+    if (initialise()) {
+      if (nla_restart_ || (pendingNla() && settleNla())) {
+        restartOnNE();
+        continue;
+      }
+      return;
+    }
 
-  while (iter_ < options_.max_iter) {
-    if (prepareIter()) break;
-    bool fail = predictor();
-    for (Int pass = 0; !fail && pass < kGuardPasses && shortStepGuard(); ++pass)
-      fail = predictor();
-    if (fail) break;
-    if (correctors()) break;
-    makeStep();
-    printOutput();
+    bool restart = false;
+    while (iter_ < options_.max_iter) {
+      if (FactorHighsSolver* fhs = pendingNla()) {
+        if ((fhs->nlaReady() || iter_ >= kNlaSpeculativeMaxIter) &&
+            settleNla()) {
+          restart = true;
+          break;
+        }
+      }
+      if (prepareIter()) break;
+      bool fail = predictor();
+      for (Int pass = 0; !fail && pass < kGuardPasses && shortStepGuard();
+           ++pass)
+        fail = predictor();
+      if (fail) break;
+      if (correctors()) break;
+      makeStep();
+      printOutput();
+    }
+    if (!restart && pendingNla()) restart = settleNla();
+    if (!restart) break;
+    restartOnNE();
   }
   guard_cols_.clear();
   for (Int k = 0; k < kMaxDualPolish && !info_.error; ++k)
@@ -427,13 +452,19 @@ isFailure Solver::initialise() {
 
   start_time_ = control_.elapsed();
 
-  kkt_.reset(new KktMatrix(model_, regul_, info_, logger_, options_));
-  if (!kkt_) {
-    info_.error = kErrorFailedAllocation;
-    return true;
+  // a restart on NE keeps the NE structure already built
+  if (!nla_adopt_) {
+    kkt_.reset(new KktMatrix(model_, regul_, info_, logger_, options_));
+    if (!kkt_) {
+      info_.error = kErrorFailedAllocation;
+      return true;
+    }
   }
 
   if (initialiseLinearSolver()) return true;
+
+  // bounds that the ipm may move, to restart it if NE is chosen later
+  if (pendingNla()) nla_bounds_ = model_.boundsState();
 
   it_->data.append();
   it_->data.back().factorisation_used = LS_->type();
@@ -2209,6 +2240,8 @@ isFailure Solver::initialiseLinearSolver() {
     info_.error = kErrorFailedAllocation;
     return true;
   }
+  if (nla_adopt_)
+    static_cast<FactorHighsSolver*>(LS_.get())->adoptNla(std::move(nla_adopt_));
   info_.error = LS_->setup();
   if (info_.error) return true;
 
@@ -2227,6 +2260,13 @@ isFailure Solver::initialiseLinearSolver() {
   else
     do_switch = should_switch_to_uplooking;
 
+  // the up-looking solver replaces the multifrontal one, which must first
+  // finish the choice of Newton system
+  if (do_switch && pendingNla() && settleNla()) {
+    nla_restart_ = true;
+    return true;
+  }
+
   if (do_switch) {
     LS_.reset(new UpLookingSolver(*kkt_, info_, it_->data, regul_, model_));
     if (!LS_) {
@@ -2238,6 +2278,55 @@ isFailure Solver::initialiseLinearSolver() {
   }
 
   return false;
+}
+
+FactorHighsSolver* Solver::pendingNla() const {
+  if (!LS_ || LS_->type() != kFactorHighsType) return nullptr;
+  FactorHighsSolver* fhs = static_cast<FactorHighsSolver*>(LS_.get());
+  return fhs->nlaPending() ? fhs : nullptr;
+}
+
+bool Solver::settleNla() {
+  FactorHighsSolver* fhs = pendingNla();
+  assert(fhs);
+  const bool restart = fhs->resolveNla();
+  if (!restart) nla_bounds_ = Model::BoundsState{};
+  return restart;
+}
+
+void Solver::restartOnNE() {
+  // Start the ipm again from scratch, on NE, as if NE had been chosen before
+  // the first iteration: drop everything the iterations on AS changed.
+  nla_adopt_ = static_cast<FactorHighsSolver*>(LS_.get())->takeNla();
+  model_.restoreBoundsState(nla_bounds_);
+  nla_bounds_ = Model::BoundsState{};
+
+  const double t_analyse = info_.times[kAnalyseTime];
+  const double t_analyse_AS = info_.times[kAnalyseTime_AS];
+  const double t_analyse_NE = info_.times[kAnalyseTime_NE];
+  reset();
+  info_.times[kAnalyseTime] = t_analyse;
+  info_.times[kAnalyseTime_AS] = t_analyse_AS;
+  info_.times[kAnalyseTime_NE] = t_analyse_NE;
+
+  breakdown_short_step_ = false;
+  progress_hist_.clear();
+  postponed_ = false;
+  obj_hist_.clear();
+  absorbed_work_.clear();
+  guard_cols_.clear();
+  guard_mark_.clear();
+  guard_scaling_.clear();
+  status_phase1 = kStatusNotSet;
+  status_phase2 = kStatusNotSet;
+
+  it_.reset(new Iterate(model_, info_, regul_));
+
+  kkt_->S = Symbolic{};
+  kkt_->freeASmemory();
+  kkt_->hide_NE = false;
+
+  logger_.print("Restarting the ipm on NE\n");
 }
 
 bool Solver::retryWithLargerReg(bool frozen) {

@@ -148,11 +148,16 @@ Int FactorHighsSolver::borderOrdering(const std::vector<Int>& rows,
   return 0;
 }
 
-Int FactorHighsSolver::analyseAS(Symbolic& S) {
+Int FactorHighsSolver::analyseAS(Symbolic& S,
+                                 const std::function<void(Int)>& on_done) {
   // Perform analyse phase of augmented system and return symbolic factorisation
-  // in object S and the status.
+  // in object S and the status. on_done(status), if given, is called as soon as
+  // S is final (see chooseOrdering).
 
-  if (!kkt_.AS_ready) return kErrorAnalyse;
+  if (!kkt_.AS_ready) {
+    if (on_done) on_done(kErrorAnalyse);
+    return kErrorAnalyse;
+  }
 
   const Int m = model_.A().num_row_;
   const Int n = model_.A().num_col_;
@@ -164,7 +169,7 @@ Int FactorHighsSolver::analyseAS(Symbolic& S) {
 
   Clock clock;
   Int status = chooseOrdering(kkt_.rowsAS, kkt_.ptrAS, pivot_signs, S,
-                              ordering_AS_, "AS");
+                              ordering_AS_, "AS", on_done);
   info_.times[kAnalyseTime_AS] += clock.stop();
 
   return status;
@@ -351,143 +356,235 @@ Int FactorHighsSolver::setup() {
   return kOk;
 }
 
-Int FactorHighsSolver::chooseNla() {
-  Symbolic symb_NE{};
-  Symbolic symb_AS{};
-  bool failure_NE = false;
-  bool failure_AS = false;
-  bool overflow_NE = false;
-  bool overflow_AS = false;
+void FactorHighsSolver::runStructureNE(NlaChoice& c) {
+  if (!c.NE_possible || (c.skip_NE && c.allow_skip_NE)) {
+    c.failure_NE = true;
+    logger_.printInfo("NE skipped\n");
+  } else {
+    Int status = kkt_.buildNEstructure();
+    if (status) {
+      c.failure_NE = true;
+      if (status == kErrorOverflow) {
+        logger_.printInfo("Integer overflow forming NE matrix\n");
+        c.overflow_NE = true;
+      }
+    }
+  }
+}
 
-  const bool AS_possible = true;
-  const bool NE_possible = !model_.nonSeparableQp();
+void FactorHighsSolver::runAnalyseNE(NlaChoice& c) {
+  if (c.failure_NE || c.NE_analysed) return;
+  c.NE_analysed = true;
+  Int NE_status = analyseNE(c.symb_NE);
+  if (NE_status) c.failure_NE = true;
+}
+
+void FactorHighsSolver::runAnalyseAS(NlaChoice& c) {
+  if (c.skip_AS && c.allow_skip_AS) {
+    c.failure_AS = true;
+    logger_.printInfo("AS skipped\n");
+    c.AS_done.store(true, std::memory_order_release);
+  } else {
+    Int AS_status = kkt_.buildASstructure();
+    if (AS_status)
+      finishAS(c, AS_status);
+    else
+      analyseAS(c.symb_AS, [this, &c](Int status) { finishAS(c, status); });
+  }
+}
+
+void FactorHighsSolver::finishAS(NlaChoice& c, Int AS_status) {
+  if (AS_status) c.failure_AS = true;
+  if (AS_status == kErrorOverflow) {
+    logger_.printInfo("Integer overflow forming AS matrix\n");
+    c.overflow_AS = true;
+  }
+
+  // If NE has more nonzeros than the factor of AS, then it's likely that AS
+  // will be preferred, so stop computation of NE.
+  Int64 NE_nz_limit = c.symb_AS.nz() * kSystemSymbNzMult;
+  if (c.failure_AS || NE_nz_limit > kHighsIInf) NE_nz_limit = kHighsIInf;
+  kkt_.NE_nz_limit.store(NE_nz_limit, std::memory_order_relaxed);
+  c.AS_done.store(true, std::memory_order_release);
+}
+
+void FactorHighsSolver::claimAndRunAS(NlaChoice& c) {
+  // AS analyse runs on whichever thread claims it first. The scheduler does
+  // not guarantee that a spawned task is ever stolen (a worker going to
+  // sleep can miss the wake-up); only the owner's taskWait runs it for
+  // sure. So the waits below must not spin on a task nobody has started:
+  // if no worker has claimed AS analyse by then, this thread runs it.
+  if (c.AS_claimed.exchange(true, std::memory_order_acq_rel)) return;
+  runAnalyseAS(c);
+}
+
+// NE analysed in parallel with AS but with too many nonzeros compared to the
+// final AS factor is discarded, exactly as if it had been interrupted, so that
+// the outcome is the same as running them in sequence.
+static void discardInterruptedNE(NlaChoice& c, const KktMatrix& kkt,
+                                 const Logger& logger) {
+  if (c.NE_analysed && !c.failure_NE &&
+      kkt.ptrNE.back() >= kkt.NE_nz_limit.load(std::memory_order_relaxed)) {
+    logger.printInfo("NE interrupted\n");
+    c.failure_NE = true;
+  }
+}
+
+Int FactorHighsSolver::chooseNla() {
+  choice_.reset(new NlaChoice);
+  NlaChoice& c = *choice_;
+
+  c.NE_possible = !model_.nonSeparableQp();
 
   const bool expect_AS_much_cheaper =
       model_.nzNElb() > model_.nzAS() * kSkipNENzBoundsRatio;
   const bool expect_NE_much_cheaper =
       model_.nzAS() > model_.nzNEub() * kSkipSystemNzBoundsRatio;
 
-  const bool skip_AS = NE_possible && expect_NE_much_cheaper;
-  const bool skip_NE = AS_possible && expect_AS_much_cheaper;
-
-  bool allow_skip_AS = true;
-  bool allow_skip_NE = true;
-
-  auto run_structure_NE = [&]() {
-    if (!NE_possible || (skip_NE && allow_skip_NE)) {
-      failure_NE = true;
-      logger_.printInfo("NE skipped\n");
-    } else {
-      Int status = kkt_.buildNEstructure();
-      if (status) {
-        failure_NE = true;
-        if (status == kErrorOverflow) {
-          logger_.printInfo("Integer overflow forming NE matrix\n");
-          overflow_NE = true;
-        }
-        return;
-      }
-    }
-  };
-
-  bool NE_analysed = false;
-  auto run_analyse_NE = [&]() {
-    if (failure_NE || NE_analysed) return;
-    NE_analysed = true;
-    Int NE_status = analyseNE(symb_NE);
-    if (NE_status) failure_NE = true;
-  };
-
-  auto run_analyse_AS = [&]() {
-    if (!AS_possible || (skip_AS && allow_skip_AS)) {
-      failure_AS = true;
-      logger_.printInfo("AS skipped\n");
-    } else {
-      Int AS_status = kkt_.buildASstructure();
-      if (!AS_status) AS_status = analyseAS(symb_AS);
-      if (AS_status) failure_AS = true;
-      if (AS_status == kErrorOverflow) {
-        logger_.printInfo("Integer overflow forming AS matrix\n");
-        overflow_AS = true;
-      }
-
-      // If NE has more nonzeros than the factor of AS, then it's likely that AS
-      // will be preferred, so stop computation of NE.
-      Int64 NE_nz_limit = symb_AS.nz() * kSystemSymbNzMult;
-      if (failure_AS || NE_nz_limit > kHighsIInf) NE_nz_limit = kHighsIInf;
-      kkt_.NE_nz_limit.store(NE_nz_limit, std::memory_order_relaxed);
-    }
-  };
+  c.skip_AS = c.NE_possible && expect_NE_much_cheaper;
+  c.skip_NE = expect_AS_much_cheaper;
 
   // In parallel, run AS analyse and build NE structure. NE analyse is started
   // speculatively, without waiting for AS analyse to finish, as soon as the
   // first AS ordering has been analysed, if the NE matrix does not have too many
   // nz compared to that AS factor (this avoids wasting work when NE is
-  // interrupted later). If NE analysed speculatively turns out to have too many
-  // nz compared to the final AS factor, the NE result is discarded below,
-  // exactly as if NE analyse had been interrupted, so that the outcome is the
-  // same as running them in sequence.
+  // interrupted later).
+  //
+  // Speculative start: if AS analyse succeeds while NE analyse is still
+  // running, the IPM starts on AS and NE analyse goes on in the background.
+  // The choice is made later (resolveNla) with the same rule; if it picks NE,
+  // the solve restarts from scratch on NE and the iterations on AS are
+  // discarded, so that the outcome is the same as waiting for NE analyse.
   if (options_.getParallel(ParallelTechnique::kAnalyse)) {
     AS_first_nz_.store(-1, std::memory_order_relaxed);
-    std::atomic<bool> AS_done{false};
-    // AS analyse runs on whichever thread claims it first. The scheduler does
-    // not guarantee that a spawned task is ever stolen (a worker going to
-    // sleep can miss the wake-up); only the owner's taskWait runs it for
-    // sure. So the wait below must not spin on a task nobody has started:
-    // if no worker has claimed AS analyse by then, this thread runs it.
-    std::atomic<bool> AS_claimed{false};
-    auto claim_and_run_AS = [&]() {
-      if (AS_claimed.exchange(true, std::memory_order_acq_rel)) return;
-      run_analyse_AS();
-      AS_done.store(true, std::memory_order_release);
-    };
-    highs::parallel::TaskGroup tg;
-    tg.spawn([&]() { claim_and_run_AS(); });
-    run_structure_NE();
-    if (!failure_NE) {
-      claim_and_run_AS();
+    c.tg.reset(new highs::parallel::TaskGroup);
+    c.tg->spawn([this, &c]() { claimAndRunAS(c); });
+    runStructureNE(c);
+    bool NE_spawned = false;
+    if (!c.failure_NE) {
+      claimAndRunAS(c);
       Int64 hint = -1;
-      while (!AS_done.load(std::memory_order_acquire) &&
+      while (!c.AS_done.load(std::memory_order_acquire) &&
              (hint = AS_first_nz_.load(std::memory_order_acquire)) < 0)
         std::this_thread::yield();
       if (hint < 0) hint = AS_first_nz_.load(std::memory_order_acquire);
-      if (hint >= 0 && static_cast<double>(kkt_.ptrNE.back()) <
-                           hint * kSystemSymbNzMult)
-        tg.spawn([&]() { run_analyse_NE(); });
+      bool spawn_NE = hint >= 0 && static_cast<double>(kkt_.ptrNE.back()) <
+                                       hint * kSystemSymbNzMult;
+      if (!spawn_NE) {
+        // Not started early: once AS analyse is done, start NE analyse in
+        // the background unless it would be interrupted at once.
+        while (!c.AS_done.load(std::memory_order_acquire))
+          std::this_thread::yield();
+        spawn_NE = !c.failure_AS &&
+                   kkt_.ptrNE.back() <
+                       kkt_.NE_nz_limit.load(std::memory_order_relaxed);
+      }
+      if (spawn_NE) {
+        c.tg->spawn([this, &c]() {
+          runAnalyseNE(c);
+          c.NE_done.store(true, std::memory_order_release);
+        });
+        NE_spawned = true;
+      }
     }
-    tg.taskWait();
 
-    if (NE_analysed && !failure_NE &&
-        kkt_.ptrNE.back() >= kkt_.NE_nz_limit.load(std::memory_order_relaxed)) {
-      logger_.printInfo("NE interrupted\n");
-      failure_NE = true;
+    // With a single thread, NE analyse would only run when the choice is made.
+    if (NE_spawned && highs::parallel::num_threads() > 1) {
+      // AS analyse was claimed above, by this thread or by a worker
+      while (!c.AS_done.load(std::memory_order_acquire))
+        std::this_thread::yield();
+      // Memory guard (see kNlaSpeculativeNzRatio): NE small compared with the
+      // AS factor means that NE analyse would add its memory on top of the
+      // IPM's peak.
+      const double nz_ratio = static_cast<double>(kkt_.ptrNE.back()) /
+                              std::max<double>(1.0, c.symb_AS.nz());
+      if (!c.failure_AS && nz_ratio < kNlaSpeculativeNzRatio)
+        logger_.printInfo(
+            "No speculative start: NE nz / AS factor nz %.2f < %.2f\n",
+            nz_ratio, kNlaSpeculativeNzRatio);
+      if (!c.failure_AS && nz_ratio >= kNlaSpeculativeNzRatio &&
+          !c.NE_done.load(std::memory_order_acquire)) {
+        c.pending = true;
+        kkt_.S = std::move(c.symb_AS);
+        kkt_.hide_NE = true;
+        options_.nla = kHipoAugmentedString;
+        logger_.printInfo(
+            "Starting on AS while NE analyse runs (NE nz / AS factor nz "
+            "%.2f)\n",
+            nz_ratio);
+        return kOk;
+      }
     }
+
+    c.tg->taskWait();
+    discardInterruptedNE(c, kkt_, logger_);
   } else {
-    run_analyse_AS();
-    run_structure_NE();
+    runAnalyseAS(c);
+    runStructureNE(c);
   }
 
   // if NE was skipped but AS failed, use NE
-  if (skip_NE && failure_AS) {
-    allow_skip_NE = false;
-    run_structure_NE();
+  if (c.skip_NE && c.failure_AS) {
+    c.allow_skip_NE = false;
+    runStructureNE(c);
   }
 
-  run_analyse_NE();
+  runAnalyseNE(c);
 
   // if AS was skipped but NE failed, use AS
-  if (skip_AS && failure_NE) {
-    allow_skip_AS = false;
-    run_analyse_AS();
+  if (c.skip_AS && c.failure_NE) {
+    c.allow_skip_AS = false;
+    runAnalyseAS(c);
   }
 
+  Int status = decideNla();
+  choice_.reset();
+  return status;
+}
+
+bool FactorHighsSolver::resolveNla() {
+  assert(nlaPending());
+  NlaChoice& c = *choice_;
+
+  Clock clock;
+  c.tg->taskWait();
+  const double wait = clock.stop();
+  info_.times[kAnalyseTime] += wait;
+  discardInterruptedNE(c, kkt_, logger_);
+
+  // AS was analysed successfully, so the fallbacks of chooseNla do not apply
+  kkt_.hide_NE = false;
+  decideNla();
+
+  if (c.restart_NE) {
+    logger_.printInfo("NE preferred: restarting on NE\n");
+    c.ordering_NE = ordering_NE_;
+    return true;
+  }
+
+  choice_.reset();
+  return false;
+}
+
+Int FactorHighsSolver::decideNla() {
+  NlaChoice& c = *choice_;
+  const bool NE_possible = c.NE_possible;
+  const bool skip_NE = c.skip_NE;
+  const bool skip_AS = c.skip_AS;
+  const bool failure_NE = c.failure_NE;
+  const bool failure_AS = c.failure_AS;
+  const bool overflow_NE = c.overflow_NE;
+  const bool overflow_AS = c.overflow_AS;
+  Symbolic& symb_NE = c.symb_NE;
+  // after a speculative start, the AS factor is the one in use
+  Symbolic& symb_AS = c.pending ? kkt_.S : c.symb_AS;
   Int status = kOk;
 
   std::stringstream log_stream;
 
   if (failure_NE && !failure_AS) {
     options_.nla = kHipoAugmentedString;
-    if (skip_NE && allow_skip_NE)
+    if (skip_NE && c.allow_skip_NE)
       log_stream << textline("Newton system:")
                  << "AS preferred (NE skipped: nnz(AA^T) >= " <<
                  std::to_string(static_cast<int>(kSkipNENzBoundsRatio))
@@ -559,8 +656,11 @@ Int FactorHighsSolver::chooseNla() {
 
   if (status == kOk) {
     if (options_.nla == kHipoAugmentedString) {
-      kkt_.S = std::move(symb_AS);
+      if (!c.pending) kkt_.S = std::move(symb_AS);
       kkt_.freeNEmemory();
+    } else if (c.pending) {
+      // the solve restarts on NE (Solver::restartOnNE)
+      c.restart_NE = true;
     } else {
       kkt_.S = std::move(symb_NE);
       kkt_.freeASmemory();
@@ -574,7 +674,8 @@ Int FactorHighsSolver::chooseOrdering(const std::vector<Int>& rows,
                                       const std::vector<Int>& ptr,
                                       const std::vector<Int>& signs,
                                       Symbolic& S, std::string& ordering,
-                                      const std::string& nla) {
+                                      const std::string& nla,
+                                      const std::function<void(Int)>& on_done) {
   // Run analyse phase.
   // - If ordering is "amd", "metis", "rcm" run only the ordering requested.
   // - If ordering is "choose", run "amd", "metis", and choose the best.
@@ -710,112 +811,127 @@ Int FactorHighsSolver::chooseOrdering(const std::vector<Int>& rows,
       nla == "NE" ? options_.getParallel(ParallelTechnique::kOrderNE)
                   : options_.getParallel(ParallelTechnique::kOrderAS);
 
+  // The ordering finished last makes the choice, so that S is final (and
+  // on_done is called) as soon as all orderings are done, even if the thread
+  // that started them is still busy with other work while it waits.
+  std::atomic<Int> remaining{k};
+  Int result = kErrorAnalyse;
+  auto finish = [&]() {
+    // The border ordering is kept only if it is clearly cheaper than the
+    // standard orderings (outside the flops tie band), so that instances where
+    // the dense columns do not drive the fill keep their ordering, and only for
+    // the multifrontal factorisation: what it buys is a short critical path
+    // and one dense BLAS-3 root front instead of a chain of large fronts. A
+    // factor that hipo_factor = choose runs on the serial, scalar up-looking
+    // factorisation has neither, and there its smaller flops count only moves
+    // the flops-based IPM policies (refinement, correctors) of the instance.
+    const bool uplooking_forced = options_.factor == kHipoFactorUplooking;
+    const bool multifrontal_forced = options_.factor == kHipoFactorMultifrontal;
+    for (Int i = 0; i < k; ++i) {
+      if (orderings_to_try[i] != kMetisBorderString || failure[i]) continue;
+      if (!multifrontal_forced &&
+          (uplooking_forced ||
+           upLookingPreferred(symbolics[i].flops(), (double)symbolics[i].nz(),
+                              symbolics[i].spops(), (double)n))) {
+        logger_.printInfo("%20s for %s: %.2e, up-looking factor, dropped\n",
+                          orderings_to_try[i].c_str(), nla.c_str(),
+                          symbolics[i].flops());
+        failure[i] = true;
+        continue;
+      }
+      double best_other = kHighsInf;
+      for (Int j = 0; j < k; ++j) {
+        if (j != i && !failure[j])
+          best_other = std::min(best_other, symbolics[j].flops());
+      }
+      if (best_other < kHighsInf &&
+          kOrderingFlopsThresh * symbolics[i].flops() >= best_other) {
+        logger_.printInfo("%20s for %s: %.2e, not clearly cheaper, dropped\n",
+                          orderings_to_try[i].c_str(), nla.c_str(),
+                          symbolics[i].flops());
+        failure[i] = true;
+      }
+    }
+
+    Int num_success = 0;
+    for (bool b : failure) {
+      if (!b) ++num_success;
+    }
+
+    if (num_success > 0) {
+      for (Int i = 0; i < k; ++i) {
+        if (!failure[i])
+          logger_.printInfo(
+              "%20s for %s: %.2e %.2f critops %.2e nz %.3e\n",
+              orderings_to_try[i].c_str(), nla.c_str(), symbolics[i].flops(),
+              static_cast<double>(symbolics[i].size()) / symbolics[i].sn(),
+              symbolics[i].critops(), (double)symbolics[i].nz());
+      }
+
+      // find the ordering with best flops
+      double best_flops = kHighsInf;
+      for (Int i = 0; i < k; ++i) {
+        if (!failure[i] && symbolics[i].flops() < best_flops) {
+          best_flops = symbolics[i].flops();
+        }
+      }
+
+      // find orderings with flops within kOrderingFlopsThresh of the best
+      std::vector<Int> consider;
+      for (Int i = 0; i < k; ++i) {
+        if (!failure[i] &&
+            symbolics[i].flops() <= kOrderingFlopsThresh * best_flops) {
+          consider.push_back(i);
+        }
+      }
+
+      // among them, find the one with largest supernodes
+      double best_sn_size = 0.0;
+      Int chosen = -1;
+      for (Int i : consider) {
+        double sn_avg_size =
+            static_cast<double>(symbolics[i].size()) / symbolics[i].sn();
+        if (sn_avg_size > best_sn_size) {
+          best_sn_size = sn_avg_size;
+          chosen = i;
+        }
+      }
+
+      // fix selection if one or more require too much memory
+      const double bytes_thresh = kParallelLargeStorageGB * 1024 * 1024 * 1024;
+      double best_memory = kHighsInf;
+      Int ind_best_memory = -1;
+      for (Int i = 0; i < k; ++i) {
+        if (symbolics[i].storage() < best_memory) {
+          best_memory = symbolics[i].storage();
+          ind_best_memory = i;
+        }
+      }
+
+      if (n == 0) chosen = 0;
+
+      assert(chosen >= 0 && chosen < k);
+
+      S = std::move(symbolics[chosen]);
+      ordering = orderings_to_try[chosen];
+    }
+
+    result = num_success > 0 ? kOk : kErrorAnalyse;
+    if (on_done) on_done(result);
+  };
+  auto run_one = [&](Int i) {
+    run_ordering_and_analyse(i);
+    if (remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) finish();
+  };
+
   if (parallel_ordering) {
     highs::parallel::for_each(
-        0, k, [&](Int start, Int end) { run_ordering_and_analyse(start); }, 1);
+        0, k, [&](Int start, Int end) { run_one(start); }, 1);
   } else {
-    for (Int i = 0; i < k; ++i) run_ordering_and_analyse(i);
+    for (Int i = 0; i < k; ++i) run_one(i);
   }
 
-  // The border ordering is kept only if it is clearly cheaper than the
-  // standard orderings (outside the flops tie band), so that instances where
-  // the dense columns do not drive the fill keep their ordering, and only for
-  // the multifrontal factorisation: what it buys is a short critical path
-  // and one dense BLAS-3 root front instead of a chain of large fronts. A
-  // factor that hipo_factor = choose runs on the serial, scalar up-looking
-  // factorisation has neither, and there its smaller flops count only moves
-  // the flops-based IPM policies (refinement, correctors) of the instance.
-  const bool uplooking_forced = options_.factor == kHipoFactorUplooking;
-  const bool multifrontal_forced = options_.factor == kHipoFactorMultifrontal;
-  for (Int i = 0; i < k; ++i) {
-    if (orderings_to_try[i] != kMetisBorderString || failure[i]) continue;
-    if (!multifrontal_forced &&
-        (uplooking_forced ||
-         upLookingPreferred(symbolics[i].flops(), (double)symbolics[i].nz(),
-                            symbolics[i].spops(), (double)n))) {
-      logger_.printInfo("%20s for %s: %.2e, up-looking factor, dropped\n",
-                        orderings_to_try[i].c_str(), nla.c_str(),
-                        symbolics[i].flops());
-      failure[i] = true;
-      continue;
-    }
-    double best_other = kHighsInf;
-    for (Int j = 0; j < k; ++j) {
-      if (j != i && !failure[j])
-        best_other = std::min(best_other, symbolics[j].flops());
-    }
-    if (best_other < kHighsInf &&
-        kOrderingFlopsThresh * symbolics[i].flops() >= best_other) {
-      logger_.printInfo("%20s for %s: %.2e, not clearly cheaper, dropped\n",
-                        orderings_to_try[i].c_str(), nla.c_str(),
-                        symbolics[i].flops());
-      failure[i] = true;
-    }
-  }
-
-  Int num_success = 0;
-  for (bool b : failure) {
-    if (!b) ++num_success;
-  }
-
-  if (num_success > 0) {
-    for (Int i = 0; i < k; ++i) {
-      if (!failure[i])
-        logger_.printInfo(
-            "%20s for %s: %.2e %.2f\n", orderings_to_try[i].c_str(),
-            nla.c_str(), symbolics[i].flops(),
-            static_cast<double>(symbolics[i].size()) / symbolics[i].sn());
-    }
-
-    // find the ordering with best flops
-    double best_flops = kHighsInf;
-    for (Int i = 0; i < k; ++i) {
-      if (!failure[i] && symbolics[i].flops() < best_flops) {
-        best_flops = symbolics[i].flops();
-      }
-    }
-
-    // find orderings with flops within kOrderingFlopsThresh of the best
-    std::vector<Int> consider;
-    for (Int i = 0; i < k; ++i) {
-      if (!failure[i] &&
-          symbolics[i].flops() <= kOrderingFlopsThresh * best_flops) {
-        consider.push_back(i);
-      }
-    }
-
-    // among them, find the one with largest supernodes
-    double best_sn_size = 0.0;
-    Int chosen = -1;
-    for (Int i : consider) {
-      double sn_avg_size =
-          static_cast<double>(symbolics[i].size()) / symbolics[i].sn();
-      if (sn_avg_size > best_sn_size) {
-        best_sn_size = sn_avg_size;
-        chosen = i;
-      }
-    }
-
-    // fix selection if one or more require too much memory
-    const double bytes_thresh = kParallelLargeStorageGB * 1024 * 1024 * 1024;
-    double best_memory = kHighsInf;
-    Int ind_best_memory = -1;
-    for (Int i = 0; i < k; ++i) {
-      if (symbolics[i].storage() < best_memory) {
-        best_memory = symbolics[i].storage();
-        ind_best_memory = i;
-      }
-    }
-
-    if (n == 0) chosen = 0;
-
-    assert(chosen >= 0 && chosen < k);
-
-    S = std::move(symbolics[chosen]);
-    ordering = orderings_to_try[chosen];
-  }
-
-  return num_success > 0 ? kOk : kErrorAnalyse;
+  return result;
 }
 
 Int FactorHighsSolver::setNla() {
@@ -851,7 +967,16 @@ Int FactorHighsSolver::setNla() {
     log_stream << textline("Newton system:") << "NE requested\n";
 
   } else if (options_.nla == kHighsChooseString) {
-    if (Int status = chooseNla()) return status;
+    if (adopted_) {
+      // NE chosen after a speculative start on AS: already analysed
+      kkt_.S = std::move(adopted_->symb_NE);
+      ordering_NE_ = adopted_->ordering_NE;
+      options_.nla = kHipoNormalEqString;
+      adopted_.reset();
+      log_stream << textline("Newton system:")
+                 << "NE preferred (restarted from AS)\n";
+    } else if (Int status = chooseNla())
+      return status;
 
   } else
     assert(1 == 0);

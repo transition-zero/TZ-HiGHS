@@ -100,6 +100,12 @@ class Solver {
   // Status of ipm iterations up to pd feas solution found (potentially using
   // ipx to refine, in which case the ipx status_ipm is converted to hipo
   // status).
+  // Speculative start on AS: bounds before the first iteration, NE chosen
+  // afterwards (restart needed), and its analyse for the restarted solve
+  Model::BoundsState nla_bounds_;
+  bool nla_restart_ = false;
+  std::unique_ptr<NlaChoice> nla_adopt_;
+
   Status status_phase1 = kStatusNotSet;
 
   // Status of ipm iterations after pd feas solution found, or status of
@@ -406,6 +412,10 @@ class Solver {
   void resetToBestIter(Int iter, bool print = true);
 
   isFailure initialiseLinearSolver();
+  // speculative start on AS (FactorHighsSolver::chooseNla)
+  FactorHighsSolver* pendingNla() const;
+  bool settleNla();
+  void restartOnNE();
   bool canSwitchToMultifrontal() const;
   bool retryWithLargerReg(bool frozen = false);
   void resetToBestBeforeRetry();

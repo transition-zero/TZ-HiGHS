@@ -188,6 +188,19 @@ const double kGuardRatio = 0.1;
 const double kGuardReg = 30.0;
 const Int kGuardPasses = 2;
 
+// Speculative start (FactorHighsSolver::chooseNla): the IPM runs on AS while
+// NE analyse finishes; at the latest at this iteration it waits for NE analyse
+// and makes the choice.
+const Int kNlaSpeculativeMaxIter = 25;
+// Memory guard of the speculative start: speculate only if the NE matrix has
+// at least this many nonzeros per nonzero of the AS factor. NE analyse (NE
+// matrix, full pattern, ordering workspace, symbolics) holds memory in
+// proportion to the NE nonzeros, the IPM on AS in proportion to the AS factor.
+// When the AS factor dominates, the IPM sets the peak and all of NE analyse
+// would come on top of it; when NE is comparable or larger, the analyse phase
+// sets the peak already and the overlap mostly fits under it.
+const double kNlaSpeculativeNzRatio = 0.5;
+
 // dual polish after convergence: number of polish calls, solves with the
 // polish factorisation per call, and refinement steps per solve
 const Int kMaxDualPolish = 1;

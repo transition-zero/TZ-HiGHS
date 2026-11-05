@@ -364,8 +364,8 @@ std::string KktMatrix::nla() const {
   return "empty";
 }
 
-bool KktMatrix::isAS() const { return AS_ready && !NE_ready; }
-bool KktMatrix::isNE() const { return NE_ready && !AS_ready; }
+bool KktMatrix::isAS() const { return AS_ready && (!NE_ready || hide_NE); }
+bool KktMatrix::isNE() const { return NE_ready && !AS_ready && !hide_NE; }
 
 const std::vector<Int>& KktMatrix::iperm() const { return S.iperm(); }
 
