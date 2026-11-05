@@ -27,6 +27,7 @@ class FactorHighsSolver : public LinearSolver {
   std::vector<double> as_buffer_;
   // tree off, but its subtrees below the cutoff processed in parallel
   bool parallel_subtrees_ = false;
+  double primal_reg_scale_ = 1.0;
 
   std::string ordering_AS_ = "none";
   std::atomic<Int64> AS_first_nz_{-1};
@@ -63,6 +64,7 @@ class FactorHighsSolver : public LinearSolver {
   double spops() const override;
   double nz() const override;
   void getReg(std::vector<double>& reg) override;
+  void setPrimalRegScale(double scale) override { primal_reg_scale_ = scale; }
   LinearSolverType type() const override { return kFactorHighsType; }
 };
 

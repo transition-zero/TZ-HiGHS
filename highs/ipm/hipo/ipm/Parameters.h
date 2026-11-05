@@ -145,6 +145,11 @@ const double kParallelRefineMinFlopsPerNnz = 500;
 const double kRegAugmentedFactorHighsPrimal = 1e-9;  // x block
 const double kRegAugmentedFactorHighsDual = 1e-8;    // y block
 
+// dual polish after convergence: number of steps, and scale of the x-block
+// regularisation of their factorisations
+const Int kMaxDualPolish = 1;
+const double kDualPolishRegScale = 1e-3;
+
 // static regularisation
 struct Regularisation {
   double primal = 1e-12;

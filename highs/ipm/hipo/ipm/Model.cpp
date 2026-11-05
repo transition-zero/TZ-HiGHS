@@ -116,8 +116,9 @@ void Model::preprocess() { preprocessor_.apply(*this); }
 void Model::postprocess(std::vector<double>& x, std::vector<double>& xl,
                         std::vector<double>& xu, std::vector<double>& slack,
                         std::vector<double>& y, std::vector<double>& zl,
-                        std::vector<double>& zu, const Iterate& it) const {
-  PreprocessorPoint point{x, xl, xu, slack, y, zl, zu};
+                        std::vector<double>& zu, const Iterate& it,
+                        bool exact_duals) const {
+  PreprocessorPoint point{x, xl, xu, slack, y, zl, zu, exact_duals};
   preprocessor_.undo(point, *this, it);
 }
 

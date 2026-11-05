@@ -84,7 +84,8 @@ class Model {
   void postprocess(std::vector<double>& x, std::vector<double>& xl,
                    std::vector<double>& xu, std::vector<double>& slack,
                    std::vector<double>& y, std::vector<double>& zl,
-                   std::vector<double>& zu, const Iterate& it) const;
+                   std::vector<double>& zu, const Iterate& it,
+                   bool exact_duals) const;
 
   double normScaledRhs() const { return norm_scaled_rhs_; }
   double normScaledObj() const { return norm_scaled_obj_; }

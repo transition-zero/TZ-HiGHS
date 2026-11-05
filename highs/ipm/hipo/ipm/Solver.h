@@ -109,7 +109,8 @@ class Solver {
   void getInteriorSolution(std::vector<double>& x, std::vector<double>& xl,
                            std::vector<double>& xu, std::vector<double>& slack,
                            std::vector<double>& y, std::vector<double>& zl,
-                           std::vector<double>& zu) const;
+                           std::vector<double>& zu,
+                           bool exact_duals = true) const;
   Int getBasicSolution(std::vector<double>& x, std::vector<double>& slack,
                        std::vector<double>& y, std::vector<double>& z,
                        Int* cbasis, Int* vbasis) const;
@@ -127,6 +128,8 @@ class Solver {
  private:
   // Functions to run the various stages of the ipm
   void doSolve();
+  bool polishDual();
+  double dualResidualComponentwise() const;
   void runIpm();
   isFailure initialise();
   shouldTerminate prepareIter();

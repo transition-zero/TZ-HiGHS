@@ -91,6 +91,9 @@ class LinearSolver {
   virtual double spops() const { return 0; }
   virtual double nz() const { return 0; }
   virtual void getReg(std::vector<double>& reg){};
+  // scale applied to the static primal (x block) regularisation of the next
+  // augmented-system factorisations (1 = default)
+  virtual void setPrimalRegScale(double scale) {}
 };
 
 inline std::string LinearSolverTypeToString(LinearSolverType t) {

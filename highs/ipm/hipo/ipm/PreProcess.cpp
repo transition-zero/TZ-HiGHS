@@ -558,6 +558,55 @@ void PreprocessFormulation::apply(Model& model) {
   m_post = m;
 }
 
+void PreprocessFormulation::undoExactDuals(PreprocessorPoint& point,
+                                           const Model& model,
+                                           const Iterate& it) const {
+  // Duals of the solution returned to HiGHS (point.exact_duals).
+  // Move the dual residual c - A^T y - zl + zu of each column into the
+  // multiplier of its active bound (zl > xl, resp. zu > xu: the column is at
+  // that bound in the interior-point partition), keeping the multiplier
+  // non-negative. Without a basis the dual residual is not removed later, and
+  // after presolve it is measured against the original (often much smaller)
+  // cost norm. Columns away from their bounds keep their residual, so that no
+  // complementarity error is introduced.
+  if (!model.qp()) {
+    std::vector<double> r4 = model.c();
+    model.A().alphaProductPlusY(-1.0, it.y, r4, true);
+    for (Int j = 0; j < n_pre; ++j) {
+      const double res = r4[j] - point.zl[j] + point.zu[j];
+      const bool lb_active = model.hasLb(j) && point.zl[j] > point.xl[j];
+      const bool ub_active = model.hasUb(j) && point.zu[j] > point.xu[j];
+      if (lb_active && (!ub_active || point.zl[j] >= point.zu[j]))
+        point.zl[j] = std::max(point.zl[j] + res, 0.0);
+      else if (ub_active)
+        point.zu[j] = std::max(point.zu[j] - res, 0.0);
+    }
+  }
+
+  // For the Lagrange multipliers of inequality constraints, use y itself,
+  // clipped to the correct sign. Taking the multiplier of the slack bound
+  // (zu or zl) instead would differ from y by the dual residual of the slack
+  // column, which then enters the dual residual of every column in the row
+  // (multiplied by the row scale and the matrix entries). The clipped value
+  // differs from y only if y has the wrong sign, and then by at most the
+  // slack's dual residual. NB: there is no explicit slack stored for equality
+  // constraints.
+  point.y.resize(m_pre);
+  for (Int i = 0; i < m_pre; ++i) {
+    switch (model.constraint(i)) {
+      case '=':
+        point.y[i] = it.y[i];
+        break;
+      case '>':
+        point.y[i] = std::max(it.y[i], 0.0);
+        break;
+      case '<':
+        point.y[i] = std::min(it.y[i], 0.0);
+        break;
+    }
+  }
+}
+
 void PreprocessFormulation::undo(PreprocessorPoint& point, const Model& model,
                                  const Iterate& it) const {
   it.assertConsistency(n_post, m_post);
@@ -587,30 +636,35 @@ void PreprocessFormulation::undo(PreprocessorPoint& point, const Model& model,
     point.zu[i] = 0.0;
   }
 
-  // For the Lagrange multipliers, use slacks from zl and zu, to get correct
-  // sign. NB: there is no explicit slack stored for equality constraints.
-  point.y.resize(m_pre);
-  Int slack_pos = 0;
-  for (Int i = 0; i < m_pre; ++i) {
-    switch (model.constraint(i)) {
-      case '=':
-        point.y[i] = it.y[i];
-        break;
-      case '>':
-        point.y[i] = it.zu[n_pre + slack_pos];
-        ++slack_pos;
-        break;
-      case '<':
-        point.y[i] = -it.zl[n_pre + slack_pos];
-        ++slack_pos;
-        break;
+  if (point.exact_duals) {
+    undoExactDuals(point, model, it);
+  } else {
+    // For the Lagrange multipliers, use slacks from zl and zu, to get correct
+    // sign. NB: there is no explicit slack stored for equality constraints.
+    // This mapping is kept for the IPX starting point.
+    point.y.resize(m_pre);
+    Int slack_pos = 0;
+    for (Int i = 0; i < m_pre; ++i) {
+      switch (model.constraint(i)) {
+        case '=':
+          point.y[i] = it.y[i];
+          break;
+        case '>':
+          point.y[i] = it.zu[n_pre + slack_pos];
+          ++slack_pos;
+          break;
+        case '<':
+          point.y[i] = -it.zl[n_pre + slack_pos];
+          ++slack_pos;
+          break;
+      }
     }
   }
 
   // For x-slacks, use slacks from xl and xu, to get correct sign.
   // NB: there is no explicit slack stored for equality constraints.
   point.slack.resize(m_pre);
-  slack_pos = 0;
+  Int slack_pos = 0;
   for (Int i = 0; i < m_pre; ++i) {
     switch (model.constraint(i)) {
       case '=':

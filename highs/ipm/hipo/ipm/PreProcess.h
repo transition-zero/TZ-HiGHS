@@ -23,6 +23,11 @@ struct PreprocessorPoint {
   std::vector<double>& zl;
   std::vector<double>& zu;
 
+  // True for the solution returned to HiGHS: inequality-row duals are taken
+  // from y and the dual residual is moved into active bound multipliers.
+  // False for the IPX starting point, which keeps the slack-multiplier mapping.
+  bool exact_duals;
+
   void assertConsistency(Int n, Int m) const;
 };
 
@@ -78,6 +83,8 @@ struct PreprocessFormulation : public PreprocessAction {
   void apply(Model& model) override;
   void undo(PreprocessorPoint& point, const Model& model,
             const Iterate& it) const override;
+  void undoExactDuals(PreprocessorPoint& point, const Model& model,
+                      const Iterate& it) const;
   void print(std::stringstream& stream) const override;
 };
 

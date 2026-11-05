@@ -210,7 +210,7 @@ Int FactorHighsSolver::factorAS(const std::vector<double>& scaling) {
   // equation only up to Rp * dx, which becomes the dual residual floor (free
   // columns, whose only pivot is -Rp, carry it to the solution).
   FH_.setRegularisation(kRegAugmentedFactorHighsDual,
-                        kRegAugmentedFactorHighsPrimal);
+                        kRegAugmentedFactorHighsPrimal * primal_reg_scale_);
   // Refinement targets the recorded regularisation: record all of it, so that
   // refinement and the factor agree (otherwise refinement work grows).
   FH_.setRecordTotalReg(true);

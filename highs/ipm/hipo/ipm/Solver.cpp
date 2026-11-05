@@ -185,6 +185,116 @@ void Solver::runIpm() {
     makeStep();
     printOutput();
   }
+  for (Int k = 0; k < kMaxDualPolish && !info_.error; ++k)
+    if (!polishDual()) break;
+}
+
+double Solver::dualResidualComponentwise() const {
+  // Largest dual residual relative to the column's own terms,
+  // |r4_j| / (1 + max(|c_j|, (|A|^T |y|)_j)), in unscaled terms. The
+  // termination test measures the dual residual relative to ||c||_inf, which
+  // allows much larger residuals on columns with small costs.
+  const HighsSparseMatrix& A = model_.A();
+  const std::vector<double>& c = model_.c();
+  double worst = 0.0;
+  for (Int j = 0; j < n_; ++j) {
+    double aty = 0.0;
+    for (Int el = A.start_[j]; el < A.start_[j + 1]; ++el)
+      aty += std::abs(A.value_[el] * it_->y[A.index_[el]]);
+    const double cs = model_.colScale(j);
+    const double denom = cs + std::max(std::abs(c[j]), aty);
+    worst = std::max(worst, std::abs(it_->res.r4[j]) / denom);
+  }
+  return worst;
+}
+
+bool Solver::polishDual() {
+  // After convergence, the dual residual can still be large relative to the
+  // terms of single columns: on nearly free columns (Theta^-1 << Rp) the
+  // regularisation leaves an error Rp * dx in the dual equation at every
+  // iteration, which a short dual step does not remove. Columns of the
+  // presolved LP with implied bounds are free in the original model, so the
+  // residual becomes a dual infeasibility after postsolve. One step on the
+  // dual residual alone (x kept, complementarity products kept), factorised
+  // with a much smaller x-block regularisation, moves y to remove it. The
+  // step is kept only if the point is still accepted by the KKT check and
+  // the componentwise dual residual falls.
+  if (model_.qp() || crossoverIsOn() || getStatus1() != kStatusOptimal ||
+      info_.ipx_used)
+    return false;
+  const double before = dualResidualComponentwise();
+  if (before <= options_.feasibility_tol) return false;
+
+  const std::vector<double> x = it_->x, xl = it_->xl, xu = it_->xu,
+                            y = it_->y, zl = it_->zl, zu = it_->zu;
+  auto restore = [&]() {
+    it_->x = x;
+    it_->xl = xl;
+    it_->xu = xu;
+    it_->y = y;
+    it_->zl = zl;
+    it_->zu = zu;
+    it_->residual1234();
+    it_->computeMu();
+    it_->indicators();
+  };
+
+  it_->clearDir();
+  LS_->clear();
+  LS_->setPrimalRegScale(kDualPolishRegScale);
+  it_->data.append();
+  it_->data.back().factorisation_used = LS_->type();
+  it_->computeScaling();
+
+  // Right-hand side: the dual residual only. The primal point is kept, so x
+  // moves only virtually (dx), and z absorbs Theta^-1 * dx.
+  Residuals& res = it_->res;
+  res.r1.assign(m_, 0.0);
+  res.r2.assign(n_, 0.0);
+  res.r3.assign(n_, 0.0);
+  res.r5.assign(n_, 0.0);
+  res.r6.assign(n_, 0.0);
+
+  solve6x6(it_->delta, it_->res);
+  if (!info_.error) refine(it_->delta);
+  LS_->setPrimalRegScale(1.0);
+  if (info_.error || it_->isDirNan(it_->delta) || it_->isDirInf(it_->delta)) {
+    info_.error = 0;
+    logger_.printInfo("Dual polish: no direction\n");
+    restore();
+    return false;
+  }
+
+  // Full step in y; z keeps at least a tenth of its value (on columns away
+  // from their bounds z is tiny, so the cut leaves an error of order z).
+  const NewtonDir& d = it_->delta;
+  vectorAdd(it_->y, 1.0, d.y, 1.0);
+  Int num_cut = 0;
+  for (Int j = 0; j < n_; ++j) {
+    if (model_.hasLb(j)) {
+      double v = it_->zl[j] + d.zl[j];
+      if (v < 0.1 * it_->zl[j]) { v = 0.1 * it_->zl[j]; ++num_cut; }
+      it_->zl[j] = v;
+    }
+    if (model_.hasUb(j)) {
+      double v = it_->zu[j] + d.zu[j];
+      if (v < 0.1 * it_->zu[j]) { v = 0.1 * it_->zu[j]; ++num_cut; }
+      it_->zu[j] = v;
+    }
+  }
+  it_->residual1234();
+  it_->computeMu();
+  it_->indicators();
+
+  const double after = dualResidualComponentwise();
+  bool keep = after < before && it_->pinf < options_.feasibility_tol &&
+              it_->dinf < options_.feasibility_tol &&
+              it_->pdgap < options_.optimality_tol && checkTerminationKkt();
+  logger_.printInfo("Dual polish: componentwise dual residual %.2e -> %.2e, "
+                    "%d z cut, %s\n",
+                    before, after, (int)num_cut, keep ? "kept" : "rejected");
+  if (!keep) restore();
+  return keep;
 }
 
 isFailure Solver::initialise() {
@@ -319,7 +429,8 @@ isFailure Solver::prepareIpx() {
 
 isFailure Solver::prepareIpxStartingPoint() {
   std::vector<double> x, xl, xu, slack, y, zl, zu;
-  getInteriorSolution(x, xl, xu, slack, y, zl, zu);
+  // IPX starts from the slack-multiplier mapping of the duals
+  getInteriorSolution(x, xl, xu, slack, y, zl, zu, false);
 
   Int start_point_status = ipx_lps_.LoadIPMStartingPoint(
       x.data(), xl.data(), xu.data(), slack.data(), y.data(), zl.data(),
@@ -1959,11 +2070,11 @@ const Info& Solver::getInfo() const { return info_; }
 void Solver::getInteriorSolution(
     std::vector<double>& x, std::vector<double>& xl, std::vector<double>& xu,
     std::vector<double>& slack, std::vector<double>& y, std::vector<double>& zl,
-    std::vector<double>& zu) const {
+    std::vector<double>& zu, bool exact_duals) const {
   // prepare and return solution with internal format
 
   if (!info_.ipx_used) {
-    model_.postprocess(x, xl, xu, slack, y, zl, zu, *it_);
+    model_.postprocess(x, xl, xu, slack, y, zl, zu, *it_, exact_duals);
   } else {
     ipx_lps_.GetInteriorSolution(x.data(), xl.data(), xu.data(), slack.data(),
                                  y.data(), zl.data(), zu.data());
