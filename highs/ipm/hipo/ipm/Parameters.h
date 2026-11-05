@@ -21,18 +21,26 @@ const double kBreakdownProgress = 0.9;
 // kMaxBreakdownRetries times
 const double kBreakdownRegMult = 100.0;
 const Int kMaxBreakdownRetries = 2;
-// A stagnated iterate that passes HiGHS's KKT check is accepted without a
-// basis only if its largest row violation, relative to 1 + max(|bound|,
-// sum_j |a_ij x_j|), is below kAcceptRowResMult * feasibility_tol and its
-// gap |pobj - dobj| / (1 + |pobj| + |dobj|) is below kAcceptGapMult *
-// optimality_tol (5e-6 at default tolerances: half the objective error that
-// HiGHS's relaxed KKT acceptance allows); otherwise it is handed to IPX
+// Exit certificate (exitCertificate): an iterate that passes HiGHS's KKT
+// check is declared optimal without a basis (normal exit, dual polish,
+// stagnation accept) only if, on the original lp, its largest row or column
+// bound violation relative to 1 + max(|bound|, sum_j |a_ij x_j|) is below
+// kAcceptRowResMult * feasibility_tol, its largest dual infeasibility (column
+// j relative to 1 + max(|c_j|, sum_i |a_ij y_i|), rows absolute) is below
+// kAcceptDualResMult * feasibility_tol, and its gap |pobj - dobj| /
+// (1 + |pobj| + |dobj|) is below kAcceptGapMult * optimality_tol (1e-6 each
+// at default tolerances); reduced costs within kCertZeroDualRel of their
+// column's dual scale add nothing to dobj (round-off). Otherwise it is handed
+// to IPX
 const double kAcceptRowResMult = 10.0;
-const double kAcceptGapMult = 500.0;
-// A frozen end-game iterate (breakdown, or no progress after a retry) that
-// is feasible and within kFrozenHandoffGapMult times that gap limit is
-// handed to IPX for crossover without IPX iterations
-const double kFrozenHandoffGapMult = 10.0;
+const double kAcceptDualResMult = 10.0;
+const double kAcceptGapMult = 100.0;
+const double kCertZeroDualRel = 1e-12;
+// A frozen end-game iterate (breakdown, or no progress after a retry, or a
+// converged one failing the exit certificate) that is feasible and within
+// kFrozenHandoffGapMult times that gap limit is handed to IPX for crossover
+// without IPX iterations
+const double kFrozenHandoffGapMult = 50.0;
 
 // Primal infeasibility verdict (dual objective diverging): y is accepted as a
 // Farkas certificate only if, with the artificial bounds of free variables

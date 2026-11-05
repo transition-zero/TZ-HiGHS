@@ -1694,7 +1694,8 @@ class Highs {
 
   HighsStatus completeSolutionFromDiscreteAssignment();
 
-  HighsStatus callSolveLp(HighsLp& lp, const std::string& message);
+  HighsStatus callSolveLp(HighsLp& lp, const std::string& message,
+                          const std::vector<char>* col_implied_bound = nullptr);
   HighsStatus callSolveMip(HighsLp& lp, const std::string& message);
   HighsStatus callSolveQp(HighsModel& model, const std::string& message);
 

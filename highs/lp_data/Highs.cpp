@@ -1663,6 +1663,10 @@ HighsStatus Highs::calledOptimizeModel() {
     basis_.clear();
   }
 
+  // Implied bounds of the presolved LP's columns, passed to its solve
+  std::vector<char> col_implied_bound;
+  const std::vector<char>* solve_col_implied_bound = nullptr;
+
   // lambda for Lp solving
   auto timedSolveLp = [&](HighsLp& lp, const std::string& lpSolveDescription,
                           double& time) {
@@ -1673,7 +1677,7 @@ HighsStatus Highs::calledOptimizeModel() {
     }
     timer_.start(timer_.solve_clock);
     const bool as_mip = false;
-    call_status = callSolveLp(lp, lpSolveDescription);
+    call_status = callSolveLp(lp, lpSolveDescription, solve_col_implied_bound);
     timer_.stop(timer_.solve_clock);
     if (possibly_use_log_dev_level_2) {
       options_.log_dev_level = log_dev_level;
@@ -1828,8 +1832,30 @@ HighsStatus Highs::calledOptimizeModel() {
         // objective values aren't correct
         const double save_objective_bound = options_.objective_bound;
         options_.objective_bound = kHighsInf;
+        // Mark the column bounds that are finite in the presolved LP but
+        // infinite in the original LP: a column's dual must not be excused
+        // by such a bound (it is dual infeasible after postsolve)
+        {
+          const std::vector<HighsInt>& orig_col =
+              presolve_.data_.postSolveStack.getOrigColIndex();
+          if ((HighsInt)orig_col.size() >= reduced_lp.num_col_) {
+            col_implied_bound.assign(reduced_lp.num_col_, 0);
+            for (HighsInt j = 0; j < reduced_lp.num_col_; ++j) {
+              const HighsInt oj = orig_col[j];
+              if (oj < 0 || oj >= incumbent_lp.num_col_) continue;
+              if (reduced_lp.col_lower_[j] > -kHighsInf &&
+                  incumbent_lp.col_lower_[oj] <= -kHighsInf)
+                col_implied_bound[j] |= 1;
+              if (reduced_lp.col_upper_[j] < kHighsInf &&
+                  incumbent_lp.col_upper_[oj] >= kHighsInf)
+                col_implied_bound[j] |= 2;
+            }
+            solve_col_implied_bound = &col_implied_bound;
+          }
+        }
         timedSolveLp(reduced_lp, "Solving the presolved LP",
                      this_solve_presolved_lp_time);
+        solve_col_implied_bound = nullptr;
         this->run_data_.solve_time = this_solve_presolved_lp_time;
         if (ekk_instance_.status_.initialised_for_solve) {
           // Record the pivot threshold resulting from solving the presolved LP
@@ -4374,7 +4400,8 @@ HighsStatus Highs::completeSolutionFromDiscreteAssignment() {
 }
 
 // The method below runs calls solveLp for the given LP
-HighsStatus Highs::callSolveLp(HighsLp& lp, const std::string& message) {
+HighsStatus Highs::callSolveLp(HighsLp& lp, const std::string& message,
+                               const std::vector<char>* col_implied_bound) {
   HighsStatus return_status = HighsStatus::kOk;
 
   // Check that the model is column-wise
@@ -4383,6 +4410,7 @@ HighsStatus Highs::callSolveLp(HighsLp& lp, const std::string& message) {
   HighsLpSolverObject solver_object(lp, basis_, solution_, info_, ekk_instance_,
                                     callback_, options_, timer_);
   solver_object.setProfiling(this->profiling_);
+  solver_object.col_implied_bound_ = col_implied_bound;
 
   // Solve the LP
   return_status = solveLp(solver_object, message);

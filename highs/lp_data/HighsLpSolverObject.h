@@ -40,6 +40,9 @@ class HighsLpSolverObject {
   HighsTimer& timer_;
   HighsProfiling* profiling_ = nullptr;
   HighsModelStatus model_status_ = HighsModelStatus::kNotset;
+  // For a presolved LP: per column, bit 1 (2) set if its lower (upper) bound
+  // is finite here but infinite in the original LP (an implied bound)
+  const std::vector<char>* col_implied_bound_ = nullptr;
   void setProfiling(HighsProfiling* profiling) {
     assert(profiling);
     profiling_ = profiling;

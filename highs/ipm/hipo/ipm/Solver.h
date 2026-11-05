@@ -50,6 +50,7 @@ class Solver {
   Options options_{};
   Options options_orig_{};
   HighsOptions Hoptions_{};
+  const std::vector<char>* col_implied_bound_ = nullptr;
   ipx::LpSolver ipx_lps_;
   Logger logger_;
   double start_time_;
@@ -73,6 +74,10 @@ class Solver {
   // the ipm stagnated and accepted its iterate (checkBadIter); with crossover
   // on, crossoverWithIpx crosses over from it without running IPX's IPM
   bool stagnation_accepted_{};
+
+  // the current optimal iterate has passed the exit certificate
+  // (exitCertificate)
+  bool exit_certified_{};
 
   // HiPO's starting point (iteration 0): IPX restarts from it when its IPM
   // makes no progress from HiPO's stalled iterate (refineWithIpx)
@@ -122,6 +127,11 @@ class Solver {
   void setOptions(const HighsOptions& highs_options);
   void setCallback(HighsCallback& callback);
   void setTimer(const HighsTimer& timer);
+  // Per column of the loaded LP: bit 1 (2) if its lower (upper) bound is
+  // implied by presolve (infinite in the original LP). Not owned.
+  void setColImpliedBound(const std::vector<char>* col_implied_bound) {
+    col_implied_bound_ = col_implied_bound;
+  }
 
   // ===================================================================================
   // Solve the LP or QP
@@ -357,6 +367,8 @@ class Solver {
   isSuccess checkTerminationKkt();
   isSuccess checkTerminationKktImpl();
   bool stagnatedIterateAcceptable();
+  bool exitCertificate(const char* where);
+  void certifyOptimalExit();
 
   // ===================================================================================
   // Check for user interrupt or time limit

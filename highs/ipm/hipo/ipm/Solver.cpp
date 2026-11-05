@@ -137,6 +137,7 @@ void Solver::reset() {
   dropping_bad_pivots_ = false;
   skip_ipm_handoff_ = false;
   stagnation_accepted_ = false;
+  exit_certified_ = false;
   absorbed_rows_found_ = false;
   alpha_primal_ = 0.0;
   alpha_dual_ = 0.0;
@@ -198,6 +199,24 @@ void Solver::runIpm() {
   guard_cols_.clear();
   for (Int k = 0; k < kMaxDualPolish && !info_.error; ++k)
     if (!polishDual()) break;
+  certifyOptimalExit();
+}
+
+void Solver::certifyOptimalExit() {
+  // An optimal exit without crossover (normal exit, after the dual polish)
+  // is declared optimal only if the iterate passes the exit certificate;
+  // otherwise it takes the frozen near-optimal route: crossover with IPX from
+  // it, without IPX iterations.
+  if (model_.qp() || crossoverIsOn() || info_.error ||
+      getStatus1() != kStatusOptimal || exit_certified_)
+    return;
+  if (exitCertificate("exit")) {
+    exit_certified_ = true;
+    return;
+  }
+  logger_.print("HiPO optimal exit fails the exit certificate: crossover\n");
+  setStatus1(kStatusNoProgress);
+  skip_ipm_handoff_ = frozenNearOptimal();
 }
 
 double Solver::dualResidualComponentwise() const {
@@ -390,7 +409,8 @@ bool Solver::polishDual() {
   bool keep = best_solves > 0 && after < before &&
               it_->pinf < options_.feasibility_tol &&
               it_->dinf < options_.feasibility_tol &&
-              it_->pdgap < options_.optimality_tol && checkTerminationKkt();
+              it_->pdgap < options_.optimality_tol && checkTerminationKkt() &&
+              exitCertificate("polish");
   logger_.printInfo("Dual polish: componentwise dual residual %.2e -> %.2e, "
                     "%d free columns, %d stages, %d solves (best %d), %d z "
                     "cut, %s\n",
@@ -398,6 +418,7 @@ bool Solver::polishDual() {
                     (int)best_solves, (int)num_cut,
                     keep ? "kept" : "rejected");
   if (!keep) restore();
+  else exit_certified_ = true;
   return keep;
 }
 
@@ -1903,6 +1924,7 @@ shouldTerminate Solver::checkBadIter() {
             logger_.print("=== Primal-dual feasible point found\n");
             setStatus1(kStatusOptimal);
             stagnation_accepted_ = true;
+            exit_certified_ = true;
           } else {
             setStatus1(kStatusNoProgress);
             // A breakdown, or no progress after a retry, means kMaxBadIter
@@ -1959,14 +1981,23 @@ shouldTerminate Solver::checkTermination() {
       // An iterate that meets the tolerances only after a breakdown retry
       // solves the system perturbed by the larger regularisation: pinf
       // (relative to the norm of the rhs) and the KKT check can pass while
-      // single rows are violated well above the tolerance, and the acceptance
-      // guard, on the presolved lp, does not see them reliably either. Hand
-      // it to IPX, from the best iterate before the retries.
+      // single rows are violated well above the tolerance. Handing it to
+      // IPX, whose IPM accepts it on its own norm-relative residuals and
+      // then skips crossover, returned those rows as an optimal solution.
+      // Judge it like every other optimal exit: if it passes the KKT check,
+      // the exit certificate (certifyOptimalExit, after the dual polish)
+      // decides, and a failing point crosses over from the iterate without
+      // IPX iterations (the frozen near-optimal route).
       if (breakdown_retries_ > 0 && !model_.qp()) {
-        logger_.print(
-            "Tolerances met after breakdown retry: restarting with IPX\n");
+        logger_.print("Tolerances met after breakdown retry\n");
+        if (checkTerminationKkt()) {
+          logger_.print("=== Primal-dual feasible point found\n");
+          setStatus1(kStatusOptimal);
+          return true;
+        }
         setStatus1(kStatusNoProgress);
-        resetToBestBeforeRetry();
+        skip_ipm_handoff_ = frozenNearOptimal();
+        if (!skip_ipm_handoff_) resetToBestBeforeRetry();
         return true;
       }
       terminate = model_.qp() ? true : checkTerminationKkt();
@@ -2018,11 +2049,16 @@ isSuccess Solver::checkTerminationKkt() {
 }
 
 bool Solver::stagnatedIterateAcceptable() {
-  // HiGHS's KKT check judges row residuals relative to the norm of the rhs,
-  // so on rows with large terms or tiny bounds it accepts iterates whose row
-  // violation or objective gap is well above the tolerances. Recompute both
-  // on the original lp, with each row's violation relative to the size of
-  // its terms.
+  return exitCertificate("stagnation");
+}
+
+bool Solver::exitCertificate(const char* where) {
+  // HiGHS's KKT check judges residuals relative to whole-vector norms, so on
+  // rows or columns with large terms or tiny bounds it accepts iterates whose
+  // row violation, column dual infeasibility or objective gap is well above
+  // the tolerances. Recompute them on the original lp, each row's violation
+  // relative to the size of its terms and each column's dual infeasibility
+  // relative to the size of its own terms.
   const HighsLp* lp = model_.lpOrig();
   if (!lp || model_.qp()) return false;
 
@@ -2040,8 +2076,9 @@ bool Solver::stagnatedIterateAcceptable() {
   const std::vector<double>& y = sol.row_dual;
   const double sense = lp->sense_ == ObjSense::kMaximize ? -1.0 : 1.0;
 
-  // activity, sum |a_ij x_j| per row, and z = sense * (c - A^T y)
-  std::vector<double> ax(m, 0.0), axabs(m, 0.0), z(n);
+  // activity, sum |a_ij x_j| per row, z = c - A^T y and sum |a_ij y_i| per
+  // column
+  std::vector<double> ax(m, 0.0), axabs(m, 0.0), z(n), atyabs(n, 0.0);
   for (HighsInt j = 0; j < n; ++j) z[j] = lp->col_cost_[j];
   const HighsSparseMatrix& a = lp->a_matrix_;
   const bool colwise = a.isColwise();
@@ -2054,11 +2091,12 @@ bool Solver::stagnatedIterateAcceptable() {
       ax[i] += v * x[j];
       axabs[i] += std::abs(v * x[j]);
       z[j] -= v * y[i];
+      atyabs[j] += std::abs(v * y[i]);
     }
   }
 
   const double inf = kHighsInf;
-  double row_res = 0.0, row_res_abs = 0.0;
+  double row_res = 0.0, row_res_abs = 0.0, dual_res = 0.0;
   double dobj = 0.0;
   for (HighsInt i = 0; i < m; ++i) {
     const double lo = lp->row_lower_[i], hi = lp->row_upper_[i];
@@ -2076,13 +2114,51 @@ bool Solver::stagnatedIterateAcceptable() {
     const double yi = sense * y[i];
     if (lo > -inf && yi > 0) dobj += yi * lo;
     if (hi < inf && yi < 0) dobj += yi * hi;
+    if (lo <= -inf && yi > 0) dual_res = std::max(dual_res, yi);
+    if (hi >= inf && yi < 0) dual_res = std::max(dual_res, -yi);
   }
+  // A bound that presolve implied (infinite in the original LP) excuses a
+  // wrong-signed column dual only as far as postsolve can move it into a row
+  // dual: the rest is dual infeasible in the original LP
+  const std::vector<char>* implied =
+      col_implied_bound_ && (HighsInt)col_implied_bound_->size() == n &&
+              (HighsInt)sol.col_dual.size() == n
+          ? col_implied_bound_
+          : nullptr;
+  const double dual_tol = kAcceptDualResMult * options_.feasibility_tol;
+  HighsInt num_implied_fail = 0;
   double pobj = lp->offset_;
   for (HighsInt j = 0; j < n; ++j) {
+    const double lo = lp->col_lower_[j], hi = lp->col_upper_[j];
     pobj += lp->col_cost_[j] * x[j];
+    if (lo > -inf && lo - x[j] > 0)
+      row_res = std::max(row_res, (lo - x[j]) / (1.0 + std::abs(lo)));
+    if (hi < inf && x[j] - hi > 0)
+      row_res = std::max(row_res, (x[j] - hi) / (1.0 + std::abs(hi)));
     const double zj = sense * z[j];
-    if (lp->col_lower_[j] > -inf && zj > 0) dobj += zj * lp->col_lower_[j];
-    if (lp->col_upper_[j] < inf && zj < 0) dobj += zj * lp->col_upper_[j];
+    const double dscale =
+        1.0 + std::max(std::abs(lp->col_cost_[j]), atyabs[j]);
+    if (lo <= -inf && zj > 0) dual_res = std::max(dual_res, zj / dscale);
+    if (hi >= inf && zj < 0) dual_res = std::max(dual_res, -zj / dscale);
+    const char imp = implied ? (*implied)[j] : 0;
+    if (imp) {
+      // Postsolve moves only the solver's own column dual (zl - zu, if above
+      // the dual feasibility tolerance) into the dual of the row that implied
+      // the bound; the rest of z = c - A^T y stays on the column, whose
+      // original bound on that side is infinite.
+      double dj = sense * sol.col_dual[j];
+      if (std::abs(dj) <= Hoptions_.dual_feasibility_tolerance) dj = 0.0;
+      const double rest = zj - dj;
+      double v = 0.0;
+      if ((imp & 1) && dj >= 0 && rest > 0) v = rest;
+      if ((imp & 2) && dj <= 0 && rest < 0) v = -rest;
+      v /= dscale;
+      dual_res = std::max(dual_res, v);
+      if (v > dual_tol) ++num_implied_fail;
+    }
+    if (std::abs(zj) <= kCertZeroDualRel * dscale) continue;
+    if (lo > -inf && zj > 0) dobj += zj * lo;
+    if (hi < inf && zj < 0) dobj += zj * hi;
   }
   dobj = sense * (sense * lp->offset_ + dobj);
   const double gap =
@@ -2090,12 +2166,16 @@ bool Solver::stagnatedIterateAcceptable() {
 
   const double row_tol = kAcceptRowResMult * options_.feasibility_tol;
   const double gap_tol = kAcceptGapMult * options_.optimality_tol;
-  const bool ok = row_res <= row_tol && gap <= gap_tol;
+  const bool ok = row_res <= row_tol && dual_res <= dual_tol && gap <= gap_tol;
   logger_.print(
-      "HiPO acceptance guard: row residual %.2e (abs %.2e, limit %.1e), "
-      "gap %.2e (limit %.1e): %s\n",
-      row_res, row_res_abs, row_tol, gap, gap_tol,
-      ok ? "accept" : "hand off");
+      "HiPO exit certificate (%s): primal %.2e (abs %.2e, limit %.1e), "
+      "dual %.2e (limit %.1e), gap %.2e (limit %.1e): %s\n",
+      where, row_res, row_res_abs, row_tol, dual_res, dual_tol, gap, gap_tol,
+      ok ? "pass" : "fail");
+  if (num_implied_fail)
+    logger_.print("HiPO exit certificate (%s): %d columns dual infeasible "
+                  "on bounds implied by presolve\n",
+                  where, (int)num_implied_fail);
   return ok;
 }
 
