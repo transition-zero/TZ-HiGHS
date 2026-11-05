@@ -1,6 +1,7 @@
 #ifndef HIPO_SOLVER_H
 #define HIPO_SOLVER_H
 
+#include <limits>
 #include <string>
 
 #include "Control.h"
@@ -176,7 +177,11 @@ class Solver {
   // Functions for iterative refinement on the large 6x6 system
   // ===================================================================================
   void refine(NewtonDir& delta);
-  double computeOmega(const NewtonDir& delta) const;
+  // Componentwise backward error of delta. If stop_at is given, the
+  // computation may stop as soon as the result is known to be >= stop_at, and
+  // then returns some value >= stop_at.
+  double computeOmega(const NewtonDir& delta,
+                      double stop_at = std::numeric_limits<double>::infinity()) const;
 
   // ===================================================================================
   // Steps to boundary are computed so that

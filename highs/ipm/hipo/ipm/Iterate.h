@@ -46,6 +46,19 @@ struct Iterate {
   double* Rd;
   Residuals ires;  // residuals for iterative refinement
 
+  // By-products of residuals6x6, used by Solver::computeOmega for the same
+  // direction: |A|*|dx| and |A^T|*|dy|.
+  std::vector<double> abs_prod_A, abs_prod_At;
+  const NewtonDir* abs_prod_dir = nullptr;
+
+  // Columns with a finite lower/upper bound, in increasing order, refreshed by
+  // Solver::refine for Solver::computeOmega
+  std::vector<Int> lb_cols, ub_cols;
+
+  // Row-wise copy of A, for the parallel residuals (rows in fixed blocks)
+  std::vector<HighsInt> At_start_, At_index_;
+  std::vector<double> At_value_;
+
   // statistics for stagnation
   Int bad_iter_{};
   double largest_dx_x_{}, largest_dy_y_{};
@@ -160,8 +173,16 @@ struct Iterate {
 
   // ===================================================================================
   // Compute residual of 6x6 linear system for iterative refinement.
+  // In the same pass over A, compute abs_prod_A and abs_prod_At for
+  // Solver::computeOmega.
   // ===================================================================================
   void residuals6x6(const NewtonDir& d);
+
+  // Whether residuals6x6 and Solver::computeOmega run over fixed blocks in
+  // parallel. Results are bitwise identical to the serial code.
+  bool parallelRefine() const;
+  bool refine_factor_heavy = false;
+  void residuals6x6Parallel(const NewtonDir& d);
 
   void makeStep(double alpha_primal, double alpha_dual);
 

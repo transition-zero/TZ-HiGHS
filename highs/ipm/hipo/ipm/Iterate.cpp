@@ -4,6 +4,7 @@
 #include "ipm/IpxWrapper.h"
 #include "ipm/hipo/factorhighs/FactorHighsSettings.h"
 #include "model/HighsHessianUtils.h"
+#include "parallel/HighsParallel.h"
 
 namespace hipo {
 
@@ -520,7 +521,150 @@ void Iterate::getReg(LinearSolver& LS, const std::string& nla) {
   }
 }
 
+bool Iterate::parallelRefine() const {
+  return refine_factor_heavy && highs::parallel::num_threads() > 1 &&
+         model.A().numNz() >= kParallelRefineMinNnz;
+}
+
+void Iterate::residuals6x6Parallel(const NewtonDir& d) {
+  // Same results as the serial code, bit for bit: each entry is computed with
+  // the same expressions in the same order. ires1 and |A|*|dx| use a row-wise
+  // copy of A, whose rows hold their entries in increasing column order, i.e.
+  // the order of the column-wise scatter.
+  const Int m = model.m();
+  const Int n = model.n();
+  assert(Rd || m == 0);
+  const HighsSparseMatrix& A = model.A();
+
+  if (static_cast<Int>(At_start_.size()) != m + 1) {
+    At_start_.assign(m + 1, 0);
+    At_index_.resize(A.numNz());
+    At_value_.resize(A.numNz());
+    for (HighsInt el = 0; el < A.start_[n]; ++el) ++At_start_[A.index_[el] + 1];
+    for (Int i = 0; i < m; ++i) At_start_[i + 1] += At_start_[i];
+    std::vector<HighsInt> next(At_start_.begin(), At_start_.end() - 1);
+    for (Int col = 0; col < n; ++col) {
+      for (HighsInt el = A.start_[col]; el < A.start_[col + 1]; ++el) {
+        const HighsInt pos = next[A.index_[el]]++;
+        At_index_[pos] = col;
+        At_value_[pos] = A.value_[el];
+      }
+    }
+  }
+
+  abs_prod_A.resize(m);
+  abs_prod_At.resize(n);
+
+  const double alpha = -1.0;
+  const Int col_blocks = (n + kParallelRefineBlock - 1) / kParallelRefineBlock;
+  const Int row_blocks = (m + kParallelRefineBlock - 1) / kParallelRefineBlock;
+
+  auto column_block = [&](Int block) {
+    const Int begin = block * kParallelRefineBlock;
+    const Int end = std::min(n, begin + kParallelRefineBlock);
+    const double* dx = d.x.data();
+    const double* dy = d.y.data();
+    const double* dxl = d.xl.data();
+    const double* dxu = d.xu.data();
+    const double* dzl = d.zl.data();
+    const double* dzu = d.zu.data();
+    for (Int i = begin; i < end; ++i)
+      if (model.hasLb(i))
+        ires.r2[i] = res.r2[i] - dx[i] + dxl[i];
+      else
+        ires.r2[i] = 0.0;
+    for (Int i = begin; i < end; ++i)
+      if (model.hasUb(i))
+        ires.r3[i] = res.r3[i] - dx[i] - dxu[i];
+      else
+        ires.r3[i] = 0.0;
+    for (Int i = begin; i < end; ++i) ires.r4[i] = res.r4[i];
+    for (Int i = begin; i < end; ++i) {
+      if (model.hasLb(i)) ires.r4[i] -= dzl[i];
+      if (model.hasUb(i)) ires.r4[i] += dzu[i];
+    }
+    const HighsInt* A_start = A.start_.data();
+    const HighsInt* A_index = A.index_.data();
+    const double* A_value = A.value_.data();
+    double* r4 = ires.r4.data();
+    double* abs_At = abs_prod_At.data();
+    for (Int col = begin; col < end; ++col) {
+      double r4_col = r4[col];
+      double abs_At_col = 0.0;
+      for (HighsInt el = A_start[col]; el < A_start[col + 1]; ++el) {
+        const double val = A_value[el];
+        const double dy_row = dy[A_index[el]];
+        r4_col += alpha * val * dy_row;
+        abs_At_col += std::abs(val) * std::abs(dy_row);
+      }
+      r4[col] = r4_col;
+      abs_At[col] = abs_At_col;
+    }
+    for (Int i = begin; i < end; ++i) {
+      double reg_p = Rp ? Rp[i] : regul.primal;
+      ires.r4[i] += reg_p * dx[i];
+    }
+    for (Int i = begin; i < end; ++i) {
+      if (model.hasLb(i))
+        ires.r5[i] = res.r5[i] - zl[i] * dxl[i] - xl[i] * dzl[i];
+      else
+        ires.r5[i] = 0.0;
+    }
+    for (Int i = begin; i < end; ++i) {
+      if (model.hasUb(i))
+        ires.r6[i] = res.r6[i] - zu[i] * dxu[i] - xu[i] * dzu[i];
+      else
+        ires.r6[i] = 0.0;
+    }
+  };
+
+  auto row_block = [&](Int block) {
+    const Int begin = block * kParallelRefineBlock;
+    const Int end = std::min(m, begin + kParallelRefineBlock);
+    const double* dx = d.x.data();
+    const double* dy = d.y.data();
+    const HighsInt* At_start = At_start_.data();
+    const HighsInt* At_index = At_index_.data();
+    const double* At_value = At_value_.data();
+    double* r1 = ires.r1.data();
+    double* abs_A = abs_prod_A.data();
+    for (Int row = begin; row < end; ++row) {
+      double r1_row = res.r1[row];
+      double abs_A_row = 0.0;
+      for (HighsInt el = At_start[row]; el < At_start[row + 1]; ++el) {
+        const double val = At_value[el];
+        const double dx_col = dx[At_index[el]];
+        r1_row += alpha * val * dx_col;
+        abs_A_row += std::abs(val) * std::abs(dx_col);
+      }
+      r1[row] = r1_row;
+      abs_A[row] = abs_A_row;
+    }
+    for (Int i = begin; i < end; ++i) ires.r1[i] -= Rd[i] * dy[i];
+  };
+
+  highs::parallel::for_each(
+      0, col_blocks + row_blocks,
+      [&](Int start, Int end) {
+        for (Int block = start; block < end; ++block) {
+          if (block < col_blocks)
+            column_block(block);
+          else
+            row_block(block - col_blocks);
+        }
+      },
+      1);
+
+  if (model.qp()) model.Q().alphaProductPlusY(model.sense(), d.x, ires.r4);
+  abs_prod_dir = &d;
+}
+
 void Iterate::residuals6x6(const NewtonDir& d) {
+  if (parallelRefine()) {
+    residuals6x6Parallel(d);
+    return;
+  }
+
   const std::vector<double>& dx = d.x;
   const std::vector<double>& dy = d.y;
   const std::vector<double>& dxl = d.xl;
@@ -532,13 +676,6 @@ void Iterate::residuals6x6(const NewtonDir& d) {
   assert(Rd || m == 0);
 
   // res1,2,3,4,5,6 contain the rhs of the linear system
-
-  // ires1 = res1 - A * dx - Rd * dy
-  ires.r1 = res.r1;
-  model.A().alphaProductPlusY(-1.0, dx, ires.r1);
-  for (Int i = 0; i < m; ++i) {
-    ires.r1[i] -= Rd[i] * dy[i];
-  }
 
   // ires2 = res2 - dx + dxl
   for (Int i = 0; i < n; ++i)
@@ -554,13 +691,59 @@ void Iterate::residuals6x6(const NewtonDir& d) {
     else
       ires.r3[i] = 0.0;
 
+  // ires1 = res1 - A * dx - Rd * dy
   // ires4 = res4 - A^T * dy - dzl + dzu + Q * dx + Rp * dx
+  ires.r1 = res.r1;
   ires.r4 = res.r4;
   for (Int i = 0; i < n; ++i) {
     if (model.hasLb(i)) ires.r4[i] -= dzl[i];
     if (model.hasUb(i)) ires.r4[i] += dzu[i];
   }
-  model.A().alphaProductPlusY(-1.0, dy, ires.r4, true);
+
+  // One pass over the columns of A for A * dx, A^T * dy and, for
+  // Solver::computeOmega, |A| * |dx| and |A^T| * |dy|. Each entry accumulates
+  // in the same order and with the same expressions as separate column-wise
+  // products (alphaProductPlusY with alpha = -1), so the results are bitwise
+  // identical.
+  {
+    const double alpha = -1.0;
+    const HighsSparseMatrix& A = model.A();
+    const HighsInt* A_start = A.start_.data();
+    const HighsInt* A_index = A.index_.data();
+    const double* A_value = A.value_.data();
+    const double* dx_p = dx.data();
+    const double* dy_p = dy.data();
+    double* r1 = ires.r1.data();
+    double* r4 = ires.r4.data();
+    abs_prod_A.assign(m, 0.0);
+    abs_prod_At.resize(n);
+    double* abs_A = abs_prod_A.data();
+    double* abs_At = abs_prod_At.data();
+
+    for (Int col = 0; col < n; ++col) {
+      const double dx_col = dx_p[col];
+      const double abs_dx_col = std::abs(dx_col);
+      double r4_col = r4[col];
+      double abs_At_col = 0.0;
+      for (HighsInt el = A_start[col]; el < A_start[col + 1]; ++el) {
+        const HighsInt row = A_index[el];
+        const double val = A_value[el];
+        const double dy_row = dy_p[row];
+        r1[row] += alpha * val * dx_col;
+        r4_col += alpha * val * dy_row;
+        abs_A[row] += std::abs(val) * abs_dx_col;
+        abs_At_col += std::abs(val) * std::abs(dy_row);
+      }
+      r4[col] = r4_col;
+      abs_At[col] = abs_At_col;
+    }
+    abs_prod_dir = &d;
+  }
+
+  for (Int i = 0; i < m; ++i) {
+    ires.r1[i] -= Rd[i] * dy[i];
+  }
+
   for (Int i = 0; i < n; ++i) {
     double reg_p = Rp ? Rp[i] : regul.primal;
     ires.r4[i] += reg_p * dx[i];

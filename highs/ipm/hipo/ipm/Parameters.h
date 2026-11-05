@@ -86,6 +86,14 @@ const double kParallelSolveMinSize = 1e4;
 const double kParallelForwardMinSpeedup = 2;
 const double kParallelBackwardMinSpeedup = 1.2;
 
+// parameters for parallel refinement residuals and omega: fixed blocks of
+// rows/columns, so that results do not depend on the number of threads; only
+// worth it when a pass over A costs much more than spawning the tasks
+const Int kParallelRefineBlock = 16384;
+const Int kParallelRefineMinNnz = 200000;
+// ... and the flops of a factorisation per nonzero of A (small models: <= 200)
+const double kParallelRefineMinFlopsPerNnz = 500;
+
 // static regularisation
 struct Regularisation {
   double primal = 1e-12;
