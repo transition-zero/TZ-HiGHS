@@ -199,8 +199,18 @@ Int FactorHighsSolver::factorAS(const std::vector<double>& scaling) {
 
   kkt_.buildASvalues(scaling);
 
-  // set static regularisation, since it may have changed
-  FH_.setRegularisation(regul_.primal, regul_.dual);
+  // Static regularisation of the augmented system. FactorHighs pivots only
+  // within supernodes, so it relies on regularisation to bound the growth
+  // caused by x-pivots -(Theta^-1) close to zero; with 1e-12/1e-10 the late
+  // factorisations have O(1) backward error that refinement cannot remove.
+  // The value is recorded (getReg) and refinement targets it.
+  // FactorHighs adds its first value to positive pivots (y block, Rd) and
+  // subtracts the second from negative pivots (x block, Rp). Rd is what bounds
+  // the growth; Rp is kept smaller because every direction solves the dual
+  // equation only up to Rp * dx, which becomes the dual residual floor (free
+  // columns, whose only pivot is -Rp, carry it to the solution).
+  FH_.setRegularisation(kRegAugmentedFactorHighsDual,
+                        kRegAugmentedFactorHighsPrimal);
   // Refinement targets the recorded regularisation: record all of it, so that
   // refinement and the factor agree (otherwise refinement work grows).
   FH_.setRecordTotalReg(true);
@@ -1002,6 +1012,13 @@ double FactorHighsSolver::spops() const { return kkt_.S.spops(); }
 double FactorHighsSolver::nz() const { return (double)kkt_.S.nz(); }
 void FactorHighsSolver::getReg(std::vector<double>& reg) {
   FH_.getRegularisation(reg.data());
+
+  // FactorHighs reports the change applied to each pivot. The x-block pivots
+  // of the augmented system are -(Theta^-1 + Rp), so the primal
+  // regularisation appears with a negative sign; the Newton system
+  // (residuals6x6, computeOmega) expects Rp >= 0.
+  if (kkt_.isAS())
+    for (Int i = 0; i < model_.n(); ++i) reg[i] = -reg[i];
 }
 
 }  // namespace hipo
