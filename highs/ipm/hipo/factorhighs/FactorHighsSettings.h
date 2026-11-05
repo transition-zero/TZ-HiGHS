@@ -73,6 +73,7 @@ const double kDynamicDiagCoeff = 1e-24;
 
 // parallel solve
 const double kLargeTaskRelativeThresh = 0.01;
+const double kLargeTaskRelativeThreshBackward = 0.001;
 const double kLargeTaskAbsoluteThres = 1e3;
 const double kParallelDiagTargetNumTasks = 32;
 

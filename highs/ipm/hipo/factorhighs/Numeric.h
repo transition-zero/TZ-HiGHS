@@ -59,6 +59,7 @@ class Numeric {
 
   Int solve(double* x) const;
   Int solve(double* x, Int k) const;
+  Int solvePermuted(double* x) const;
 
   Int forwardSolve(double* x) const;
   Int diagSolve(double* x) const;

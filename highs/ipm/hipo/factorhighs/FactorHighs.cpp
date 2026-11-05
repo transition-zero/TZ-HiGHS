@@ -39,6 +39,7 @@ Int FHsolver::factorise(const Symbolic& S, Int n, Int nz, const Int* rows,
 }
 
 Int FHsolver::solve(double* x, Int k) const { return N_.solve(x, k); }
+Int FHsolver::solvePermuted(double* x) const { return N_.solvePermuted(x); }
 Int FHsolver::forwardSolve(double* x, Int k) const {
   return N_.forwardSolve(x, k);
 }

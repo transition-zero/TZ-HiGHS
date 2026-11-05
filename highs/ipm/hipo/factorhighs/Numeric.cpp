@@ -93,8 +93,7 @@ Int Numeric::solve(double* x) const {
 
   // solve
   HIPO_CLOCK_START(2);
-  SH_->forwardSolve(x);
-  SH_->diagSolve(x);
+  SH_->forwardDiagSolve(x);
   SH_->backwardSolve(x);
   HIPO_CLOCK_STOP(2, *data_, kTimeSolveSolve);
 
@@ -102,6 +101,21 @@ Int Numeric::solve(double* x) const {
   HIPO_CLOCK_START(2);
   permuteScratch(x, S_->iperm());
   HIPO_CLOCK_STOP(2, *data_, kTimeSolvePrepare);
+
+  HIPO_CLOCK_STOP(1, *data_, kTimeSolve);
+  return kRetOk;
+}
+
+Int Numeric::solvePermuted(double* x) const {
+  // Same as solve, for a rhs already permuted with iperm (x[iperm[i]] holds
+  // entry i); the solution is returned in the same permuted order.
+  if (!SH_) return kRetGeneric;
+
+  HIPO_CLOCK_CREATE;
+  HIPO_CLOCK_START(2);
+  SH_->forwardDiagSolve(x);
+  SH_->backwardSolve(x);
+  HIPO_CLOCK_STOP(2, *data_, kTimeSolveSolve);
 
   HIPO_CLOCK_STOP(1, *data_, kTimeSolve);
   return kRetOk;

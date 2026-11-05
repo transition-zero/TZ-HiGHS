@@ -1,13 +1,178 @@
 #include "HybridSolveHandler.h"
 
+#include <cmath>
+
 #include "CallAndTimeBlas.h"
 #include "DataCollector.h"
 #include "FactorHighsSettings.h"
 #include "FormatHandler.h"
 #include "Swaps.h"
+#include "TinyKernels.h"
 #include "ipm/hipo/auxiliary/Auxiliary.h"
 
+// Portable inlining attributes: GCC and Clang spell them __attribute__,
+// MSVC __declspec / __forceinline.
+#if defined(_MSC_VER)
+#define HIPO_NOINLINE __declspec(noinline)
+#define HIPO_ALWAYS_INLINE __forceinline
+#else
+#define HIPO_NOINLINE __attribute__((noinline))
+#define HIPO_ALWAYS_INLINE inline __attribute__((always_inline))
+#endif
+
 namespace hipo {
+
+// Off-diagonal updates of the small-supernode solves, with explicit fused
+// multiply-subtracts. They are separate functions so that, with
+// HIPO_FMA_CLONES, std::fma is an instruction instead of a libm call on
+// x86-64 (the result of std::fma is exact either way: bit-identical).
+
+// x[sn_rows[row]] -= L(row, :) * xs, for row in [row_begin, row_end).
+HIPO_FMA_CLONES
+static void solveForwardRows(Int jb, Int row_begin, Int row_end,
+                             const double* L, const double* xs,
+                             const Int* sn_rows, double* x) {
+  for (Int row = row_begin; row < row_end; ++row) {
+    const double* Lrow = L + (Int64)jb * row;
+    double t = x[sn_rows[row]];
+    for (Int col = 0; col < jb; ++col) t = std::fma(-Lrow[col], xs[col], t);
+    x[sn_rows[row]] = t;
+  }
+}
+
+// acc -= L(row, :)^T * x[sn_rows[row]], for row from ldSn - 1 down to jb.
+HIPO_FMA_CLONES
+static void solveBackwardRows(Int jb, Int ldSn, const double* L,
+                              const Int* sn_rows, const double* x,
+                              double* acc) {
+  for (Int row = ldSn - 1; row >= jb; --row) {
+    const double* Lrow = L + (Int64)row * jb;
+    const double xr = x[sn_rows[row]];
+    for (Int col = jb - 1; col >= 0; --col)
+      acc[col] = std::fma(-Lrow[col], xr, acc[col]);
+  }
+}
+
+// Kernels for the off-diagonal rows of supernodes with JB <= 7 columns (energy
+// LPs: almost all supernodes are this small). With JB known at compile time
+// the entries of x of the supernode stay in registers and the inner loops are
+// unrolled; every entry receives the same operations in the same order as in
+// the generic loops (explicit fused multiply-adds), so results are
+// bit-identical. The generic functions above and below dispatch to them.
+constexpr Int kMaxSpecialisedSolveCols = 7;
+
+// Product L(row, :) * xs of a deferred row (parallel forward solve), as the
+// generic loop in processForwardSn computes it: with clang on arm64 that loop
+// is vectorised without contraction from 8 columns, and its scalar remainder,
+// which is all of it for fewer than 8 columns, compiles to fused
+// multiply-adds. Elsewhere the same loop is called out of line, so that it
+// rounds exactly as the generic loop does whatever the compiler contracts.
+#if defined(__aarch64__) && defined(__clang__)
+#define HIPO_DEFERRED_DOT_FMA 1
+#else
+#define HIPO_DEFERRED_DOT_FMA 0
+HIPO_NOINLINE static double deferredRowDot(Int jb, const double* Lrow,
+                                           const double* xs) {
+  double v = 0.0;
+  for (Int col = 0; col < jb; ++col) v += Lrow[col] * xs[col];
+  return v;
+}
+#endif
+
+template <int JB>
+HIPO_ALWAYS_INLINE void forwardRowsJB(const double* L, const double* xs,
+                                      const Int* sn_rows, Int ldSn, double* x,
+                                      bool defer, Int end_col_in_task,
+                                      std::vector<Int>* task_rows,
+                                      std::vector<double>* task_vals) {
+  double xv[JB];
+  for (int col = 0; col < JB; ++col) xv[col] = xs[col];
+
+  for (Int row = JB; row < ldSn; ++row) {
+    const Int row_to_write = sn_rows[row];
+    const double* Lrow = L + (Int64)JB * row;
+    if (defer && row_to_write >= end_col_in_task) {
+#if HIPO_DEFERRED_DOT_FMA
+      double v = 0.0;
+      for (int col = 0; col < JB; ++col) v = std::fma(Lrow[col], xv[col], v);
+#else
+      const double v = deferredRowDot(JB, Lrow, xs);
+#endif
+      task_rows->push_back(row_to_write);
+      task_vals->push_back(v);
+    } else {
+      double t = x[row_to_write];
+      for (int col = 0; col < JB; ++col) t = std::fma(-Lrow[col], xv[col], t);
+      x[row_to_write] = t;
+    }
+  }
+}
+
+// Forward off-diagonal rows of a supernode with jb <= 7 columns.
+HIPO_FMA_CLONES
+static void forwardRowsSmall(Int jb, const double* L, const double* xs,
+                             const Int* sn_rows, Int ldSn, double* x,
+                             bool defer, Int end_col_in_task,
+                             std::vector<Int>* task_rows,
+                             std::vector<double>* task_vals) {
+  switch (jb) {
+#define HIPO_FWD_CASE(J)                                              \
+  case J:                                                             \
+    forwardRowsJB<J>(L, xs, sn_rows, ldSn, x, defer, end_col_in_task, \
+                     task_rows, task_vals);                           \
+    break;
+    HIPO_FWD_CASE(1)
+    HIPO_FWD_CASE(2)
+    HIPO_FWD_CASE(3)
+    HIPO_FWD_CASE(4)
+    HIPO_FWD_CASE(5)
+    HIPO_FWD_CASE(6)
+    HIPO_FWD_CASE(7)
+#undef HIPO_FWD_CASE
+    default:
+      assert(false);
+  }
+}
+
+// Backward: xs -= L(JB:ldSn, :)^T * x(rows), rows in descending order.
+template <int JB>
+HIPO_ALWAYS_INLINE void backwardRowsJB(const double* L, double* xs,
+                                       const Int* sn_rows, Int ldSn,
+                                       const double* x) {
+  double acc[JB];
+  for (int col = 0; col < JB; ++col) acc[col] = xs[col];
+
+  for (Int row = ldSn - 1; row >= JB; --row) {
+    const double* Lrow = L + (Int64)row * JB;
+    const double xr = x[sn_rows[row]];
+    for (int col = JB - 1; col >= 0; --col)
+      acc[col] = std::fma(-Lrow[col], xr, acc[col]);
+  }
+
+  for (int col = 0; col < JB; ++col) xs[col] = acc[col];
+}
+
+// Backward off-diagonal rows of a supernode with jb <= 7 columns.
+HIPO_FMA_CLONES
+static void backwardRowsSmall(Int jb, const double* L, double* xs,
+                              const Int* sn_rows, Int ldSn, const double* x) {
+  switch (jb) {
+#define HIPO_BWD_CASE(J)                        \
+  case J:                                       \
+    backwardRowsJB<J>(L, xs, sn_rows, ldSn, x); \
+    break;
+    HIPO_BWD_CASE(1)
+    HIPO_BWD_CASE(2)
+    HIPO_BWD_CASE(3)
+    HIPO_BWD_CASE(4)
+    HIPO_BWD_CASE(5)
+    HIPO_BWD_CASE(6)
+    HIPO_BWD_CASE(7)
+#undef HIPO_BWD_CASE
+    default:
+      assert(false);
+  }
+}
 
 HybridSolveHandler::HybridSolveHandler(
     const Symbolic& S, const std::vector<std::vector<double>>& sn_columns,
@@ -21,21 +186,30 @@ HybridSolveHandler::HybridSolveHandler(
       pivot_2x2_{pivot_2x2} {
   childrenLinkedList(S_.schedule().task_parent, first_child_, next_child_);
 
-  bool need_parallel_work =
-      options_.parallel_backward || options_.parallel_forward;
-  bool need_serial_work =
-      !options_.parallel_backward || !options_.parallel_forward;
+  const bool forward_in_parallel =
+      options_.parallel_forward && S_.schedule().valid;
+  const bool backward_in_parallel =
+      options_.parallel_backward && S_.scheduleBackward().valid;
+  const bool need_serial_work = !forward_in_parallel || !backward_in_parallel;
 
   // allocate workspace for gemv
-  if (need_parallel_work) {
-    parallel_gemv_workspace_.resize(S_.schedule().count());
-    for (Int task = 0; task < S_.schedule().count(); ++task) {
+  auto task_workspace = [&](const TreeSchedule& schedule,
+                            std::vector<std::vector<double>>& workspace) {
+    workspace.resize(schedule.count());
+    for (Int task = 0; task < schedule.count(); ++task) {
       Int64 largest_front = 0;
-      for (Int sn : S_.schedule().sn_per_task[task]) {
+      for (Int sn : schedule.sn_per_task[task]) {
         largest_front = std::max(largest_front, S_.ptr(sn + 1) - S_.ptr(sn));
       }
-      parallel_gemv_workspace_[task].resize(largest_front);
+      workspace[task].resize(largest_front);
     }
+  };
+  if (forward_in_parallel)
+    task_workspace(S_.schedule(), parallel_gemv_workspace_);
+  if (backward_in_parallel) {
+    childrenLinkedList(S_.scheduleBackward().task_parent, first_child_bwd_,
+                       next_child_bwd_);
+    task_workspace(S_.scheduleBackward(), parallel_gemv_workspace_bwd_);
   }
   if (need_serial_work) {
     serial_gemv_workspace_.resize(S_.largestFront());
@@ -101,26 +275,33 @@ void HybridSolveHandler::processForwardSn(Int sn, double* x,
       }
     }
 
-    for (Int row = jb; row < ldSn; ++row) {
-      if (defer) {
-        assert(end_col_in_task >= 0);
-        const Int row_to_write = S_.rows(start_row + row);
-        if (row_to_write < end_col_in_task) {
-          for (Int col = 0; col < jb; ++col) {
-            x[S_.rows(start_row + row)] -=
-                sn_columns_[sn][col + jb * row] * x[x_start + col];
-          }
-        } else {
-          task_rows_[task].push_back(S_.rows(start_row + row));
+    // Off-diagonal rows written directly: the update of each entry is
+    // accumulated in a register with explicit fused multiply-subtracts, in the
+    // same order. This is exactly what the in-place loop compiled to (it could
+    // not be vectorised: the row index was an out-of-line call per entry), so
+    // results are bit-identical, without the call and the store/reload of x.
+    const double* L = sn_columns_[sn].data();
+    const double* xs = &x[x_start];
+    const Int* sn_rows = S_.rowsData() + start_row;
+
+    if (jb <= kMaxSpecialisedSolveCols) {
+      forwardRowsSmall(jb, L, xs, sn_rows, ldSn, x, defer, end_col_in_task,
+                       defer ? &task_rows_[task] : nullptr,
+                       defer ? &task_vals_[task] : nullptr);
+    } else if (!defer) {
+      solveForwardRows(jb, jb, ldSn, L, xs, sn_rows, x);
+    } else {
+      for (Int row = jb; row < ldSn; ++row) {
+        const Int row_to_write = sn_rows[row];
+        if (row_to_write >= end_col_in_task) {
+          assert(end_col_in_task >= 0);
+          task_rows_[task].push_back(row_to_write);
           task_vals_[task].push_back(0.0);
           for (Int col = 0; col < jb; ++col)
             task_vals_[task].back() +=
                 sn_columns_[sn][col + jb * row] * x[x_start + col];
-        }
-      } else {
-        for (Int col = 0; col < jb; ++col) {
-          x[S_.rows(start_row + row)] -=
-              sn_columns_[sn][col + jb * row] * x[x_start + col];
+        } else {
+          solveForwardRows(jb, row, row + 1, L, xs, sn_rows, x);
         }
       }
     }
@@ -176,8 +357,9 @@ void HybridSolveHandler::processForwardSn(Int sn, double* x,
 
         HIPO_CLOCK_START(2);
         // scatter solution of gemv
+        const Int* gemv_rows = S_.rowsData() + start_row + nb * j + jb;
         for (Int i = 0; i < gemv_size; ++i) {
-          const Int row = S_.rows(start_row + nb * j + jb + i);
+          const Int row = gemv_rows[i];
 
           if (defer) {
             assert(end_col_in_task >= 0);
@@ -204,12 +386,13 @@ void HybridSolveHandler::processForwardSn(Int sn, double* x,
   }
 }
 
-void HybridSolveHandler::processForwardTask(Int task, double* x) const {
+void HybridSolveHandler::processForwardTask(Int task, double* x,
+                                            bool with_diag) const {
   // wait for children to complete
   highs::parallel::TaskGroup tg;
   Int child = first_child_[task];
   while (child != -1) {
-    tg.spawn([=, &x]() { processForwardTask(child, x); });
+    tg.spawn([=, &x]() { processForwardTask(child, x, with_diag); });
     child = next_child_[child];
   }
   tg.taskWait();
@@ -237,10 +420,24 @@ void HybridSolveHandler::processForwardTask(Int task, double* x) const {
   for (Int sn : S_.schedule().sn_per_task[task]) {
     processForwardSn(sn, x, parallel_gemv_workspace_[task], task,
                      end_col_in_task);
+    if (with_diag) processDiagSn(sn, x);
   }
 }
 
 void HybridSolveHandler::forwardSolve(double* x) const {
+  forwardSolveImpl(x, false);
+}
+
+void HybridSolveHandler::forwardDiagSolve(double* x) const {
+  // The entries of x belonging to a supernode are final once its forward step
+  // is done (later supernodes only update rows of ancestors), so applying the
+  // diagonal solve of the supernode right after its forward step gives the
+  // same result as a separate diagonal pass, while its diagonal blocks are
+  // still in cache.
+  forwardSolveImpl(x, true);
+}
+
+void HybridSolveHandler::forwardSolveImpl(double* x, bool with_diag) const {
   if (options_.parallel_forward && S_.schedule().valid) {
     // Hard to parallelise: a sn depends on its children in the tree; multiple
     // children may be writing to the same location in x at the same time.
@@ -251,7 +448,7 @@ void HybridSolveHandler::forwardSolve(double* x) const {
     highs::parallel::TaskGroup tg;
     for (Int task = 0; task < S_.schedule().count(); ++task) {
       if (S_.schedule().task_parent[task] == -1) {
-        tg.spawn([=, &x]() { processForwardTask(task, x); });
+        tg.spawn([=, &x]() { processForwardTask(task, x, with_diag); });
       }
     }
     tg.taskWait();
@@ -259,6 +456,7 @@ void HybridSolveHandler::forwardSolve(double* x) const {
   } else {
     for (Int sn = 0; sn < S_.sn(); ++sn) {
       processForwardSn(sn, x, serial_gemv_workspace_);
+      if (with_diag) processDiagSn(sn, x);
     }
   }
 }
@@ -311,11 +509,23 @@ void HybridSolveHandler::processBackwardSn(Int sn, double* x,
     }
 
     HIPO_CLOCK_START(2);
-    for (Int row = ldSn - 1; row >= jb; --row) {
-      for (Int col = jb - 1; col >= 0; --col) {
-        x[x_start + col] -=
-            sn_columns_[sn][col + row * jb] * x[S_.rows(start_row + row)];
-      }
+    // Off-diagonal rows: the entries of x for this supernode are accumulated
+    // in work with explicit fused multiply-subtracts, each entry receiving
+    // the same updates in the same (descending row) order. This is exactly
+    // what the in-place loop compiled to (it could not be vectorised: the row
+    // index was an out-of-line call per entry), so results are bit-identical.
+    // The rows read are never among the columns written.
+    const double* L = sn_columns_[sn].data();
+    const Int* sn_rows = S_.rowsData() + start_row;
+    if (jb <= kMaxSpecialisedSolveCols) {
+      backwardRowsSmall(jb, L, &x[x_start], sn_rows, ldSn, x);
+    } else {
+      double* acc = work.data();
+      for (Int col = 0; col < jb; ++col) acc[col] = x[x_start + col];
+
+      solveBackwardRows(jb, ldSn, L, sn_rows, x, acc);
+
+      for (Int col = 0; col < jb; ++col) x[x_start + col] = acc[col];
     }
 
     for (Int row = jb - 1; row >= 0; --row) {
@@ -363,10 +573,8 @@ void HybridSolveHandler::processBackwardSn(Int sn, double* x,
       if (gemv_size > 0) {
         HIPO_CLOCK_START(2);
         // scatter entries into y
-        for (Int i = 0; i < gemv_size; ++i) {
-          const Int row = S_.rows(start_row + nb * j + jb + i);
-          work[i] = x[row];
-        }
+        const Int* gemv_rows = S_.rowsData() + start_row + nb * j + jb;
+        for (Int i = 0; i < gemv_size; ++i) work[i] = x[gemv_rows[i]];
         HIPO_CLOCK_STOP(2, data_, kTimeSolveSolve_sparse);
 
         HIPO_CLOCK_START(2);
@@ -393,31 +601,33 @@ void HybridSolveHandler::processBackwardSn(Int sn, double* x,
 }
 
 void HybridSolveHandler::processBackwardTask(Int task, double* x) const {
-  for (auto rit = S_.schedule().sn_per_task[task].rbegin();
-       rit != S_.schedule().sn_per_task[task].rend(); ++rit) {
+  const TreeSchedule& schedule = S_.scheduleBackward();
+  for (auto rit = schedule.sn_per_task[task].rbegin();
+       rit != schedule.sn_per_task[task].rend(); ++rit) {
     const Int sn = *rit;
-    processBackwardSn(sn, x, parallel_gemv_workspace_[task]);
+    processBackwardSn(sn, x, parallel_gemv_workspace_bwd_[task]);
   }
 
   // wait for children to complete
   highs::parallel::TaskGroup tg;
-  Int child = first_child_[task];
+  Int child = first_child_bwd_[task];
   while (child != -1) {
     tg.spawn([=, &x]() { processBackwardTask(child, x); });
-    child = next_child_[child];
+    child = next_child_bwd_[child];
   }
   tg.taskWait();
 }
 
 void HybridSolveHandler::backwardSolve(double* x) const {
-  if (options_.parallel_backward && S_.schedule().valid) {
+  if (options_.parallel_backward && S_.scheduleBackward().valid) {
     // Easy to parallelise: a sn depends on its ancestors in the tree; the
     // ancestor is the only sn running in a given branch when it writes the
     // update, so no special care needs to be taken for the writes. Respecting
     // the dependencies of the tree is enough.
     highs::parallel::TaskGroup tg;
-    for (Int task = 0; task < S_.schedule().count(); ++task) {
-      if (S_.schedule().task_parent[task] == -1) {
+    const TreeSchedule& schedule = S_.scheduleBackward();
+    for (Int task = 0; task < schedule.count(); ++task) {
+      if (schedule.task_parent[task] == -1) {
         tg.spawn([=, &x]() { processBackwardTask(task, x); });
       }
     }

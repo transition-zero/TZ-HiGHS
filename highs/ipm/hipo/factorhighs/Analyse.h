@@ -89,10 +89,14 @@ class Analyse {
   DataCollector& data_;
 
   TreeSchedule schedule_solve_;
+  // finer schedule used only by the parallel backward solve
+  TreeSchedule schedule_solve_bwd_;
 
   double ops_solve_;
   double critical_ops_solve_;
+  double critical_ops_solve_bwd_;
   std::vector<double> task_ops_solve_;
+  std::vector<double> task_ops_solve_bwd_;
 
   // Functions to perform analyse phase
   void permute(const std::vector<Int>& iperm);
@@ -112,10 +116,13 @@ class Analyse {
   void computeStorage(Int fr, Int sz, Int64& fr_entries,
                       Int64& cl_entries) const;
   void computeCriticalPath();
-  void computeCriticalPathSolve();
+  void computeCriticalPathSolve(const TreeSchedule& schedule,
+                                const std::vector<double>& task_ops,
+                                double& ops, double& critical_ops) const;
   void computeBlockStart();
   void computeStackSize();
-  void computeTreeScheduleSolve();
+  void computeTreeScheduleSolve(double relative_thresh, TreeSchedule& schedule,
+                                std::vector<double>& task_ops) const;
   Int checkOverflow() const;
 
  public:

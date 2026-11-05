@@ -14,10 +14,14 @@ class HybridSolveHandler : public SolveHandler {
   mutable std::vector<double> serial_gemv_workspace_;
 
   std::vector<Int> first_child_, next_child_;
+  // backward solve: finer task tree (S_.scheduleBackward())
+  mutable std::vector<std::vector<double>> parallel_gemv_workspace_bwd_;
+  std::vector<Int> first_child_bwd_, next_child_bwd_;
   mutable std::vector<std::vector<Int>> task_rows_;
   mutable std::vector<std::vector<double>> task_vals_;
 
-  void processForwardTask(Int task, double* x) const;
+  void processForwardTask(Int task, double* x, bool with_diag) const;
+  void forwardSolveImpl(double* x, bool with_diag) const;
   void processBackwardTask(Int task, double* x) const;
 
   void processForwardSn(Int sn, double* x, std::vector<double>& work,
@@ -29,6 +33,7 @@ class HybridSolveHandler : public SolveHandler {
   void forwardSolve(double* x) const override;
   void backwardSolve(double* x) const override;
   void diagSolve(double* x) const override;
+  void forwardDiagSolve(double* x) const override;
   void inertia(Int& pos, Int& neg, Int& zero, double tol) const override;
 
   HybridSolveHandler(const Symbolic& S,

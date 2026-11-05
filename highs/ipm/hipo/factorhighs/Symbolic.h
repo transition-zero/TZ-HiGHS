@@ -47,6 +47,7 @@ class Symbolic {
 
   double ops_solve_{};
   double critops_solve_{};
+  double critops_solve_bwd_{};
 
   // Inverse permutation
   std::vector<Int> iperm_{};
@@ -136,6 +137,7 @@ class Symbolic {
   mutable Int serial_root_threads_{-1};
 
   TreeSchedule schedule_solve_;
+  TreeSchedule schedule_solve_bwd_;
 
   friend class Analyse;
 
@@ -151,6 +153,8 @@ class Symbolic {
   Int sn() const;
   double fillin() const;
   Int rows(Int64 i) const;
+  // raw access to the row indices, for hot loops (rows(i) is out of line)
+  const Int* rowsData() const { return rows_.data(); }
   Int64 ptr(Int i) const;
   Int snStart(Int i) const;
   Int snParent(Int i) const;
@@ -192,6 +196,8 @@ class Symbolic {
   const std::vector<Int>& snStart() const;
   const std::vector<Int>& pivotSign() const;
   const TreeSchedule& schedule() const;
+  // finer schedule for the parallel backward solve
+  const TreeSchedule& scheduleBackward() const;
 
   void print(const Logger& logger, bool verbose = false) const;
 };

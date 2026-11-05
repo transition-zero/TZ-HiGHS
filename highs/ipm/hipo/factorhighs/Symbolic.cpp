@@ -106,6 +106,9 @@ const std::vector<Int>& Symbolic::snParent() const { return sn_parent_; }
 const std::vector<Int>& Symbolic::snStart() const { return sn_start_; }
 const std::vector<Int>& Symbolic::pivotSign() const { return pivot_sign_; }
 const TreeSchedule& Symbolic::schedule() const { return schedule_solve_; }
+const TreeSchedule& Symbolic::scheduleBackward() const {
+  return schedule_solve_bwd_;
+}
 
 static std::string memoryString(double mem) {
   std::stringstream ss;
@@ -156,6 +159,9 @@ void Symbolic::print(const Logger& logger, bool verbose) const {
                << integer(schedule_solve_.count(), 0) << '\n';
     log_stream << textline("Solve tree speedup:")
                << fix(ops_solve_ / critops_solve_, 0, 2) << '\n';
+    log_stream << textline("Backward solve tasks:")
+               << integer(schedule_solve_bwd_.count(), 0) << ", speedup "
+               << fix(ops_solve_ / critops_solve_bwd_, 0, 2) << '\n';
     log_stream << textline("Artificial nz:") << sci(artificial_nz_, 0, 1)
                << '\n';
     log_stream << textline("Artificial ops:") << sci(artificial_ops_, 0, 1)

@@ -962,26 +962,29 @@ void Analyse::computeCriticalPath() {
   }
 }
 
-void Analyse::computeCriticalPathSolve() {
+void Analyse::computeCriticalPathSolve(const TreeSchedule& schedule,
+                                       const std::vector<double>& task_ops,
+                                       double& ops,
+                                       double& critical_ops_out) const {
   // Compute the critical path within the task elimination tree, and the
   // number of operations along the path. This is the number of operations that
   // need to be done sequentially while doing tree parallelism.
 
-  std::vector<double> critical_ops(schedule_solve_.count());
+  std::vector<double> critical_ops(schedule.count());
 
   // linked lists of children
   std::vector<Int> head, next;
-  childrenLinkedList(schedule_solve_.task_parent, head, next);
+  childrenLinkedList(schedule.task_parent, head, next);
 
-  ops_solve_ = 0.0;
-  critical_ops_solve_ = 0.0;
+  ops = 0.0;
+  critical_ops_out = 0.0;
 
-  for (Int task = 0; task < schedule_solve_.count(); ++task) {
-    critical_ops[task] = task_ops_solve_[task];
-    ops_solve_ += task_ops_solve_[task];
+  for (Int task = 0; task < schedule.count(); ++task) {
+    critical_ops[task] = task_ops[task];
+    ops += task_ops[task];
   }
 
-  for (Int task = 0; task < schedule_solve_.count(); ++task) {
+  for (Int task = 0; task < schedule.count(); ++task) {
     // leaf task
     if (head[task] == -1) continue;
 
@@ -996,8 +999,8 @@ void Analyse::computeCriticalPathSolve() {
     critical_ops[task] = max_ops;
   }
 
-  for (Int task = 0; task < schedule_solve_.count(); ++task) {
-    critical_ops_solve_ = std::max(critical_ops_solve_, critical_ops[task]);
+  for (Int task = 0; task < schedule.count(); ++task) {
+    critical_ops_out = std::max(critical_ops_out, critical_ops[task]);
   }
 }
 
@@ -1285,7 +1288,9 @@ void Analyse::computeStackSize() {
   }
 }
 
-void Analyse::computeTreeScheduleSolve() {
+void Analyse::computeTreeScheduleSolve(double relative_thresh,
+                                       TreeSchedule& schedule,
+                                       std::vector<double>& task_ops) const {
   // compute number of operations for each supernode
   std::vector<double> sn_ops(sn_count_);
   double total_ops = 0;
@@ -1302,7 +1307,7 @@ void Analyse::computeTreeScheduleSolve() {
   childrenLinkedList(sn_parent_, head, next);
 
   const double task_ops_thresh =
-      std::max(total_ops * kLargeTaskRelativeThresh, kLargeTaskAbsoluteThres);
+      std::max(total_ops * relative_thresh, kLargeTaskAbsoluteThres);
 
   HighsDisjointSets<> sets(sn_count_);
   std::vector<double> child_ops(sn_count_, 0.0);
@@ -1336,40 +1341,40 @@ void Analyse::computeTreeScheduleSolve() {
     }
   }
 
-  schedule_solve_.sn_per_task.resize(task_count);
-  task_ops_solve_.assign(task_count, 0.0);
+  schedule.sn_per_task.resize(task_count);
+  task_ops.assign(task_count, 0.0);
   for (Int sn = 0; sn < sn_count_; ++sn) {
     const Int task_id = task_numbering[sets.getSet(sn)];
-    schedule_solve_.sn_per_task[task_id].push_back(sn);
-    task_ops_solve_[task_id] += sn_ops[sn];
+    schedule.sn_per_task[task_id].push_back(sn);
+    task_ops[task_id] += sn_ops[sn];
   }
 
   // Create tree of dependencies among tasks.
   // Since the supernodal tree is postordered, the tree of dependencies among
   // tasks should be automatically postordered as well.
-  schedule_solve_.task_parent.assign(task_count, -1);
+  schedule.task_parent.assign(task_count, -1);
   for (Int task = 0; task < task_count; ++task) {
-    for (Int sn : schedule_solve_.sn_per_task[task]) {
+    for (Int sn : schedule.sn_per_task[task]) {
       Int child = head[sn];
       while (child != -1) {
         const Int child_task = task_numbering[sets.getSet(child)];
         if (child_task != task) {
           assert(child_task < task);
-          assert(schedule_solve_.task_parent[child_task] == -1);
-          schedule_solve_.task_parent[child_task] = task;
+          assert(schedule.task_parent[child_task] == -1);
+          schedule.task_parent[child_task] = task;
         }
         child = next[child];
       }
     }
   }
 
-  schedule_solve_.valid = true;
+  schedule.valid = true;
 
   // verify that task elimination tree has topological ordering
   for (Int task = 0; task < task_count; ++task) {
-    const Int this_parent = schedule_solve_.task_parent[task];
+    const Int this_parent = schedule.task_parent[task];
     if (this_parent != -1 && this_parent <= task) {
-      schedule_solve_.clear();
+      schedule.clear();
       logger_->printInfo("Task tree does not have topological ordering\n");
       break;
     }
@@ -1418,8 +1423,22 @@ Int Analyse::run(Symbolic& S) {
   computeCriticalPath();
   computeStackSize();
 
-  computeTreeScheduleSolve();
-  computeCriticalPathSolve();
+  computeTreeScheduleSolve(kLargeTaskRelativeThresh, schedule_solve_,
+                           task_ops_solve_);
+  computeCriticalPathSolve(schedule_solve_, task_ops_solve_, ops_solve_,
+                           critical_ops_solve_);
+
+  // The backward solve has no deferred updates, so its result does not depend
+  // on the task partition: use a finer one, to expose more of the tree's
+  // parallelism (small subtrees hanging off the top separators are otherwise
+  // merged into one large serial task).
+  {
+    double ops_bwd;
+    computeTreeScheduleSolve(kLargeTaskRelativeThreshBackward,
+                             schedule_solve_bwd_, task_ops_solve_bwd_);
+    computeCriticalPathSolve(schedule_solve_bwd_, task_ops_solve_bwd_, ops_bwd,
+                             critical_ops_solve_bwd_);
+  }
 
   // move relevant stuff into S
   S.n_ = n_;
@@ -1482,6 +1501,8 @@ Int Analyse::run(Symbolic& S) {
   S.consecutive_sums_ = std::move(consecutive_sums_);
   S.clique_block_start_ = std::move(clique_block_start_);
   S.schedule_solve_ = std::move(schedule_solve_);
+  S.schedule_solve_bwd_ = std::move(schedule_solve_bwd_);
+  S.critops_solve_bwd_ = critical_ops_solve_bwd_;
 
   S.empty_ = false;
 

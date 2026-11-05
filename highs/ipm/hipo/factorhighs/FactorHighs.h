@@ -116,6 +116,12 @@ class FHsolver {
   // solution. Multiple rhs are supported by doing the solves in parallel.
   Int solve(double* x, Int k = 1) const;
 
+  // Same as solve with k = 1, but x is given in the permuted ordering of the
+  // factorisation (x[S.iperm()[i]] holds entry i of the rhs) and the solution
+  // is returned in the same ordering. Lets the caller fuse the permutation with
+  // its own copies of the rhs and solution.
+  Int solvePermuted(double* x) const;
+
   // Perform partial solves with L, D, L^T (including permutation)
   Int forwardSolve(double* x, Int k = 1) const;
   Int diagSolve(double* x, Int k = 1) const;

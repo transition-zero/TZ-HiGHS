@@ -45,6 +45,13 @@ class SolveHandler {
   virtual void backwardSolve(double* x) const = 0;
   virtual void diagSolve(double* x) const = 0;
 
+  // Forward solve followed by diagonal solve. Implementations may fuse the
+  // two passes; the result must be identical to forwardSolve then diagSolve.
+  virtual void forwardDiagSolve(double* x) const {
+    forwardSolve(x);
+    diagSolve(x);
+  }
+
   virtual void inertia(Int& pos, Int& neg, Int& zero, double tol) const = 0;
 };
 

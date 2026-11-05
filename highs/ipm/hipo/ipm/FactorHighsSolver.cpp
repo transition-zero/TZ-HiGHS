@@ -139,24 +139,34 @@ Int FactorHighsSolver::solveAS(const std::vector<double>& rhs_x,
   assert(this->valid_);
   assert(kkt_.isAS());
 
-  Int n = rhs_x.size();
+  const Int n = rhs_x.size();
+  const Int m = rhs_y.size();
+
+  // The rhs is copied into the buffer already permuted, and the solution is
+  // copied out of it unpermuted: same values as copy, permute, solve,
+  // unpermute and copy, without the temporary vectors of the permutations.
+  const Int* iperm = kkt_.S.iperm().data();
+  assert(static_cast<Int>(kkt_.S.iperm().size()) == n + m);
 
   Clock clock;
-  as_buffer_.resize(rhs_x.size() + rhs_y.size());
-  std::copy(rhs_x.begin(), rhs_x.end(), as_buffer_.begin());
-  std::copy(rhs_y.begin(), rhs_y.end(), as_buffer_.begin() + n);
+  as_buffer_.resize(n + m);
+  double* buf = as_buffer_.data();
+  for (Int i = 0; i < n; ++i) buf[iperm[i]] = rhs_x[i];
+  for (Int i = 0; i < m; ++i) buf[iperm[n + i]] = rhs_y[i];
   info_.times[kInsertSplitTime] += clock.stop();
 
   clock.start();
-  if (FH_.solve(as_buffer_.data())) return kErrorSolve;
+  if (FH_.solvePermuted(buf)) return kErrorSolve;
   info_.times[kSolveTime] += clock.stop();
   info_.solve_number++;
 
   data_.back().num_solves++;
 
   clock.start();
-  lhs_x.assign(as_buffer_.begin(), as_buffer_.begin() + n);
-  lhs_y.assign(as_buffer_.begin() + n, as_buffer_.end());
+  lhs_x.resize(n);
+  lhs_y.resize(m);
+  for (Int i = 0; i < n; ++i) lhs_x[i] = buf[iperm[i]];
+  for (Int i = 0; i < m; ++i) lhs_y[i] = buf[iperm[n + i]];
   info_.times[kInsertSplitTime] += clock.stop();
 
   return kOk;
@@ -167,10 +177,18 @@ Int FactorHighsSolver::solveNE(const std::vector<double>& rhs,
   assert(this->valid_);
   assert(kkt_.isNE());
 
-  lhs = rhs;
+  // Permutation fused with the copies of rhs and solution (see solveAS).
+  const Int m = rhs.size();
+  const Int* iperm = kkt_.S.iperm().data();
+  assert(static_cast<Int>(kkt_.S.iperm().size()) == m);
 
   Clock clock;
-  if (FH_.solve(lhs.data())) return kErrorSolve;
+  as_buffer_.resize(m);
+  double* buf = as_buffer_.data();
+  for (Int i = 0; i < m; ++i) buf[iperm[i]] = rhs[i];
+  if (FH_.solvePermuted(buf)) return kErrorSolve;
+  lhs.resize(m);
+  for (Int i = 0; i < m; ++i) lhs[i] = buf[iperm[i]];
   info_.times[kSolveTime] += clock.stop();
   info_.solve_number++;
 
