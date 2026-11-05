@@ -448,6 +448,14 @@ void Model::saveBounds() {
     ++next;
   }
 }
+void Model::saveFallbackBounds() {
+  fallback_lower_ = best_lower_;
+  fallback_upper_ = best_upper_;
+}
+void Model::restoreFallbackBounds() {
+  best_lower_ = fallback_lower_;
+  best_upper_ = fallback_upper_;
+}
 void Model::resetBounds() {
   Int next = 0;
   for (Int i : free_variables_) {

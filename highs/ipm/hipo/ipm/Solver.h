@@ -2,6 +2,7 @@
 #define HIPO_SOLVER_H
 
 #include <limits>
+#include <array>
 #include <string>
 
 #include "Control.h"
@@ -49,6 +50,22 @@ class Solver {
   ipx::LpSolver ipx_lps_;
   Logger logger_;
   double start_time_;
+
+  // Consecutive iterations with an unreliable Newton direction (large backward
+  // error) without progress, and pinf, dinf, gap at the start of them
+  Int breakdown_iter_{};
+  double breakdown_ref_[3]{};
+  // whether a step inside that window was short
+  bool breakdown_short_step_{};
+  // number of breakdown retries with larger regularisation
+  Int breakdown_retries_{};
+
+  // pinf, dinf, gap of the iterations since the start or the last switch of
+  // linear solver, and whether short-step stagnation was postponed
+  std::vector<std::array<double, 3>> progress_hist_;
+  bool postponed_{};
+  // pobj, dobj of the same iterations
+  std::vector<std::array<double, 2>> obj_hist_;
 
   // Status of ipm iterations up to pd feas solution found (potentially using
   // ipx to refine, in which case the ipx status_ipm is converted to hipo
@@ -281,6 +298,11 @@ class Solver {
   shouldTerminate checkIterate();
 
   // ===================================================================================
+  // After a nan/inf iterate or direction, restart IPX from the best iterate.
+  // ===================================================================================
+  void handOffAfterNan();
+
+  // ===================================================================================
   // Stop if detection is detected, or if the problem is primal or dual
   // infeasible.
   // ===================================================================================
@@ -288,6 +310,9 @@ class Solver {
   shouldTerminate checkBadIter();
   bool primalInfeasibilityCertified() const;
   bool dualInfeasibilityCertified() const;
+  bool checkBreakdown();
+  void resetBreakdown();
+  bool stillProgressing();
 
   // ===================================================================================
   // Check the termination criterion:
@@ -297,6 +322,8 @@ class Solver {
   // ===================================================================================
   shouldTerminate checkTermination();
   isSuccess checkTerminationKkt();
+  isSuccess checkTerminationKktImpl();
+  bool stagnatedIterateAcceptable();
 
   // ===================================================================================
   // Check for user interrupt or time limit
@@ -333,6 +360,11 @@ class Solver {
   void resetToBestIter(Int iter, bool print = true);
 
   isFailure initialiseLinearSolver();
+  bool canSwitchToMultifrontal() const;
+  bool retryWithLargerReg(bool frozen = false);
+  void resetToBestBeforeRetry();
+  bool noProgressAfterRetry() const;
+  bool noProgressLongSteps() const;
   isSuccess switchToMultifrontal();
 
   void chooseAllowedParallelism(const HighsOptions& highs_options);

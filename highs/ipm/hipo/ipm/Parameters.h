@@ -10,6 +10,25 @@ const Int kMaxIterDefault = 200;
 const double kIpmTolDefault = 1e-8;
 const Int kMaxBadIter = 5;
 const double kDivergeTol = 1e3;
+// Linear solver breakdown: stop if, for kMaxBadIter consecutive iterations,
+// the backward error after refinement exceeds kOmegaBreakdown and none of
+// pinf, dinf, gap that is above its tolerance is reduced below
+// kBreakdownProgress times its value at the start of these iterations
+const double kOmegaBreakdown = 1e-2;
+const double kBreakdownProgress = 0.9;
+// On a breakdown with short steps, the static regularisation is multiplied
+// by kBreakdownRegMult and the ipm restarts from the best iterate, at most
+// kMaxBreakdownRetries times
+const double kBreakdownRegMult = 100.0;
+const Int kMaxBreakdownRetries = 2;
+// A stagnated iterate that passes HiGHS's KKT check is accepted without a
+// basis only if its largest row violation, relative to 1 + max(|bound|,
+// sum_j |a_ij x_j|), is below kAcceptRowResMult * feasibility_tol and its
+// gap |pobj - dobj| / (1 + |pobj| + |dobj|) is below kAcceptGapMult *
+// optimality_tol (5e-6 at default tolerances: half the objective error that
+// HiGHS's relaxed KKT acceptance allows); otherwise it is handed to IPX
+const double kAcceptRowResMult = 10.0;
+const double kAcceptGapMult = 500.0;
 
 // Primal infeasibility verdict (dual objective diverging): y is accepted as a
 // Farkas certificate only if, with the artificial bounds of free variables

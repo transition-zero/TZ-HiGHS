@@ -61,12 +61,22 @@ struct Iterate {
 
   // statistics for stagnation
   Int bad_iter_{};
+  // true if the last stagnation test fired only because of short steps
+  bool stagnation_short_steps_only_{};
   double largest_dx_x_{}, largest_dy_y_{};
   double best_pinf_ = kHighsInf, best_dinf_ = kHighsInf;
 
   double best_violation = kHighsInf;
+  double best_excess = kHighsInf;
   Int best_iter = -1;
   std::vector<double> best_x, best_xl, best_xu, best_y, best_zl, best_zu;
+
+  // copy of the best iterate taken by saveFallback
+  double fallback_violation = kHighsInf;
+  double fallback_excess = kHighsInf;
+  Int fallback_iter = -1;
+  std::vector<double> fallback_x, fallback_xl, fallback_xu, fallback_y,
+      fallback_zl, fallback_zu;
 
   // ===================================================================================
   // Functions to construct, clear and check for nan or inf
@@ -188,6 +198,9 @@ struct Iterate {
 
   void saveBest(double feas_tol, double opt_tol, Int iter);
   bool resetBest(Int iter);
+  // keep a copy of the best iterate, and make that copy the best again
+  void saveFallback();
+  void restoreFallback();
 
   bool stagnation(std::stringstream& log_stream);
 

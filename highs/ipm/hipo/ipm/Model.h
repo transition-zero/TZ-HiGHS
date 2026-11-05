@@ -68,6 +68,7 @@ class Model {
   std::vector<Int> free_variables_;
 
   std::vector<double> best_lower_, best_upper_;
+  std::vector<double> fallback_lower_, fallback_upper_;
 
   void preprocess();
   Int checkData() const;
@@ -97,6 +98,9 @@ class Model {
 
   void saveBounds();
   void resetBounds();
+  // copy of the saved bounds, and back
+  void saveFallbackBounds();
+  void restoreFallbackBounds();
 
   bool hasLb(Int j) const { return std::isfinite(lower_[j]); }
   bool hasUb(Int j) const { return std::isfinite(upper_[j]); }

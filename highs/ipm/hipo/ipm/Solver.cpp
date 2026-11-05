@@ -1,5 +1,6 @@
 #include "Solver.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <iostream>
@@ -128,6 +129,8 @@ void Solver::reset() {
   resetOptions();
 
   iter_ = 0;
+  resetBreakdown();
+  breakdown_retries_ = 0;
   alpha_primal_ = 0.0;
   alpha_dual_ = 0.0;
   sigma_ = 0.0;
@@ -222,9 +225,14 @@ shouldTerminate Solver::prepareIter() {
   Clock clock;
 
   it_->saveBest(options_.feasibility_tol, options_.optimality_tol, iter_);
+  progress_hist_.push_back({it_->pinf, it_->dinf, it_->pdgap});
+  obj_hist_.push_back({it_->pobj, it_->dobj});
   if (checkIterate()) return true;
-  if (checkBadIter()) return true;
+  // An iterate within the tolerances terminates (subject to the KKT check)
+  // before the stagnation/breakdown tests, which judge the last direction
+  // and would otherwise hand a converged point to IPX.
   if (checkTermination()) return true;
+  if (checkBadIter()) return true;
   if (checkInterrupt()) return true;
 
   ++iter_;
@@ -343,6 +351,21 @@ void Solver::refineWithIpx() {
   ipx_lps_.Solve();
   info_.ipx_info = ipx_lps_.GetInfo();
 
+  // HiPO stopped without detecting infeasibility, so an infeasibility verdict
+  // that IPX reaches from HiPO's (possibly poorly centred) iterate is not
+  // trusted: confirm it by solving with IPX from its own starting point.
+  if (info_.ipx_info.status_ipm == IPX_STATUS_primal_infeas ||
+      info_.ipx_info.status_ipm == IPX_STATUS_dual_infeas) {
+    logger_.print(
+        "IPX reports infeasibility from HiPO's iterate; verifying with IPX "
+        "from its own starting point\n");
+    const ipxint warm_iter = info_.ipx_info.iter;
+    ipx_lps_.ClearIPMStartingPoint();
+    ipx_lps_.Solve();
+    info_.ipx_info = ipx_lps_.GetInfo();
+    info_.ipx_info.iter += warm_iter;
+  }
+
   // Crossover after an IPX IPM without progress is only a recovery attempt:
   // if it does not produce a basis, discard it, so that the outcome is the
   // same as without it (no progress, no basis).
@@ -427,6 +450,8 @@ isFailure Solver::solveNewtonSystem(NewtonDir& delta) {
       delta.clear();
       it_->data.back().omega = 0.0;
       terminate = solveNewtonSystem(delta);
+    } else {
+      handOffAfterNan();
     }
   }
 
@@ -1101,7 +1126,11 @@ shouldTerminate Solver::checkIterate() {
   } else if (it_->isInf()) {
     logger_.printInfo("\nIterate is inf\n");
     info_.error = kErrorNan;
-    bool terminate = true;
+    terminate = true;
+  } else if (it_->isResNan() || it_->isResInf()) {
+    logger_.printInfo("\nResiduals are nan or inf\n");
+    info_.error = kErrorNan;
+    terminate = true;
   } else {
     for (Int i = 0; i < n_; ++i) {
       if ((model_.hasLb(i) && it_->xl[i] < 0) ||
@@ -1115,7 +1144,31 @@ shouldTerminate Solver::checkIterate() {
     }
   }
 
+  if (info_.error == kErrorNan) handOffAfterNan();
+
   return terminate;
+}
+
+void Solver::handOffAfterNan() {
+  // A nan or inf iterate or direction is a breakdown of the linear algebra,
+  // like stagnation: hand the best (finite) iterate stored so far to IPX
+  // instead of failing. Without a stored iterate, or if IPX is not used, keep
+  // the error.
+  if (info_.error != kErrorNan || it_->best_iter < 0 || !refinementIsOn())
+    return;
+  if (getStatus2() != kStatusNotSet) return;
+
+  logger_.print("Nan or inf detected, restarting from the best iterate\n");
+  info_.error = kOk;
+  if (getStatus1() == kStatusOptimal) {
+    assert(crossoverIsOn());
+    setStatus2(kStatusNoProgress);
+  } else {
+    setStatus1(kStatusNoProgress);
+  }
+  // Force the reset: the current iterate (or its free-variable adjustment)
+  // may be the one that failed, even when it was stored as the best.
+  resetToBestIter(-1);
 }
 
 shouldTerminate Solver::checkStagnation() {
@@ -1223,9 +1276,106 @@ bool Solver::dualInfeasibilityCertified() const {
   return true;
 }
 
+void Solver::resetBreakdown() {
+  breakdown_iter_ = 0;
+  breakdown_short_step_ = false;
+}
+
+bool Solver::checkBreakdown() {
+  // Breakdown of the linear solver: if the backward error of the Newton
+  // system after iterative refinement stays large and, over these
+  // iterations, none of the measures that are not yet within tolerance
+  // (pinf, dinf, gap) gets meaningfully closer to it, the directions are not
+  // useful (even if the step lengths are not short): treat it as stagnation.
+  const double value[3] = {it_->pinf, it_->dinf, it_->pdgap};
+  const double tol[3] = {options_.feasibility_tol, options_.feasibility_tol,
+                         options_.optimality_tol};
+  const double omega = it_->data.back().omega;
+
+  if (omega <= kOmegaBreakdown) {
+    breakdown_iter_ = 0;
+    return false;
+  }
+
+  bool improved = false;
+  if (breakdown_iter_ > 0) {
+    for (Int k = 0; k < 3; ++k)
+      if (value[k] > tol[k] &&
+          value[k] < kBreakdownProgress * breakdown_ref_[k])
+        improved = true;
+  }
+
+  if (breakdown_iter_ == 0 || improved) {
+    // start a new window of inaccurate iterations from this iterate
+    for (Int k = 0; k < 3; ++k) breakdown_ref_[k] = value[k];
+    breakdown_iter_ = 1;
+    breakdown_short_step_ = false;
+    return false;
+  }
+
+  ++breakdown_iter_;
+  // a short step inside the window of inaccurate iterations
+  if (it_->bad_iter_ > 0) breakdown_short_step_ = true;
+  if (breakdown_iter_ > kMaxBadIter) {
+    logger_.print("Linear solver breakdown, backward error %.1e\n", omega);
+    return true;
+  }
+  return false;
+}
+
+bool Solver::stillProgressing() {
+  // Short steps can still make slow but steady progress: over the last
+  // 2*kMaxBadIter iterations every measure that is not yet within tolerance
+  // (pinf, dinf, gap) fell below kBreakdownProgress times its value (the same
+  // notion of meaningful progress as in checkBreakdown). Postpone the
+  // stagnation stop while this holds, up to kMaxIterDefault iterations.
+  const Int window = 2 * kMaxBadIter;
+  const Int len = progress_hist_.size();
+  if (len <= window || iter_ >= kMaxIterDefault) return false;
+
+  const double tol[3] = {options_.feasibility_tol, options_.feasibility_tol,
+                         options_.optimality_tol};
+  const std::array<double, 3>& now = progress_hist_.back();
+  const std::array<double, 3>& old = progress_hist_[len - 1 - window];
+
+  bool progressing = false;
+  for (Int k = 0; k < 3; ++k) {
+    if (now[k] <= tol[k]) continue;
+    if (!(now[k] < kBreakdownProgress * old[k])) return false;
+    progressing = true;
+  }
+
+  if (progressing && !postponed_) {
+    postponed_ = true;
+    logger_.print("Short steps, but still converging: continue\n");
+  }
+  return progressing;
+}
+
 shouldTerminate Solver::checkBadIter() {
   bool terminate = false;
   bool stagnation = iter_ > 0 ? checkStagnation() : false;
+  const bool breakdown = iter_ > 0 && checkBreakdown();
+  if (breakdown) stagnation = true;
+  if (!stagnation && noProgressAfterRetry()) stagnation = true;
+  if (iter_ > 0 && !stagnation && noProgressLongSteps()) stagnation = true;
+
+  // Short steps alone do not stop the ipm while it is still converging at a
+  // rate that reaches the tolerances soon (an IPX restart costs more).
+  // Postponing only pays when stopping now would hand the iterate to IPX: if
+  // the stop would end the ipm and HiGHS accepts the iterate (KKT check, as
+  // below), stop now.
+  bool kkt_checked = false;
+  bool kkt_ok = false;
+  if (stagnation && !breakdown && it_->stagnation_short_steps_only_) {
+    const bool stop_ends_ipm =
+        !canSwitchToMultifrontal() && getStatus1() != kStatusOptimal;
+    if (stop_ends_ipm) {
+      kkt_checked = true;
+      kkt_ok = checkTerminationKkt() && stagnatedIterateAcceptable();
+    }
+    if (!kkt_ok && stillProgressing()) stagnation = false;
+  }
 
   // check for infeasibility
   bool mu_is_large =
@@ -1277,13 +1427,31 @@ shouldTerminate Solver::checkBadIter() {
       if (switchToMultifrontal()) {
         logger_.printInfo("Switching to FactorHighs because of no progress\n");
         resetToBestIter(iter_);
+      } else if (breakdown && retryWithLargerReg()) {
+        resetToBestIter(iter_);
       } else {
         if (getStatus1() == kStatusOptimal) {
           assert(crossoverIsOn());
           setStatus2(kStatusNoProgress);
           resetToBestIter(iter_);
         } else {
-          if (checkTerminationKkt()) {
+          // After a breakdown of the linear solver the iterate is stuck
+          // short of the tolerances; do not accept it without a basis, hand
+          // it to IPX (whose crossover recovers one) instead.
+          bool accept =
+              !breakdown &&
+              (kkt_checked ? kkt_ok
+                           : checkTerminationKkt() &&
+                                 stagnatedIterateAcceptable());
+          // An iterate frozen after a breakdown retry outside the guard's
+          // limits: the next retry, if one is left, before handing off to
+          // IPX
+          if (!accept && !breakdown && breakdown_retries_ > 0 &&
+              retryWithLargerReg(true)) {
+            resetToBestIter(iter_);
+            return false;
+          }
+          if (accept) {
             logger_.printw(
                 "HiPO stagnated but HiGHS considers the solution "
                 "acceptable\n");
@@ -1291,7 +1459,7 @@ shouldTerminate Solver::checkBadIter() {
             setStatus1(kStatusOptimal);
           } else {
             setStatus1(kStatusNoProgress);
-            resetToBestIter(iter_);
+            resetToBestBeforeRetry();
           }
         }
 
@@ -1324,6 +1492,19 @@ shouldTerminate Solver::checkTermination() {
       }
 
     } else {
+      // An iterate that meets the tolerances only after a breakdown retry
+      // solves the system perturbed by the larger regularisation: pinf
+      // (relative to the norm of the rhs) and the KKT check can pass while
+      // single rows are violated well above the tolerance, and the acceptance
+      // guard, on the presolved lp, does not see them reliably either. Hand
+      // it to IPX, from the best iterate before the retries.
+      if (breakdown_retries_ > 0 && !model_.qp()) {
+        logger_.print(
+            "Tolerances met after breakdown retry: restarting with IPX\n");
+        setStatus1(kStatusNoProgress);
+        resetToBestBeforeRetry();
+        return true;
+      }
       terminate = model_.qp() ? true : checkTerminationKkt();
       if (terminate) {
         logger_.print("=== Primal-dual feasible point found\n");
@@ -1372,6 +1553,88 @@ isSuccess Solver::checkTerminationKkt() {
   return false;
 }
 
+bool Solver::stagnatedIterateAcceptable() {
+  // HiGHS's KKT check judges row residuals relative to the norm of the rhs,
+  // so on rows with large terms or tiny bounds it accepts iterates whose row
+  // violation or objective gap is well above the tolerances. Recompute both
+  // on the original lp, with each row's violation relative to the size of
+  // its terms.
+  const HighsLp* lp = model_.lpOrig();
+  if (!lp || model_.qp()) return false;
+
+  HighsSolution sol;
+  getHipoNonVertexSolution(Hoptions_, *lp, model_.n_orig(), model_.m_orig(),
+                           model_.rhsOrig(), model_.constraintsOrig(), *this,
+                           HighsModelStatus::kOptimal, sol);
+  const HighsInt n = lp->num_col_;
+  const HighsInt m = lp->num_row_;
+  if ((HighsInt)sol.col_value.size() != n ||
+      (HighsInt)sol.row_dual.size() != m)
+    return false;
+
+  const std::vector<double>& x = sol.col_value;
+  const std::vector<double>& y = sol.row_dual;
+  const double sense = lp->sense_ == ObjSense::kMaximize ? -1.0 : 1.0;
+
+  // activity, sum |a_ij x_j| per row, and z = sense * (c - A^T y)
+  std::vector<double> ax(m, 0.0), axabs(m, 0.0), z(n);
+  for (HighsInt j = 0; j < n; ++j) z[j] = lp->col_cost_[j];
+  const HighsSparseMatrix& a = lp->a_matrix_;
+  const bool colwise = a.isColwise();
+  const HighsInt num_vec = colwise ? n : m;
+  for (HighsInt k = 0; k < num_vec; ++k) {
+    for (HighsInt el = a.start_[k]; el < a.start_[k + 1]; ++el) {
+      const HighsInt i = colwise ? a.index_[el] : k;
+      const HighsInt j = colwise ? k : a.index_[el];
+      const double v = a.value_[el];
+      ax[i] += v * x[j];
+      axabs[i] += std::abs(v * x[j]);
+      z[j] -= v * y[i];
+    }
+  }
+
+  const double inf = kHighsInf;
+  double row_res = 0.0, row_res_abs = 0.0;
+  double dobj = 0.0;
+  for (HighsInt i = 0; i < m; ++i) {
+    const double lo = lp->row_lower_[i], hi = lp->row_upper_[i];
+    double v = 0.0, scale = axabs[i];
+    if (lo > -inf && lo - ax[i] > v) {
+      v = lo - ax[i];
+      scale = std::max(scale, std::abs(lo));
+    }
+    if (hi < inf && ax[i] - hi > v) {
+      v = ax[i] - hi;
+      scale = std::max(scale, std::abs(hi));
+    }
+    row_res_abs = std::max(row_res_abs, v);
+    row_res = std::max(row_res, v / (1.0 + scale));
+    const double yi = sense * y[i];
+    if (lo > -inf && yi > 0) dobj += yi * lo;
+    if (hi < inf && yi < 0) dobj += yi * hi;
+  }
+  double pobj = lp->offset_;
+  for (HighsInt j = 0; j < n; ++j) {
+    pobj += lp->col_cost_[j] * x[j];
+    const double zj = sense * z[j];
+    if (lp->col_lower_[j] > -inf && zj > 0) dobj += zj * lp->col_lower_[j];
+    if (lp->col_upper_[j] < inf && zj < 0) dobj += zj * lp->col_upper_[j];
+  }
+  dobj = sense * (sense * lp->offset_ + dobj);
+  const double gap =
+      std::abs(pobj - dobj) / (1.0 + std::abs(pobj) + std::abs(dobj));
+
+  const double row_tol = kAcceptRowResMult * options_.feasibility_tol;
+  const double gap_tol = kAcceptGapMult * options_.optimality_tol;
+  const bool ok = row_res <= row_tol && gap <= gap_tol;
+  logger_.print(
+      "HiPO acceptance guard: row residual %.2e (abs %.2e, limit %.1e), "
+      "gap %.2e (limit %.1e): %s\n",
+      row_res, row_res_abs, row_tol, gap, gap_tol,
+      ok ? "accept" : "hand off");
+  return ok;
+}
+
 shouldTerminate Solver::checkInterrupt() {
   bool terminate = false;
   Int status = control_.interruptCheck(iter_);
@@ -1385,6 +1648,14 @@ shouldTerminate Solver::checkInterrupt() {
 void Solver::resetToBestIter(Int iter, bool print) {
   bool did_reset = it_->resetBest(iter);
   if (did_reset && print) printOutput(true);
+}
+
+void Solver::resetToBestBeforeRetry() {
+  // Iterates computed with the larger regularisation of a breakdown retry
+  // solve a perturbed system; IPX would accept a converged one as it is. Hand
+  // IPX the best iterate from before the first retry instead.
+  if (breakdown_retries_ > 0) it_->restoreFallback();
+  resetToBestIter(iter_);
 }
 
 isFailure Solver::initialiseLinearSolver() {
@@ -1425,10 +1696,108 @@ isFailure Solver::initialiseLinearSolver() {
   return false;
 }
 
+bool Solver::retryWithLargerReg(bool frozen) {
+  // After a breakdown of the linear solver that blocks the steps (a step in
+  // the window of inaccurate iterations was short), or (frozen) after a
+  // retry whose iterate froze outside the acceptance guard's limits,
+  // refactorise from the best iterate with larger static
+  // regularisation, up to kMaxBreakdownRetries times, before handing off to
+  // IPX: it bounds the spread of the scaled matrix, at the cost of a less
+  // accurate direction. A breakdown with full steps is an end-game floor that
+  // regularisation does not lift. Only where the factorisation reads regul_
+  // (normal equations, or the up-looking factorisation).
+  if (breakdown_retries_ >= kMaxBreakdownRetries) return false;
+  if (!frozen && !breakdown_short_step_) return false;
+  if (options_.nla != kHipoNormalEqString && LS_->type() != kUpLookingType)
+    return false;
+  // the best iterate before the first retry, for a hand-off to IPX
+  if (breakdown_retries_ == 0) it_->saveFallback();
+  ++breakdown_retries_;
+  regul_.primal *= kBreakdownRegMult;
+  regul_.dual *= kBreakdownRegMult;
+  logger_.print("Retrying with regularisation %.1e/%.1e\n", regul_.primal,
+                regul_.dual);
+  it_->bad_iter_ = 0;
+  progress_hist_.clear();
+  obj_hist_.clear();
+  it_->best_pinf_ = kHighsInf;
+  it_->best_dinf_ = kHighsInf;
+  it_->largest_dx_x_ = 0;
+  it_->largest_dy_y_ = 0;
+  resetBreakdown();
+  return true;
+}
+
+bool Solver::noProgressAfterRetry() const {
+  // With the larger regularisation of a breakdown retry the directions can be
+  // accurate and the steps long, yet stop improving the iterate (the
+  // regularisation bounds the attainable accuracy). After a retry, treat
+  // kMaxBadIter iterations in which no measure above its tolerance fell below
+  // kBreakdownProgress times its value as stagnation (KKT check, else IPX).
+  if (breakdown_retries_ == 0) return false;
+  const Int len = progress_hist_.size();
+  if (len <= kMaxBadIter) return false;
+
+  const double tol[3] = {options_.feasibility_tol, options_.feasibility_tol,
+                         options_.optimality_tol};
+  const std::array<double, 3>& now = progress_hist_.back();
+  const std::array<double, 3>& old = progress_hist_[len - 1 - kMaxBadIter];
+  for (Int k = 0; k < 3; ++k)
+    if (now[k] > tol[k] && now[k] < kBreakdownProgress * old[k]) return false;
+
+  logger_.print("No progress after breakdown retry\n");
+  return true;
+}
+
+bool Solver::noProgressLongSteps() const {
+  // The ipm can stall without short steps or a breakdown of the linear
+  // solver: the steps are long, but the iterate barely moves (in the end the
+  // iterates are identical) and the gap is stuck. Treat 2*kMaxBadIter
+  // iterations in which no measure above its tolerance (pinf, dinf, gap) fell
+  // below kBreakdownProgress times its value as stagnation (KKT check, else
+  // IPX), if the objectives also moved by less than (1 - kBreakdownProgress)
+  // times the current gap |pobj - dobj| over them: early on, the gap can grow
+  // while the objectives move a lot.
+  const Int window = 2 * kMaxBadIter;
+  const Int len = progress_hist_.size();
+  if (len <= window || (Int)obj_hist_.size() != len) return false;
+  // Only once the best iterate is older than the window: the stagnation
+  // route hands the best iterate to IPX, and a later best one (e.g. more
+  // dual feasible, below the tolerance) is a better start for crossover.
+  if (it_->best_iter > iter_ - window) return false;
+
+  const double tol[3] = {options_.feasibility_tol, options_.feasibility_tol,
+                         options_.optimality_tol};
+  const std::array<double, 3>& now = progress_hist_.back();
+  const std::array<double, 3>& old = progress_hist_[len - 1 - window];
+  bool converged = true;
+  for (Int k = 0; k < 3; ++k) {
+    if (now[k] <= tol[k]) continue;
+    converged = false;
+    if (now[k] < kBreakdownProgress * old[k]) return false;
+  }
+  if (converged) return false;
+
+  const std::array<double, 2>& obj_now = obj_hist_.back();
+  const std::array<double, 2>& obj_old = obj_hist_[len - 1 - window];
+  const double moved = std::abs(obj_now[0] - obj_old[0]) +
+                       std::abs(obj_now[1] - obj_old[1]);
+  if (!(moved < (1.0 - kBreakdownProgress) *
+                    std::abs(obj_now[0] - obj_now[1])))
+    return false;
+
+  logger_.print("No progress over %d iterations\n", (int)window);
+  return true;
+}
+
+bool Solver::canSwitchToMultifrontal() const {
+  return LS_->type() == kUpLookingType && options_.factor == kHighsChooseString;
+}
+
 isSuccess Solver::switchToMultifrontal() {
   bool switch_successful = false;
 
-  if (LS_->type() == kUpLookingType && options_.factor == kHighsChooseString) {
+  if (canSwitchToMultifrontal()) {
     LS_.reset(new FactorHighsSolver(*kkt_, options_, model_, regul_, info_,
                                     it_->data, logger_));
     if (!LS_) {
@@ -1436,10 +1805,13 @@ isSuccess Solver::switchToMultifrontal() {
     } else {
       LS_->clear();
       it_->bad_iter_ = 0;
+      progress_hist_.clear();
+      obj_hist_.clear();
       it_->best_pinf_ = kHighsInf;
       it_->best_dinf_ = kHighsInf;
       it_->largest_dx_x_ = 0;
       it_->largest_dy_y_ = 0;
+      resetBreakdown();
       info_.error = kOk;
       switch_successful = true;
     }

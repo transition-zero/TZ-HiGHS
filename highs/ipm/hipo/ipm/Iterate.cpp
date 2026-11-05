@@ -1,5 +1,7 @@
 #include "Iterate.h"
 
+#include <cmath>
+
 #include "Parameters.h"
 #include "ipm/IpxWrapper.h"
 #include "ipm/hipo/factorhighs/FactorHighsSettings.h"
@@ -798,7 +800,18 @@ void Iterate::saveBest(double feas_tol, double opt_tol, Int iter) {
   double violation = std::max(primal_violation, dual_violation);
   violation = std::max(violation, gap_violation);
 
-  if (violation < best_violation) {
+  // Rank iterates by the total excess over the tolerances, in orders of
+  // magnitude, summed over the three measures. Ranking by the largest
+  // violation alone lets one measure stuck far above its tolerance (e.g. the
+  // relative gap when pobj ~ -dobj) hide that the others have improved by many
+  // orders of magnitude. Ties (all within tolerance) use the largest
+  // violation.
+  const double excess = std::log10(std::max(primal_violation, 1.0)) +
+                        std::log10(std::max(dual_violation, 1.0)) +
+                        std::log10(std::max(gap_violation, 1.0));
+
+  if (excess < best_excess ||
+      (excess == best_excess && violation < best_violation)) {
     best_x = x;
     best_xl = xl;
     best_xu = xu;
@@ -806,9 +819,37 @@ void Iterate::saveBest(double feas_tol, double opt_tol, Int iter) {
     best_zl = zl;
     best_zu = zu;
     best_violation = violation;
+    best_excess = excess;
     best_iter = iter;
     model.saveBounds();
   }
+}
+
+void Iterate::saveFallback() {
+  fallback_x = best_x;
+  fallback_xl = best_xl;
+  fallback_xu = best_xu;
+  fallback_y = best_y;
+  fallback_zl = best_zl;
+  fallback_zu = best_zu;
+  fallback_violation = best_violation;
+  fallback_excess = best_excess;
+  fallback_iter = best_iter;
+  model.saveFallbackBounds();
+}
+
+void Iterate::restoreFallback() {
+  if (fallback_iter < 0) return;
+  best_x = fallback_x;
+  best_xl = fallback_xl;
+  best_xu = fallback_xu;
+  best_y = fallback_y;
+  best_zl = fallback_zl;
+  best_zu = fallback_zu;
+  best_violation = fallback_violation;
+  best_excess = fallback_excess;
+  best_iter = fallback_iter;
+  model.restoreFallbackBounds();
 }
 
 bool Iterate::resetBest(Int iter) {
@@ -832,6 +873,8 @@ bool Iterate::resetBest(Int iter) {
 bool Iterate::stagnation(std::stringstream& log_stream) {
   // too many iterations in a row with small stepsize
   bool stagnation = (bad_iter_ >= kMaxBadIter);
+  const bool short_steps = stagnation;
+  bool severe = false;
 
   // the next tests are aimed at problems where things are going
   // catastrophically bad, which may continue iterating forever otherwise.
@@ -839,13 +882,21 @@ bool Iterate::stagnation(std::stringstream& log_stream) {
   // dx / x or dy / y becoming way too small
   const double thresh_dxy_xy = 1e-30;
 
-  std::vector<double> temp = delta.x;
-  vectorDivide(temp, x);
-  const double dx_x_max = infNorm(temp);
-
-  temp = delta.y;
-  vectorDivide(temp, y);
-  const double dy_y_max = infNorm(temp);
+  // Largest finite |d_i / v_i|. An entry with v_i = 0 (or one that overflows)
+  // gives inf: it would make the running largest inf, after which any finite
+  // ratio passes the test below and stops the ipm spuriously. Skip such
+  // entries (nan entries were already skipped by the maximum).
+  auto finiteRatioMax = [](const std::vector<double>& d,
+                           const std::vector<double>& v) {
+    double m = 0.0;
+    for (size_t i = 0; i < d.size(); ++i) {
+      const double r = std::abs(d[i] / v[i]);
+      if (std::isfinite(r)) m = std::max(m, r);
+    }
+    return m;
+  };
+  const double dx_x_max = finiteRatioMax(delta.x, x);
+  const double dy_y_max = finiteRatioMax(delta.y, y);
 
   largest_dx_x_ = std::max(largest_dx_x_, dx_x_max);
   largest_dy_y_ = std::max(largest_dy_y_, dy_y_max);
@@ -853,6 +904,7 @@ bool Iterate::stagnation(std::stringstream& log_stream) {
   if (dx_x_max < largest_dx_x_ * thresh_dxy_xy ||
       dy_y_max < largest_dy_y_ * thresh_dxy_xy) {
     stagnation = true;
+    severe = true;
     log_stream << "Bad direction ratios, dx_x " << sci(dx_x_max, 0, 1)
                << " (max " << sci(largest_dx_x_, 0, 1) << "), dy_y "
                << sci(dy_y_max, 0, 1) << " (max " << sci(largest_dy_y_, 0, 1)
@@ -868,10 +920,13 @@ bool Iterate::stagnation(std::stringstream& log_stream) {
   if (pinf > thresh_inf_to_best * best_pinf_ ||
       dinf > thresh_inf_to_best * best_dinf_) {
     stagnation = true;
+    severe = true;
     log_stream << "Bad infeasibility, pinf " << sci(pinf, 0, 1) << " (best "
                << sci(best_pinf_, 0, 1) << "), dinf " << sci(dinf, 0, 1)
                << " (best " << sci(best_dinf_, 0, 1) << ")\n";
   }
+
+  stagnation_short_steps_only_ = short_steps && !severe;
 
   return stagnation;
 }
