@@ -73,7 +73,9 @@ Int UpLookingSolver::setup() {
 
   counts2Ptr(n_, ptrL_.data(), colcount.data());
 
-  computeRowPatterns();
+  std::vector<double> rowwork;
+  computeRowPatterns(rowwork);
+  buildSchedule(rowwork);
 
   regularisation_.assign(n_, 0.0);
 
@@ -85,7 +87,7 @@ Int UpLookingSolver::setup() {
   return kOk;
 }
 
-void UpLookingSolver::computeRowPatterns() {
+void UpLookingSolver::computeRowPatterns(std::vector<double>& rowwork) {
   // Sparsity pattern of each row of L, by traversing the row subtree (see
   // ereach in Davis' book). It only depends on the pattern, so it is computed
   // once. Also fills rowsL_.
@@ -95,6 +97,7 @@ void UpLookingSolver::computeRowPatterns() {
   std::vector<Int64> next = ptrL_;
 
   patptr_.assign(n_ + 1, 0);
+  rowwork.assign(n_, 2.0);
   pat_.clear();
   pat_.reserve(rowsL_.size() > static_cast<size_t>(n_)
                    ? rowsL_.size() - static_cast<size_t>(n_)
@@ -124,6 +127,8 @@ void UpLookingSolver::computeRowPatterns() {
     for (Int i = 0; i < rowcount; ++i) {
       const Int col = revpattern[rowcount - 1 - i];
       pat_.push_back(col);
+      // inner-loop length of factor() for this entry, plus one
+      rowwork[row] += static_cast<double>(next[col] - ptrL_[col]);
       rowsL_[next[col]] = row;
       next[col]++;
       mark[col] = false;
@@ -133,6 +138,135 @@ void UpLookingSolver::computeRowPatterns() {
     rowsL_[next[row]] = row;
     next[row]++;
   }
+}
+
+void UpLookingSolver::buildSchedule(const std::vector<double>& rowwork) {
+  par_ = false;
+  leafroot_.clear();
+  subptr_.clear();
+  subrows_.clear();
+  nchild_.clear();
+  pending_.reset();
+
+  const Int threads = highs::parallel::num_threads();
+  if (threads <= 1 || n_ < 2) return;
+
+  // work of each subtree; parent_[r] > r
+  std::vector<double> subwork(rowwork);
+  for (Int r = 0; r < n_; ++r)
+    if (parent_[r] >= 0) subwork[parent_[r]] += subwork[r];
+  double total = 0.0;
+  for (Int r = 0; r < n_; ++r)
+    if (parent_[r] < 0) total += subwork[r];
+  if (total < kParMinWork) return;
+
+  // Rows whose subtree work exceeds the cutoff form the top region. The
+  // cutoff gives tasks of ~1/(64 * threads) of the work, so that subtree
+  // tasks can balance between threads.
+  const double cutoff = std::max(kParMinCutoff, total / (64.0 * threads));
+
+  std::vector<Int> troot(n_, -1);
+  nchild_.assign(n_, 0);
+  Int num_sub = 0;
+  for (Int r = n_ - 1; r >= 0; --r) {
+    const Int p = parent_[r];
+    if (p >= 0) ++nchild_[p];
+    if (subwork[r] > cutoff) continue;  // top row
+    if (p < 0 || subwork[p] > cutoff) {
+      troot[r] = r;
+      ++num_sub;
+    } else {
+      troot[r] = troot[p];
+    }
+  }
+
+  // leaf tasks: subtree roots first, then childless top rows
+  std::vector<Int> task_of_root(n_, -1);
+  for (Int r = 0; r < n_; ++r)
+    if (troot[r] == r) {
+      task_of_root[r] = static_cast<Int>(leafroot_.size());
+      leafroot_.push_back(r);
+    }
+  Int num_top = 0;
+  for (Int r = 0; r < n_; ++r)
+    if (subwork[r] > cutoff) {
+      ++num_top;
+      if (nchild_[r] == 0) leafroot_.push_back(r);
+    }
+  if (leafroot_.size() < 2 || num_top == 0) {
+    leafroot_.clear();
+    nchild_.clear();
+    return;
+  }
+
+  // rows of each subtree task, in increasing order (a topological order)
+  subptr_.assign(num_sub + 1, 0);
+  for (Int r = 0; r < n_; ++r)
+    if (troot[r] >= 0) ++subptr_[task_of_root[troot[r]] + 1];
+  for (Int i = 0; i < num_sub; ++i) subptr_[i + 1] += subptr_[i];
+  subrows_.resize(subptr_[num_sub]);
+  {
+    std::vector<Int64> pos(subptr_.begin(), subptr_.end() - 1);
+    for (Int r = 0; r < n_; ++r)
+      if (troot[r] >= 0) subrows_[pos[task_of_root[troot[r]]]++] = r;
+  }
+
+  pending_.reset(new std::atomic<Int>[n_]);
+  par_ = true;
+}
+
+inline void UpLookingSolver::factorRow(Int row, const double* val,
+                                       double* x) {
+  // One row of the up-looking factorisation. It reads and writes only
+  // columns in the etree subtree of row (and next_ of those columns), so rows
+  // in disjoint subtrees can run concurrently. x must be zero on entry, and
+  // is zero again on exit.
+  const Int* rows = rowsT_.data();
+  const Int* pat = pat_.data();
+
+  // ===================================================================
+  //  Values of row of L
+  // ===================================================================
+  // Compute l, by computing L^-1 * b in x, and then multiplying by Dinv
+
+  x[row] = 0.0;
+  for (Int el = ptrT_[row]; el < ptrT_[row + 1]; ++el) x[rows[el]] = val[el];
+  double d = x[row];
+  x[row] = 0.0;
+
+  const Int64 pbegin = patptr_[row];
+  const Int64 pend = patptr_[row + 1];
+  for (Int64 k = pbegin; k < pend; ++k) {
+    const Int col = pat[k];
+
+    double value = x[col];
+    x[col] = 0.0;
+    assert(rowsL_[ptrL_[col]] == col);
+    for (Int64 el = ptrL_[col] + 1; el < next_[col]; ++el)
+      x[rowsL_[el]] -= valL_[el] * value;
+
+    const double Dinv = valL_[ptrL_[col]];
+    valL_[next_[col]] = value * Dinv;
+
+    d -= value * valL_[next_[col]];
+    next_[col]++;
+  }
+
+  // diagonal entry
+  double old_pivot = d;
+  if (signs_[row] > 0)
+    d += regul_.dual;
+  else
+    d -= regul_.primal;
+
+  if (d * signs_[row] < reg_threshold_) {
+    d = reg_value_ * signs_[row];
+  }
+
+  regularisation_[row] = d - old_pivot;
+
+  valL_[ptrL_[row]] = 1.0 / d;
+  next_[row]++;
 }
 
 void UpLookingSolver::factor(const std::vector<double>& val) {
@@ -153,57 +287,46 @@ void UpLookingSolver::factor(const std::vector<double>& val) {
   // L is computed as lower triangular. The diagonal of L is used to store D^-1.
   // The patterns of L and of its rows are computed in setup.
 
-  x_.assign(n_, 0.0);
   next_ = ptrL_;
-  const Int* rows = rowsT_.data();
-  const Int* pat = pat_.data();
 
-  for (Int row = 0; row < n_; ++row) {
-    // ===================================================================
-    //  Values of row of L
-    // ===================================================================
-    // Compute l, by computing L^-1 * b in x, and then multiplying by Dinv
-
-    x_[row] = 0.0;
-    for (Int el = ptrT_[row]; el < ptrT_[row + 1]; ++el)
-      x_[rows[el]] = val[el];
-    double d = x_[row];
-    x_[row] = 0.0;
-
-    const Int64 pbegin = patptr_[row];
-    const Int64 pend = patptr_[row + 1];
-    for (Int64 k = pbegin; k < pend; ++k) {
-      const Int col = pat[k];
-
-      double value = x_[col];
-      x_[col] = 0.0;
-      assert(rowsL_[ptrL_[col]] == col);
-      for (Int64 el = ptrL_[col] + 1; el < next_[col]; ++el)
-        x_[rowsL_[el]] -= valL_[el] * value;
-
-      const double Dinv = valL_[ptrL_[col]];
-      valL_[next_[col]] = value * Dinv;
-
-      d -= value * valL_[next_[col]];
-      next_[col]++;
-    }
-
-    // diagonal entry
-    double old_pivot = d;
-    if (signs_[row] > 0)
-      d += regul_.dual;
-    else
-      d -= regul_.primal;
-
-    if (d * signs_[row] < reg_threshold_) {
-      d = reg_value_ * signs_[row];
-    }
-
-    regularisation_[row] = d - old_pivot;
-
-    valL_[ptrL_[row]] = 1.0 / d;
-    next_[row]++;
+  if (!par_ || highs::parallel::num_threads() <= 1) {
+    x_.assign(n_, 0.0);
+    for (Int row = 0; row < n_; ++row) factorRow(row, val.data(), x_.data());
+    return;
   }
+
+  // Row-DAG schedule. Each row does the same arithmetic as in the serial loop;
+  // next_[col] is advanced only by the ancestors of col, which run one after
+  // the other, so every entry lands in the same slot.
+  for (Int r = 0; r < n_; ++r)
+    pending_[r].store(nchild_[r], std::memory_order_relaxed);
+
+  const Int num_sub = static_cast<Int>(subptr_.size()) - 1;
+  const double* v = val.data();
+
+  highs::parallel::for_each(
+      0, static_cast<Int>(leafroot_.size()),
+      [&](Int begin, Int end) {
+        thread_local std::vector<double> x_tl;
+        if (x_tl.size() < static_cast<size_t>(n_)) x_tl.resize(n_, 0.0);
+        double* x = x_tl.data();
+        for (Int t = begin; t < end; ++t) {
+          if (t < num_sub) {
+            for (Int64 i = subptr_[t]; i < subptr_[t + 1]; ++i)
+              factorRow(subrows_[i], v, x);
+          } else {
+            factorRow(leafroot_[t], v, x);
+          }
+          // the last child to finish runs the parent
+          Int p = parent_[leafroot_[t]];
+          while (p >= 0 &&
+                 pending_[p].fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            factorRow(p, v, x);
+            p = parent_[p];
+          }
+        }
+      },
+      1);
 }
 
 void UpLookingSolver::solve(std::vector<double>& x) {

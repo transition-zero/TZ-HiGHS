@@ -7,6 +7,9 @@
 #include "LinearSolver.h"
 #include "Model.h"
 
+#include <atomic>
+#include <memory>
+
 // Up-looking factorisation
 // Based on Tim Davis "Direct Methods for Sparse Linear Systems", cholmod, qdldl
 
@@ -44,6 +47,25 @@ class UpLookingSolver : public LinearSolver {
   std::vector<Int64> next_;
   double flops_;
 
+  // Row-DAG parallel schedule (pattern-only, built in setup).
+  // Row r depends only on rows in its etree subtree, so independent subtrees
+  // can be factorised concurrently. Rows whose subtree work is below a cutoff
+  // are grouped into serial subtree tasks; the rows above (top region) run as
+  // an etree DAG: a top row runs, on the thread of its last finished child,
+  // once all its children are done. The arithmetic of each row is unchanged.
+  bool par_ = false;
+  std::vector<Int> leafroot_;   // leaf tasks: subtree root or childless top row
+  std::vector<Int64> subptr_;   // rows of leaf task i: subrows_[subptr_[i]..]
+  std::vector<Int> subrows_;
+  std::vector<Int> nchild_;     // number of etree children of top rows
+  std::unique_ptr<std::atomic<Int>[]> pending_;
+  // minimum total row work (inner-loop multiply-adds) to factorise in parallel
+  const double kParMinWork = 1e7;
+  const double kParMinCutoff = 1e5;
+
+  void buildSchedule(const std::vector<double>& rowwork);
+  inline void factorRow(Int row, const double* val, double* x);
+
   std::vector<double> as_buffer_;
 
   Info& info_;
@@ -53,7 +75,7 @@ class UpLookingSolver : public LinearSolver {
 
   void etreeAndCounts(const std::vector<Int>& ptr, const std::vector<Int>& rows,
                       std::vector<Int64>& colcount);
-  void computeRowPatterns();
+  void computeRowPatterns(std::vector<double>& rowwork);
   void factor(const std::vector<double>& val);
   void solve(std::vector<double>& x);
 
