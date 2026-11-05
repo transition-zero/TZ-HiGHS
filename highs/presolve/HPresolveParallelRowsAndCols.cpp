@@ -7,10 +7,37 @@
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 #include "../extern/pdqsort/pdqsort.h"
 #include "mip/HighsMipSolverData.h"
+#include "parallel/HighsParallel.h"
 #include "presolve/HPresolve.h"
 #include "presolve/HPresolveUtils.h"
 
 namespace presolve {
+
+namespace {
+
+// power[index] = modexp_M61(a, degree) with a = c[index & 63] & M61 and
+// degree = (index >> 6) + 1, exactly as computed by
+// HighsHashHelpers::sparse_combine() for each nonzero
+void computeSparseHashPowers(HighsInt start, HighsInt end,
+                             std::vector<std::uint64_t>& power) {
+  for (HighsInt i = start; i < end; ++i)
+    power[i] = HighsHashHelpers::modexp_M61(
+        HighsHashHelpers::c[i & 63] & HighsHashHelpers::M61(),
+        (static_cast<std::uint64_t>(i) >> 6) + 1);
+}
+
+// same as HighsHashHelpers::sparse_combine(hash, index, value) with the power
+// of the index precomputed by computeSparseHashPowers()
+inline void sparseCombineWithPower(std::uint64_t& hash, std::uint64_t power,
+                                   std::uint64_t value) {
+  value = ((value << 1) & HighsHashHelpers::M61()) | 1;
+  hash += HighsHashHelpers::multiply_modM61(value, power);
+  hash = (hash >> 61) + (hash & HighsHashHelpers::M61());
+  if (hash >= HighsHashHelpers::M61()) hash -= HighsHashHelpers::M61();
+  assert(hash < HighsHashHelpers::M61());
+}
+
+}  // namespace
 
 HPresolve::Result HPresolve::detectParallelRowsAndCols(
     HighsPostsolveStack& postsolve_stack) {
@@ -31,56 +58,156 @@ HPresolve::Result HPresolve::detectParallelRowsAndCols(
                  rowHashes.begin(), std::minus<HighsInt>());
   colHashes.assign(colsize.begin(), colsize.end());
 
-  // Step 1: Determine scales for rows and columns
-  for (HighsInt i = 0; i != nnz; ++i) {
-    if (Avalue[i] == 0.0) continue;
-    assert(!colDeleted[Acol[i]]);
-    if (colsize[Acol[i]] == 1) {
-      colMax[Acol[i]].first = Avalue[i];
-      continue;
-    }
-    double absVal = std::abs(Avalue[i]);
-    double absRowMax = std::abs(rowMax[Arow[i]].first);
+  // The sparse hash of HighsHashHelpers::sparse_combine() adds
+  // value * a_{index & 63}^((index >> 6) + 1) modulo M61 for each nonzero. The
+  // power only depends on the index, so it is computed once per row and per
+  // column instead of once per nonzero. The sum is exact modulo M61, so the
+  // hashes are bit-identical to calling sparse_combine() per nonzero, in any
+  // order.
+  std::vector<std::uint64_t> rowPower;
+  std::vector<std::uint64_t> colPower;
+  rowPower.resize(rowsize.size());
+  colPower.resize(colsize.size());
 
-    // among the largest values which are equal in tolerance
-    // we use the nonzero with the smallest row/column index for the column/row
-    // scale so that we ensure that duplicate rows/columns are scaled to have
-    // the same sign
-    if (absVal >= absRowMax - options->small_matrix_value) {
-      // we are greater or equal with tolerances, check if we are either
-      // strictly larger or equal with a smaller index and remember the signed
-      // nonzero if one of those things is the case
-      if (absVal > absRowMax + options->small_matrix_value ||
-          Acol[i] < rowMax[Arow[i]].second) {
-        rowMax[Arow[i]].first = Avalue[i];
-        rowMax[Arow[i]].second = Acol[i];
+  const double small_matrix_value = options->small_matrix_value;
+  // among the largest values which are equal in tolerance we use the nonzero
+  // with the smallest row/column index for the column/row scale so that we
+  // ensure that duplicate rows/columns are scaled to have the same sign: if we
+  // are greater or equal with tolerances, check if we are either strictly
+  // larger or equal with a smaller index and remember the signed nonzero if one
+  // of those things is the case
+  auto updateMax = [small_matrix_value](std::pair<double, HighsInt>& maxEntry,
+                                        double value, HighsInt index) {
+    double absVal = std::abs(value);
+    double absMax = std::abs(maxEntry.first);
+    if (absVal >= absMax - small_matrix_value) {
+      if (absVal > absMax + small_matrix_value || index < maxEntry.second) {
+        maxEntry.first = value;
+        maxEntry.second = index;
+      }
+    }
+  };
+
+  const HighsInt kParallelHashMinNnz = 1000000;
+  if (nnz >= kParallelHashMinNnz && highs::parallel::num_threads() > 1) {
+    // Steps 1 and 2 in parallel: every row (column) is owned by one task that
+    // visits its nonzeros in ascending nonzero index order, which is the order
+    // of the serial loops below. Hence the scales (which depend on the order
+    // through the tolerance based tie-breaking) and the hashes are identical
+    // to the serial computation, independent of the number of threads.
+    const HighsInt numRow = rowsize.size();
+    const HighsInt numCol = colsize.size();
+    std::vector<HighsInt> rowStart(numRow + 1, 0);
+    std::vector<HighsInt> colStart(numCol + 1, 0);
+    for (HighsInt i = 0; i != nnz; ++i) {
+      if (Avalue[i] == 0.0) continue;
+      ++rowStart[Arow[i] + 1];
+      ++colStart[Acol[i] + 1];
+    }
+    for (HighsInt i = 0; i != numRow; ++i) rowStart[i + 1] += rowStart[i];
+    for (HighsInt i = 0; i != numCol; ++i) colStart[i + 1] += colStart[i];
+    std::vector<HighsInt> rowNz(rowStart[numRow]);
+    std::vector<HighsInt> colNz(colStart[numCol]);
+    {
+      std::vector<HighsInt> rowPos(rowStart.begin(), rowStart.end() - 1);
+      std::vector<HighsInt> colPos(colStart.begin(), colStart.end() - 1);
+      for (HighsInt i = 0; i != nnz; ++i) {
+        if (Avalue[i] == 0.0) continue;
+        rowNz[rowPos[Arow[i]]++] = i;
+        colNz[colPos[Acol[i]]++] = i;
       }
     }
 
-    double absColMax = std::abs(colMax[Acol[i]].first);
-    if (absVal >= absColMax - options->small_matrix_value) {
-      if (absVal > absColMax + options->small_matrix_value ||
-          Arow[i] < colMax[Acol[i]].second) {
+    const HighsInt kGrainSize = 1024;
+    highs::parallel::for_each(
+        0, numRow,
+        [&](HighsInt start, HighsInt end) {
+          computeSparseHashPowers(start, end, rowPower);
+        },
+        kGrainSize);
+    highs::parallel::for_each(
+        0, numCol,
+        [&](HighsInt start, HighsInt end) {
+          computeSparseHashPowers(start, end, colPower);
+        },
+        kGrainSize);
+    highs::parallel::for_each(
+        0, numRow,
+        [&](HighsInt start, HighsInt end) {
+          for (HighsInt row = start; row != end; ++row) {
+            assert(rowStart[row] == rowStart[row + 1] || !rowDeleted[row]);
+            for (HighsInt k = rowStart[row]; k != rowStart[row + 1]; ++k) {
+              HighsInt i = rowNz[k];
+              if (colsize[Acol[i]] == 1) continue;
+              updateMax(rowMax[row], Avalue[i], Acol[i]);
+            }
+            for (HighsInt k = rowStart[row]; k != rowStart[row + 1]; ++k) {
+              HighsInt i = rowNz[k];
+              if (colsize[Acol[i]] == 1) continue;
+              sparseCombineWithPower(rowHashes[row], colPower[Acol[i]],
+                                     HighsHashHelpers::double_hash_code(
+                                         Avalue[i] / rowMax[row].first));
+            }
+          }
+        },
+        kGrainSize);
+    highs::parallel::for_each(
+        0, numCol,
+        [&](HighsInt start, HighsInt end) {
+          for (HighsInt col = start; col != end; ++col) {
+            if (colsize[col] == 1) {
+              for (HighsInt k = colStart[col]; k != colStart[col + 1]; ++k) {
+                HighsInt i = colNz[k];
+                colMax[col].first = Avalue[i];
+                colHashes[col] = Arow[i];
+              }
+              continue;
+            }
+            for (HighsInt k = colStart[col]; k != colStart[col + 1]; ++k) {
+              HighsInt i = colNz[k];
+              assert(!colDeleted[col]);
+              updateMax(colMax[col], Avalue[i], Arow[i]);
+            }
+            for (HighsInt k = colStart[col]; k != colStart[col + 1]; ++k) {
+              HighsInt i = colNz[k];
+              sparseCombineWithPower(colHashes[col], rowPower[Arow[i]],
+                                     HighsHashHelpers::double_hash_code(
+                                         Avalue[i] / colMax[col].first));
+            }
+          }
+        },
+        kGrainSize);
+  } else {
+    computeSparseHashPowers(0, rowPower.size(), rowPower);
+    computeSparseHashPowers(0, colPower.size(), colPower);
+
+    // Step 1: Determine scales for rows and columns
+    for (HighsInt i = 0; i != nnz; ++i) {
+      if (Avalue[i] == 0.0) continue;
+      assert(!colDeleted[Acol[i]]);
+      if (colsize[Acol[i]] == 1) {
         colMax[Acol[i]].first = Avalue[i];
-        colMax[Acol[i]].second = Arow[i];
+        continue;
       }
+      updateMax(rowMax[Arow[i]], Avalue[i], Acol[i]);
+      updateMax(colMax[Acol[i]], Avalue[i], Arow[i]);
     }
-  }
 
-  // Step 2: Compute hash values for rows and columns excluding singleton
-  // columns
-  for (HighsInt i = 0; i != nnz; ++i) {
-    if (Avalue[i] == 0.0) continue;
-    assert(!rowDeleted[Arow[i]] && !colDeleted[Acol[i]]);
-    if (colsize[Acol[i]] == 1) {
-      colHashes[Acol[i]] = Arow[i];
-    } else {
-      HighsHashHelpers::sparse_combine(rowHashes[Arow[i]], Acol[i],
-                                       HighsHashHelpers::double_hash_code(
-                                           Avalue[i] / rowMax[Arow[i]].first));
-      HighsHashHelpers::sparse_combine(colHashes[Acol[i]], Arow[i],
-                                       HighsHashHelpers::double_hash_code(
-                                           Avalue[i] / colMax[Acol[i]].first));
+    // Step 2: Compute hash values for rows and columns excluding singleton
+    // columns
+    for (HighsInt i = 0; i != nnz; ++i) {
+      if (Avalue[i] == 0.0) continue;
+      assert(!rowDeleted[Arow[i]] && !colDeleted[Acol[i]]);
+      if (colsize[Acol[i]] == 1) {
+        colHashes[Acol[i]] = Arow[i];
+      } else {
+        sparseCombineWithPower(rowHashes[Arow[i]], colPower[Acol[i]],
+                               HighsHashHelpers::double_hash_code(
+                                   Avalue[i] / rowMax[Arow[i]].first));
+        sparseCombineWithPower(colHashes[Acol[i]], rowPower[Arow[i]],
+                               HighsHashHelpers::double_hash_code(
+                                   Avalue[i] / colMax[Acol[i]].first));
+      }
     }
   }
 
