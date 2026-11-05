@@ -222,7 +222,8 @@ class Solver {
   // ===================================================================================
   // Functions for iterative refinement on the large 6x6 system
   // ===================================================================================
-  void refine(NewtonDir& delta);
+  void refine(NewtonDir& delta, double tol = kRefineTol,
+              Int max_iter = kRefineMaxIter);
   // Componentwise backward error of delta. If stop_at is given, the
   // computation may stop as soon as the result is known to be >= stop_at, and
   // then returns some value >= stop_at.

@@ -180,10 +180,16 @@ const double kGuardRatio = 0.1;
 const double kGuardReg = 30.0;
 const Int kGuardPasses = 2;
 
-// dual polish after convergence: number of steps, and scale of the x-block
-// regularisation of their factorisations
+// dual polish after convergence: number of polish calls, solves with the
+// polish factorisation per call, and refinement steps per solve
 const Int kMaxDualPolish = 1;
-const double kDualPolishRegScale = 1e-3;
+const Int kDualPolishSolves = 2;
+const Int kDualPolishRefineIter = 10;
+// second polish stage: pivot of the free columns in its factorisation, in
+// units of the x-block regularisation (refinement targets 0 on them); it runs
+// when the first stage leaves more than this fraction of the residual
+const double kDualPolishFreePivot = 100.0;
+const double kDualPolishFallbackRatio = 0.1;
 
 // static regularisation
 struct Regularisation {

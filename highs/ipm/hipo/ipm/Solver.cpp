@@ -225,11 +225,12 @@ bool Solver::polishDual() {
   // regularisation leaves an error Rp * dx in the dual equation at every
   // iteration, which a short dual step does not remove. Columns of the
   // presolved LP with implied bounds are free in the original model, so the
-  // residual becomes a dual infeasibility after postsolve. One step on the
-  // dual residual alone (x kept, complementarity products kept), factorised
-  // with a much smaller x-block regularisation, moves y to remove it. The
-  // step is kept only if the point is still accepted by the KKT check and
-  // the componentwise dual residual falls.
+  // residual becomes a dual infeasibility after postsolve. Steps on the dual
+  // residual alone (x kept, complementarity products kept) move y to remove
+  // it, solved with one factorisation in which those columns are free and
+  // refined against the unregularised dual equation of those columns. The
+  // point is kept only if it is still accepted by the KKT check and the
+  // componentwise dual residual falls.
   if (model_.qp() || crossoverIsOn() || getStatus1() != kStatusOptimal ||
       info_.ipx_used)
     return false;
@@ -250,60 +251,152 @@ bool Solver::polishDual() {
     it_->indicators();
   };
 
-  it_->clearDir();
-  LS_->clear();
-  LS_->setPrimalRegScale(kDualPolishRegScale);
-  it_->data.append();
-  it_->data.back().factorisation_used = LS_->type();
-  it_->computeScaling();
-
-  // Right-hand side: the dual residual only. The primal point is kept, so x
-  // moves only virtually (dx), and z absorbs Theta^-1 * dx.
-  Residuals& res = it_->res;
-  res.r1.assign(m_, 0.0);
-  res.r2.assign(n_, 0.0);
-  res.r3.assign(n_, 0.0);
-  res.r5.assign(n_, 0.0);
-  res.r6.assign(n_, 0.0);
-
-  solve6x6(it_->delta, it_->res);
-  if (!info_.error) refine(it_->delta);
-  LS_->setPrimalRegScale(1.0);
-  if (info_.error || it_->isDirNan(it_->delta) || it_->isDirInf(it_->delta)) {
-    info_.error = 0;
-    logger_.printInfo("Dual polish: no direction\n");
-    restore();
-    return false;
-  }
-
-  // Full step in y; z keeps at least a tenth of its value (on columns away
-  // from their bounds z is tiny, so the cut leaves an error of order z).
-  const NewtonDir& d = it_->delta;
-  vectorAdd(it_->y, 1.0, d.y, 1.0);
-  Int num_cut = 0;
+  // Columns whose Theta^-1 is below the x-block regularisation are interior:
+  // their tiny z cannot absorb a change in A^T y (the cut below would leave
+  // the error in place), and they are often free in the original model. For
+  // the polish they are treated as free (z = 0 in the system, so dz = 0, and
+  // their pivot only preconditions refinement): the step then puts the dual
+  // residual of these columns into y and moves it onto columns at their
+  // bounds, whose z absorbs it. Their z is restored before the step.
+  Int num_free = 0;
+  std::vector<char> polish_free(n_, 0);
   for (Int j = 0; j < n_; ++j) {
-    if (model_.hasLb(j)) {
-      double v = it_->zl[j] + d.zl[j];
-      if (v < 0.1 * it_->zl[j]) { v = 0.1 * it_->zl[j]; ++num_cut; }
-      it_->zl[j] = v;
-    }
-    if (model_.hasUb(j)) {
-      double v = it_->zu[j] + d.zu[j];
-      if (v < 0.1 * it_->zu[j]) { v = 0.1 * it_->zu[j]; ++num_cut; }
-      it_->zu[j] = v;
+    double s = 0.0;
+    if (model_.hasLb(j)) s += it_->zl[j] / it_->xl[j];
+    if (model_.hasUb(j)) s += it_->zu[j] / it_->xu[j];
+    if (s < kRegAugmentedFactorHighsPrimal) {
+      polish_free[j] = 1;
+      ++num_free;
     }
   }
+
+  // Up to two stages, each with its own factorisation and up to
+  // kDualPolishSolves solves on it. Each solve has the dual residual of the
+  // current point as right-hand side and the factorised system (z of the
+  // stage start), so later solves correct the error the previous one left;
+  // they go on while the componentwise residual falls after the first, and the
+  // best point is kept.
+  // The first stage factorises the free columns with the regularisation
+  // only. The solve's multiplier dx on them is about their residual divided by
+  // that pivot, and refinement leaves an error of order omega * |A| * |dx| in
+  // their dual equation, which on some paths is as large as the residual being
+  // removed: the stage then gains little. Only in that case, the second stage
+  // refactorises with a free-column pivot of kDualPolishFreePivot * Rp, which
+  // keeps dx small (refinement still targets 0 on them, and converges more
+  // slowly, so it is not the first choice).
+  double best = before;
+  Int num_cut = 0, solves = 0, best_solves = 0, stages = 0;
+  std::vector<double> best_y = y, best_zl = zl, best_zu = zu;
+  for (Int stage = 0; stage < 2; ++stage) {
+    if (stage > 0 && (best <= options_.feasibility_tol ||
+                      best <= kDualPolishFallbackRatio * before))
+      break;
+    it_->y = best_y;
+    it_->zl = best_zl;
+    it_->zu = best_zu;
+    it_->residual1234();
+    const std::vector<double> zls = it_->zl, zus = it_->zu;
+
+    it_->clearDir();
+    LS_->clear();
+    it_->data.append();
+    it_->data.back().factorisation_used = LS_->type();
+    it_->computeScaling();
+    const double pivot =
+        stage == 0 ? 0.0 : kDualPolishFreePivot * kRegAugmentedFactorHighsPrimal;
+    for (Int j = 0; j < n_; ++j)
+      if (polish_free[j]) it_->scaling[j] = pivot;
+    ++stages;
+
+    double current = best;
+    for (Int k = 0; k < kDualPolishSolves; ++k) {
+      std::vector<double> zlk = it_->zl, zuk = it_->zu;
+      it_->zl = zls;
+      it_->zu = zus;
+      for (Int j = 0; j < n_; ++j)
+        if (polish_free[j]) {
+          if (model_.hasLb(j)) it_->zl[j] = 0.0;
+          if (model_.hasUb(j)) it_->zu[j] = 0.0;
+        }
+
+      // Right-hand side: the dual residual only. The primal point is kept,
+      // so x moves only virtually (dx), and z absorbs Theta^-1 * dx.
+      Residuals& res = it_->res;
+      res.r1.assign(m_, 0.0);
+      res.r2.assign(n_, 0.0);
+      res.r3.assign(n_, 0.0);
+      res.r5.assign(n_, 0.0);
+      res.r6.assign(n_, 0.0);
+
+      it_->clearDir();
+      solve6x6(it_->delta, it_->res);
+      // Refinement targets the unregularised x block on the free columns (the
+      // factor is only a preconditioner there), so that their dual equation
+      // is solved, not only up to the polish pivot times dx.
+      if (!info_.error && it_->Rp)
+        for (Int j = 0; j < n_; ++j)
+          if (polish_free[j]) it_->Rp[j] = 0.0;
+      if (!info_.error) refine(it_->delta, kRefineTol, kDualPolishRefineIter);
+      it_->zl = zlk;
+      it_->zu = zuk;
+      if (info_.error || it_->isDirNan(it_->delta) || it_->isDirInf(it_->delta)) {
+        info_.error = 0;
+        logger_.printInfo("Dual polish: no direction\n");
+        break;
+      }
+
+      // Full step in y; z keeps at least a tenth of its value (on columns
+      // away from their bounds z is tiny, so the cut leaves an error of order
+      // z).
+      const NewtonDir& d = it_->delta;
+      vectorAdd(it_->y, 1.0, d.y, 1.0);
+      Int cut = 0;
+      for (Int j = 0; j < n_; ++j) {
+        if (model_.hasLb(j)) {
+          double v = it_->zl[j] + d.zl[j];
+          if (v < 0.1 * it_->zl[j]) { v = 0.1 * it_->zl[j]; ++cut; }
+          it_->zl[j] = v;
+        }
+        if (model_.hasUb(j)) {
+          double v = it_->zu[j] + d.zu[j];
+          if (v < 0.1 * it_->zu[j]) { v = 0.1 * it_->zu[j]; ++cut; }
+          it_->zu[j] = v;
+        }
+      }
+      it_->residual1234();
+      const double now = dualResidualComponentwise();
+      ++solves;
+      if (now < best) {
+        best = now;
+        best_solves = solves;
+        num_cut = cut;
+        best_y = it_->y;
+        best_zl = it_->zl;
+        best_zu = it_->zu;
+      }
+      if (now <= options_.feasibility_tol) break;
+      if (k > 0 && !(now < current)) break;
+      current = now;
+    }
+  }
+  it_->y = best_y;
+  it_->zl = best_zl;
+  it_->zu = best_zu;
   it_->residual1234();
   it_->computeMu();
   it_->indicators();
 
   const double after = dualResidualComponentwise();
-  bool keep = after < before && it_->pinf < options_.feasibility_tol &&
+  bool keep = best_solves > 0 && after < before &&
+              it_->pinf < options_.feasibility_tol &&
               it_->dinf < options_.feasibility_tol &&
               it_->pdgap < options_.optimality_tol && checkTerminationKkt();
   logger_.printInfo("Dual polish: componentwise dual residual %.2e -> %.2e, "
-                    "%d z cut, %s\n",
-                    before, after, (int)num_cut, keep ? "kept" : "rejected");
+                    "%d free columns, %d stages, %d solves (best %d), %d z "
+                    "cut, %s\n",
+                    before, after, (int)num_free, (int)stages, (int)solves,
+                    (int)best_solves, (int)num_cut,
+                    keep ? "kept" : "rejected");
   if (!keep) restore();
   return keep;
 }

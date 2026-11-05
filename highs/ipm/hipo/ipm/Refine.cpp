@@ -8,7 +8,7 @@
 
 namespace hipo {
 
-void Solver::refine(NewtonDir& delta) {
+void Solver::refine(NewtonDir& delta, double tol, Int max_iter) {
   Clock clock;
 
   NewtonDir correction(m_, n_);
@@ -39,8 +39,8 @@ void Solver::refine(NewtonDir& delta) {
 
   double old_omega{};
 
-  for (Int iter = 0; iter < kRefineMaxIter; ++iter) {
-    if (omega < kRefineTol) break;
+  for (Int iter = 0; iter < max_iter; ++iter) {
+    if (omega < tol) break;
 
     correction.clear();
     solve6x6(correction, it_->ires);
