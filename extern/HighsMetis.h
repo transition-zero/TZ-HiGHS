@@ -26,7 +26,7 @@ typedef int32_t idx_t;
 #endif
 
 /* The maximum length of the options[] array */
-#define METIS_NOPTIONS 13
+#define METIS_NOPTIONS 14
 
 #ifdef _WINDLL
 #define METIS_API(type) __declspec(dllexport) type __cdecl
@@ -73,6 +73,7 @@ typedef enum {
   METIS_OPTION_UFACTOR,
   METIS_OPTION_DROPEDGES,
   METIS_OPTION_NO2HOP,
+  METIS_OPTION_NTHREADS, /* HiGHS: threads for the RNG-free kernels */
 } moptions_et;
 
 #endif /* HIGHS_METIS_H */

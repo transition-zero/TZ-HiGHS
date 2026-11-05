@@ -607,93 +607,20 @@ void PrintCGraphStats(ctrl_t *ctrl, graph_t *graph)
 
 
 /*************************************************************************/
-/*! This function creates the coarser graph. Depending on the size of the
-    candidate adjacency lists it either uses a hash table or an array
-    to do duplicate detection.
- */
+/*! HiGHS: contracts the fine vertices v and u (v == u when unmatched) into
+    the coarse vertex cnvtxs and writes its adjacency list at
+    cadjncy/cadjwgt; returns its length. The code is CreateCoarseGraph's
+    original per-vertex loop body: the result depends only on (v, u) and the
+    tables are left clean, so the coarse vertices can be contracted in any
+    order and on any thread with byte-identical output. */
 /*************************************************************************/
-void CreateCoarseGraph(ctrl_t *ctrl, graph_t *graph, idx_t cnvtxs, 
-         idx_t *match)
+static idx_t CCG_ContractVertex(idx_t v, idx_t u, idx_t cnvtxs,
+         const idx_t *xadj, const idx_t *adjncy, const idx_t *adjwgt,
+         const idx_t *cmap, idx_t mask, idx_t *htable, idx_t *dtable,
+         idx_t *cadjncy, idx_t *cadjwgt)
 {
-  idx_t j, jj, k, kk, l, m, istart, iend, nvtxs, nedges, ncon, 
-        cnedges, v, u, mask;
-  const idx_t *xadj, *adjncy;
-  idx_t *vwgt, *vsize, *adjwgt;
-  idx_t *cmap, *htable, *dtable;
-  idx_t *cxadj, *cvwgt, *cvsize, *cadjncy, *cadjwgt;
-  graph_t *cgraph;
-  int dovsize, dropedges;
-  idx_t cv, nkeys, droppedewgt;
-  idx_t *keys=NULL, *medianewgts=NULL, *noise=NULL;
+  idx_t j, k, kk, m, istart, iend, nedges;
 
-  WCOREPUSH;
-
-  dovsize   = 0;
-  dropedges = ctrl->dropedges;
-
-  mask = HTLENGTH;
-
-  nvtxs   = graph->nvtxs;
-  ncon    = graph->ncon;
-  xadj    = graph->xadj_orig ? graph->xadj_orig : graph->xadj;
-  vwgt    = graph->vwgt;
-  vsize   = graph->vsize;
-  adjncy  = graph->adjncy_orig ? graph->adjncy_orig : graph->adjncy;
-  adjwgt  = graph->adjwgt;
-  cmap    = graph->cmap;
-
-  /* Setup structures for dropedges */
-  if (dropedges) {
-    for (nkeys=0, v=0; v<nvtxs; v++) 
-      nkeys = gk_max(nkeys, xadj[v+1]-xadj[v]);
-    nkeys = 2*nkeys+1;
-
-    keys        = iwspacemalloc(ctrl, nkeys);
-    noise       = iwspacemalloc(ctrl, cnvtxs);
-    medianewgts = iset(cnvtxs, -1, iwspacemalloc(ctrl, cnvtxs));
-
-    for (v=0; v<cnvtxs; v++) 
-      noise[v] = irandInRange(128, &ctrl->rng_state);
-  }
-
-  /* Initialize the coarser graph */
-  cgraph   = SetupCoarseGraph(graph, cnvtxs, dovsize);
-  cxadj    = cgraph->xadj;
-  cvwgt    = cgraph->vwgt;
-  cvsize   = cgraph->vsize;
-  cadjncy  = cgraph->adjncy;
-  cadjwgt  = cgraph->adjwgt;
-
-  htable = iset(mask+1, -1, iwspacemalloc(ctrl, mask+1));   /* hash table */
-  dtable = iset(cnvtxs, -1, iwspacemalloc(ctrl, cnvtxs));   /* direct table */
-
-  cxadj[0] = cnvtxs = cnedges = 0;
-  for (v=0; v<nvtxs; v++) {
-    if ((u = match[v]) < v)
-      continue;
-
-
-    /* take care of the vertices */
-    if (ncon == 1)
-      cvwgt[cnvtxs] = vwgt[v];
-    else
-      icopy(ncon, vwgt+v*ncon, cvwgt+cnvtxs*ncon);
-
-    if (dovsize)
-      cvsize[cnvtxs] = vsize[v];
-
-    if (v != u) { 
-      if (ncon == 1)
-        cvwgt[cnvtxs] += vwgt[u];
-      else
-        iaxpy(ncon, 1, vwgt+u*ncon, 1, cvwgt+cnvtxs*ncon, 1);
-
-      if (dovsize)
-        cvsize[cnvtxs] += vsize[u];
-    }
-
-
-    /* take care of the edges */ 
     if ((xadj[v+1]-xadj[v] + xadj[u+1]-xadj[u]) < (mask>>2)) { /* use mask */
       /* put the ID of the contracted node itself at the start, so that it can be 
        * removed easily */
@@ -790,6 +717,273 @@ void CreateCoarseGraph(ctrl_t *ctrl, graph_t *graph, idx_t cnvtxs,
     }
 
 
+  return nedges;
+}
+
+
+/*************************************************************************/
+/*! HiGHS: block-parallel CreateCoarseGraph (no dropedges). The fine
+    vertices are split into contiguous ranges of similar edge volume. Each
+    block runs the serial loop over its range (same visit order, same
+    per-vertex code, per-thread hash/direct tables) into its own staging
+    buffer; the coarse number of its first vertex is cmap of its first
+    leader. A prefix sum over the block counts then places the blocks, so
+    xadj/adjncy/adjwgt/vwgt are byte-identical to the serial loop for any
+    number of threads. No random numbers are drawn. */
+/*************************************************************************/
+#ifndef CCG_PAR_MIN_SIZE
+#define CCG_PAR_MIN_SIZE  65536  /* nvtxs+nedges below this stay serial */
+#endif
+#define CCG_PAR_BLOCKS    4      /* blocks per thread */
+
+typedef struct {
+  idx_t cnvtxs, ncon, mask;
+  const idx_t *xadj, *adjncy, *adjwgt, *vwgt, *match, *cmap;
+  idx_t *vstart, *cstart;
+  idx_t **badjncy, **badjwgt;
+  size_t *bcnt;
+  idx_t *cxadj, *cvwgt, *cadjncy, *cadjwgt;
+  idx_t **htables, **dtables;
+} ccgpar_t;
+
+static void CCGPar_Contract(void *vctx, idx_t b, idx_t tid)
+{
+  ccgpar_t *c = (ccgpar_t *)vctx;
+  const idx_t *xadj = c->xadj;
+  idx_t v, u, cv, i, ncon, nedges;
+  idx_t *badjncy, *badjwgt;
+  size_t cnt, cap, need;
+
+  ncon = c->ncon;
+  if (c->htables[tid] == NULL)
+    c->htables[tid] = ismalloc(c->mask+1, -1);
+
+  cap = 2*(size_t)(xadj[c->vstart[b+1]]-xadj[c->vstart[b]]) + 16;
+  badjncy = imalloc(cap);
+  badjwgt = imalloc(cap);
+
+  cnt = 0;
+  cv  = c->cstart[b];
+  for (v=c->vstart[b]; v<c->vstart[b+1]; v++) {
+    if ((u = c->match[v]) < v)
+      continue;
+
+    for (i=0; i<ncon; i++)
+      c->cvwgt[cv*ncon+i] = c->vwgt[v*ncon+i] + (v != u ? c->vwgt[u*ncon+i] : 0);
+
+    /* room for the list plus the temporary self-loop slot */
+    need = cnt + (xadj[v+1]-xadj[v]) + (u != v ? xadj[u+1]-xadj[u] : 0) + 1;
+    if (need > cap) {
+      cap = gk_max(2*cap, need);
+      badjncy = irealloc(badjncy, cap);
+      badjwgt = irealloc(badjwgt, cap);
+    }
+
+    if ((xadj[v+1]-xadj[v] + xadj[u+1]-xadj[u]) >= (c->mask>>2) &&
+        c->dtables[tid] == NULL)
+      c->dtables[tid] = ismalloc(c->cnvtxs, -1);
+
+    nedges = CCG_ContractVertex(v, u, cv, xadj, c->adjncy, c->adjwgt,
+                 c->cmap, c->mask, c->htables[tid], c->dtables[tid],
+                 badjncy+cnt, badjwgt+cnt);
+    cnt += nedges;
+    c->cxadj[++cv] = (idx_t)cnt;  /* block-local offset, fixed up below */
+  }
+  c->badjncy[b] = badjncy;
+  c->badjwgt[b] = badjwgt;
+  c->bcnt[b+1]  = cnt;
+}
+
+static void CCGPar_Place(void *vctx, idx_t b, idx_t tid)
+{
+  ccgpar_t *c = (ccgpar_t *)vctx;
+  idx_t cv, off;
+  size_t n;
+
+  off = (idx_t)c->bcnt[b];
+  n   = c->bcnt[b+1]-c->bcnt[b];
+  for (cv=c->cstart[b]; cv<c->cstart[b+1]; cv++)
+    c->cxadj[cv+1] += off;
+  memcpy(c->cadjncy+off, c->badjncy[b], n*sizeof(idx_t));
+  memcpy(c->cadjwgt+off, c->badjwgt[b], n*sizeof(idx_t));
+  gk_free((void **)&c->badjncy[b]);
+  gk_free((void **)&c->badjwgt[b]);
+}
+
+/* fills cgraph's xadj/adjncy/adjwgt/vwgt; returns the number of coarse
+   edges */
+static idx_t CCG_Parallel(ctrl_t *ctrl, graph_t *graph, graph_t *cgraph,
+         idx_t *match, idx_t mask)
+{
+  ccgpar_t c;
+  idx_t b, v, lo, hi, mid, nvtxs, nthreads, nblocks, cnedges;
+  size_t target;
+
+  nthreads = ctrl->nthreads;
+  nblocks  = CCG_PAR_BLOCKS*nthreads;
+  nvtxs    = graph->nvtxs;
+
+  c.cnvtxs   = cgraph->nvtxs;
+  c.ncon     = graph->ncon;
+  c.mask     = mask;
+  c.xadj     = graph->xadj_orig ? graph->xadj_orig : graph->xadj;
+  c.adjncy   = graph->adjncy_orig ? graph->adjncy_orig : graph->adjncy;
+  c.adjwgt   = graph->adjwgt;
+  c.vwgt     = graph->vwgt;
+  c.match    = match;
+  c.cmap     = graph->cmap;
+  c.cxadj    = cgraph->xadj;
+  c.cvwgt    = cgraph->vwgt;
+  c.cadjncy  = cgraph->adjncy;
+  c.cadjwgt  = cgraph->adjwgt;
+
+  c.vstart   = imalloc(nblocks+1);
+  c.cstart   = imalloc(nblocks+1);
+  c.bcnt     = (size_t *)calloc(nblocks+1, sizeof(size_t));
+  c.badjncy  = (idx_t **)calloc(nblocks, sizeof(idx_t *));
+  c.badjwgt  = (idx_t **)calloc(nblocks, sizeof(idx_t *));
+  c.htables  = (idx_t **)calloc(nthreads, sizeof(idx_t *));
+  c.dtables  = (idx_t **)calloc(nthreads, sizeof(idx_t *));
+
+  /* fine ranges of equal edge volume; the coarse number of a range's first
+     vertex is the number of leaders (match[v] >= v) before it, i.e. cmap of
+     its first leader */
+  for (b=0; b<=nblocks; b++) {
+    target = ((size_t)c.xadj[nvtxs]*b)/nblocks;
+    for (lo=0, hi=nvtxs; lo<hi;) {
+      mid = lo + (hi-lo)/2;
+      if ((size_t)c.xadj[mid] < target)
+        lo = mid+1;
+      else
+        hi = mid;
+    }
+    c.vstart[b] = (b == nblocks ? nvtxs : lo);
+    for (v=c.vstart[b]; v<nvtxs && match[v]<v; v++);
+    c.cstart[b] = (v < nvtxs ? c.cmap[v] : c.cnvtxs);
+  }
+
+  Highs_metis_parfor(nthreads, nblocks, CCGPar_Contract, &c);
+  for (b=0; b<nblocks; b++)
+    c.bcnt[b+1] += c.bcnt[b];
+  cnedges = (idx_t)c.bcnt[nblocks];
+
+  c.cxadj[0] = 0;
+  Highs_metis_parfor(nthreads, nblocks, CCGPar_Place, &c);
+
+  for (b=0; b<nthreads; b++) {
+    gk_free((void **)&c.htables[b]);
+    gk_free((void **)&c.dtables[b]);
+  }
+  gk_free((void **)&c.vstart);
+  gk_free((void **)&c.cstart);
+  free(c.bcnt);
+  free(c.badjncy);
+  free(c.badjwgt);
+  free(c.htables);
+  free(c.dtables);
+
+  return cnedges;
+}
+
+
+/*************************************************************************/
+/*! This function creates the coarser graph. Depending on the size of the
+    candidate adjacency lists it either uses a hash table or an array
+    to do duplicate detection.
+ */
+/*************************************************************************/
+void CreateCoarseGraph(ctrl_t *ctrl, graph_t *graph, idx_t cnvtxs, 
+         idx_t *match)
+{
+  idx_t j, jj, k, kk, l, m, istart, iend, nvtxs, nedges, ncon, 
+        cnedges, v, u, mask;
+  const idx_t *xadj, *adjncy;
+  idx_t *vwgt, *vsize, *adjwgt;
+  idx_t *cmap, *htable, *dtable;
+  idx_t *cxadj, *cvwgt, *cvsize, *cadjncy, *cadjwgt;
+  graph_t *cgraph;
+  int dovsize, dropedges;
+  idx_t cv, nkeys, droppedewgt;
+  idx_t *keys=NULL, *medianewgts=NULL, *noise=NULL;
+
+  WCOREPUSH;
+
+  dovsize   = 0;
+  dropedges = ctrl->dropedges;
+
+  mask = HTLENGTH;
+
+  nvtxs   = graph->nvtxs;
+  ncon    = graph->ncon;
+  xadj    = graph->xadj_orig ? graph->xadj_orig : graph->xadj;
+  vwgt    = graph->vwgt;
+  vsize   = graph->vsize;
+  adjncy  = graph->adjncy_orig ? graph->adjncy_orig : graph->adjncy;
+  adjwgt  = graph->adjwgt;
+  cmap    = graph->cmap;
+
+  /* Setup structures for dropedges */
+  if (dropedges) {
+    for (nkeys=0, v=0; v<nvtxs; v++) 
+      nkeys = gk_max(nkeys, xadj[v+1]-xadj[v]);
+    nkeys = 2*nkeys+1;
+
+    keys        = iwspacemalloc(ctrl, nkeys);
+    noise       = iwspacemalloc(ctrl, cnvtxs);
+    medianewgts = iset(cnvtxs, -1, iwspacemalloc(ctrl, cnvtxs));
+
+    for (v=0; v<cnvtxs; v++) 
+      noise[v] = irandInRange(128, &ctrl->rng_state);
+  }
+
+  /* Initialize the coarser graph */
+  cgraph   = SetupCoarseGraph(graph, cnvtxs, dovsize);
+  cxadj    = cgraph->xadj;
+  cvwgt    = cgraph->vwgt;
+  cvsize   = cgraph->vsize;
+  cadjncy  = cgraph->adjncy;
+  cadjwgt  = cgraph->adjwgt;
+
+  /* HiGHS: block-parallel contraction, byte-identical to the loop below */
+  if (!dropedges && !dovsize && ctrl->nthreads > 1 &&
+      nvtxs + graph->nedges >= CCG_PAR_MIN_SIZE) {
+    cnedges = CCG_Parallel(ctrl, graph, cgraph, match, mask);
+  }
+  else {
+  htable = iset(mask+1, -1, iwspacemalloc(ctrl, mask+1));   /* hash table */
+  dtable = iset(cnvtxs, -1, iwspacemalloc(ctrl, cnvtxs));   /* direct table */
+
+  cxadj[0] = cnvtxs = cnedges = 0;
+  for (v=0; v<nvtxs; v++) {
+    if ((u = match[v]) < v)
+      continue;
+
+
+    /* take care of the vertices */
+    if (ncon == 1)
+      cvwgt[cnvtxs] = vwgt[v];
+    else
+      icopy(ncon, vwgt+v*ncon, cvwgt+cnvtxs*ncon);
+
+    if (dovsize)
+      cvsize[cnvtxs] = vsize[v];
+
+    if (v != u) { 
+      if (ncon == 1)
+        cvwgt[cnvtxs] += vwgt[u];
+      else
+        iaxpy(ncon, 1, vwgt+u*ncon, 1, cvwgt+cnvtxs*ncon, 1);
+
+      if (dovsize)
+        cvsize[cnvtxs] += vsize[u];
+    }
+
+
+    /* take care of the edges */
+    nedges = CCG_ContractVertex(v, u, cnvtxs, xadj, adjncy, adjwgt, cmap, mask,
+                 htable, dtable, cadjncy, cadjwgt);
+
+
     /* Determine the median weight of the incident edges, which will be used
        to keep an edge (u, v) iff wgt(u, v) >= min(medianewgts[u], medianewgts[v]) */
     if (dropedges) {
@@ -806,6 +1000,7 @@ void CreateCoarseGraph(ctrl_t *ctrl, graph_t *graph, idx_t cnvtxs,
     cadjwgt         += nedges;
     cnedges         += nedges;
     cxadj[++cnvtxs]  = cnedges;
+  }
   }
 
 

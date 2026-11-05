@@ -48,6 +48,7 @@ ctrl_t *SetupCtrl(moptype_et optype, idx_t *options, idx_t ncon, idx_t nparts,
   ctrl->seed      = GETOPTION(options, METIS_OPTION_SEED, -1);
   ctrl->dbglvl    = GETOPTION(options, METIS_OPTION_DBGLVL, 0);
   ctrl->dropedges = GETOPTION(options, METIS_OPTION_DROPEDGES, 0);
+  ctrl->nthreads  = GETOPTION(options, METIS_OPTION_NTHREADS, 1);
 
   /* set non-option information */
   ctrl->optype  = optype;

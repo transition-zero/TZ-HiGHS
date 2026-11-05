@@ -89,6 +89,7 @@ typedef struct ctrl_t {
   idx_t seed;                   /* The seed for the random number generator */
   idx_t niter;                  /* The number of iterations during each refinement */
   idx_t dropedges;              /* Indicates if edges will be randomly dropped during coarsening */
+  idx_t nthreads;               /* HiGHS: threads for the RNG-free kernels (output is identical for any value) */
   idx_t *maxvwgt;		/* The maximum allowed weight for a vertex */
 
   idx_t ncon;                   /*!< The number of balancing constraints */

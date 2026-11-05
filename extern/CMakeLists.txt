@@ -79,6 +79,9 @@ endif()
 # add optional dependencies (linker)
 if(HIPO)
   highs_link_blas(highs_extras)
+  # metis/libmetis/parallel.cpp uses std::thread
+  find_package(Threads REQUIRED)
+  target_link_libraries(highs_extras PRIVATE Threads::Threads)
 endif()
 # end optional dependencies (linker)
 

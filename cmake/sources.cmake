@@ -64,6 +64,7 @@ set(metis_sources
   metis/libmetis/mmd.c
   metis/libmetis/ometis.c
   metis/libmetis/options.c
+  metis/libmetis/parallel.cpp
   metis/libmetis/refine.c
   metis/libmetis/separator.c
   metis/libmetis/sfm.c

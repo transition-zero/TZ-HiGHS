@@ -164,6 +164,10 @@ idx_t iargmax2_nrm(size_t n, idx_t *x, real_t *y);
 
 
 
+/* parallel.cpp (HiGHS) */
+void Highs_metis_parfor(idx_t nthreads, idx_t ntasks,
+    void (*fn)(void *ctx, idx_t task, idx_t tid), void *ctx);
+
 /* wspace.c */
 void AllocateWorkSpace(ctrl_t *ctrl, graph_t *graph);
 void FreeWorkSpace(ctrl_t *ctrl);

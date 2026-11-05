@@ -7,6 +7,7 @@
 #include "ReturnValues.h"
 #include "ipm/hipo/auxiliary/Auxiliary.h"
 #include "ipm/hipo/auxiliary/Logger.h"
+#include "parallel/HighsParallel.h"
 
 namespace hipo {
 
@@ -153,6 +154,10 @@ Int FHsolver::reorderMetis(Int n, Int nz, const Int* rows, const Int* ptr,
 
   // no2hop improves the quality of ordering in general
   options[METIS_OPTION_NO2HOP] = 1;
+
+  // threads for METIS's RNG-free kernels (dedicated pool inside METIS, not
+  // HiGHS tasks); the ordering is identical for any thread count
+  options[METIS_OPTION_NTHREADS] = highs::parallel::num_threads();
 
   std::vector<Int> iperm(n);
 
