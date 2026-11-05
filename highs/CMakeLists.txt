@@ -166,6 +166,13 @@ else()
 
   set_target_properties(highs PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
+  if(CMAKE_INTERPROCEDURAL_OPTIMIZATION AND NOT BUILD_SHARED_LIBS AND LINUX
+     AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    # -fPIC code allows symbol interposition, which blocks inlining across
+    # files even with LTO. A static library is never interposed.
+    target_compile_options(highs PRIVATE -fno-semantic-interposition)
+  endif()
+
   if(APPLE)
       set_target_properties(highs PROPERTIES INSTALL_RPATH "@loader_path")
   elseif (UNIX)

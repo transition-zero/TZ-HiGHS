@@ -469,6 +469,12 @@ if (BUILD_CXX)
     endif()
   elseif(NOT ipo_supported OR (APPLE AND FORTRAN))
     message(STATUS "IPO / LTO: disabled because it is not supported")
+  elseif(NOT BUILD_SHARED_LIBS AND LINUX AND HIPO AND NOT EXISTS "/etc/alpine-release")
+    # Static HiPO build on Linux (the executable is linked in the same build
+    # tree, so LTO is used at the final link): enable LTO across the factorhighs
+    # / ipm / highs translation units.
+    set(CMAKE_INTERPROCEDURAL_OPTIMIZATION TRUE)
+    message(STATUS "IPO / LTO: enabled for static HiPO build on Linux")
   elseif(NOT BUILD_SHARED_LIBS)
     # For a static library, we can't be sure whether the final linking will
     # happen with IPO enabled, so we err on the side of caution. A better
