@@ -263,6 +263,28 @@ Int FactorHighsSolver::factorNE(const std::vector<double>& scaling) {
 // Solve phase
 // =========================================================================
 
+// Run f(begin, end) over [0, len): for the permuted copies of a solve, in
+// fixed blocks of kParallelRefineBlock in parallel when len is large
+// (>= kParallelNEMinNnz, where one copy costs about a millisecond or more) and
+// there is more than one thread, otherwise once over the whole range. Each
+// entry is a plain copy to or from a distinct position, so the results do not
+// depend on the blocks.
+template <typename F>
+static void permuteBlocks(Int len, const F& f) {
+  if (len < kParallelNEMinNnz || highs::parallel::num_threads() <= 1) {
+    f(0, len);
+    return;
+  }
+  const Int blocks = (len + kParallelRefineBlock - 1) / kParallelRefineBlock;
+  highs::parallel::for_each(
+      0, blocks,
+      [&](Int start, Int stop) {
+        f(start * kParallelRefineBlock,
+          std::min(len, stop * kParallelRefineBlock));
+      },
+      1);
+}
+
 Int FactorHighsSolver::solveAS(const std::vector<double>& rhs_x,
                                const std::vector<double>& rhs_y,
                                std::vector<double>& lhs_x,
@@ -282,8 +304,13 @@ Int FactorHighsSolver::solveAS(const std::vector<double>& rhs_x,
   Clock clock;
   as_buffer_.resize(n + m);
   double* buf = as_buffer_.data();
-  for (Int i = 0; i < n; ++i) buf[iperm[i]] = rhs_x[i];
-  for (Int i = 0; i < m; ++i) buf[iperm[n + i]] = rhs_y[i];
+  const double* rx = rhs_x.data();
+  const double* ry = rhs_y.data();
+  permuteBlocks(n + m, [&](Int begin, Int end) {
+    for (Int i = begin; i < std::min(end, n); ++i) buf[iperm[i]] = rx[i];
+    for (Int i = std::max(begin, n); i < end; ++i)
+      buf[iperm[i]] = ry[i - n];
+  });
   info_.times[kInsertSplitTime] += clock.stop();
 
   clock.start();
@@ -296,8 +323,13 @@ Int FactorHighsSolver::solveAS(const std::vector<double>& rhs_x,
   clock.start();
   lhs_x.resize(n);
   lhs_y.resize(m);
-  for (Int i = 0; i < n; ++i) lhs_x[i] = buf[iperm[i]];
-  for (Int i = 0; i < m; ++i) lhs_y[i] = buf[iperm[n + i]];
+  double* lx = lhs_x.data();
+  double* ly = lhs_y.data();
+  permuteBlocks(n + m, [&](Int begin, Int end) {
+    for (Int i = begin; i < std::min(end, n); ++i) lx[i] = buf[iperm[i]];
+    for (Int i = std::max(begin, n); i < end; ++i)
+      ly[i - n] = buf[iperm[i]];
+  });
   info_.times[kInsertSplitTime] += clock.stop();
 
   return kOk;
@@ -316,10 +348,16 @@ Int FactorHighsSolver::solveNE(const std::vector<double>& rhs,
   Clock clock;
   as_buffer_.resize(m);
   double* buf = as_buffer_.data();
-  for (Int i = 0; i < m; ++i) buf[iperm[i]] = rhs[i];
+  const double* rp = rhs.data();
+  permuteBlocks(m, [&](Int begin, Int end) {
+    for (Int i = begin; i < end; ++i) buf[iperm[i]] = rp[i];
+  });
   if (FH_.solvePermuted(buf)) return kErrorSolve;
   lhs.resize(m);
-  for (Int i = 0; i < m; ++i) lhs[i] = buf[iperm[i]];
+  double* lp = lhs.data();
+  permuteBlocks(m, [&](Int begin, Int end) {
+    for (Int i = begin; i < end; ++i) lp[i] = buf[iperm[i]];
+  });
   info_.times[kSolveTime] += clock.stop();
   info_.solve_number++;
 

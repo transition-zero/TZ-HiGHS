@@ -1,6 +1,7 @@
 #ifndef HIPO_MODEL_H
 #define HIPO_MODEL_H
 
+#include <algorithm>
 #include <limits>
 #include <string>
 #include <vector>
@@ -85,6 +86,11 @@ class Model {
   std::vector<double> best_lower_, best_upper_;
   std::vector<double> fallback_lower_, fallback_upper_;
 
+  // columns with a finite upper bound, as sorted runs
+  // [ub_run_begin_[k], ub_run_end_[k]) (the bounds the ipm moves stay finite)
+  std::vector<Int> ub_run_begin_, ub_run_end_;
+  void buildUbRuns();
+
   void preprocess();
   Int checkData() const;
   void computeNorms();
@@ -110,8 +116,9 @@ class Model {
 
   void nzBounds();
 
-  void adjustFreeVars(std::vector<double>& x, std::vector<double>& xl,
-                      std::vector<double>& xu, const Logger& logger);
+  // returns the number of bounds moved
+  Int adjustFreeVars(std::vector<double>& x, std::vector<double>& xl,
+                     std::vector<double>& xu, const Logger& logger);
 
   void saveBounds();
   void resetBounds();
@@ -135,6 +142,40 @@ class Model {
     best_upper_ = b.best_upper;
     fallback_lower_ = b.fallback_lower;
     fallback_upper_ = b.fallback_upper;
+    buildUbRuns();
+  }
+
+  // f(lo, hi, has_ub) for consecutive ranges [lo, hi) that cover [begin, end)
+  // in increasing order, where every column of a range has a finite upper
+  // bound (has_ub) or none has
+  template <typename F>
+  void forUbSegments(Int begin, Int end, F&& f) const {
+    const size_t runs = ub_run_begin_.size();
+    size_t k = std::upper_bound(ub_run_end_.begin(), ub_run_end_.end(), begin) -
+               ub_run_end_.begin();
+    Int pos = begin;
+    while (pos < end) {
+      if (k < runs && ub_run_begin_[k] <= pos) {
+        const Int hi = std::min(ub_run_end_[k], end);
+        f(pos, hi, true);
+        pos = hi;
+        ++k;
+      } else {
+        const Int hi = k < runs ? std::min(ub_run_begin_[k], end) : end;
+        f(pos, hi, false);
+        pos = hi;
+      }
+    }
+  }
+  // f(lo, hi) for the ranges of columns in [begin, end) with a finite upper
+  // bound, in increasing order
+  template <typename F>
+  void forUbRuns(Int begin, Int end, F&& f) const {
+    const size_t runs = ub_run_begin_.size();
+    size_t k = std::upper_bound(ub_run_end_.begin(), ub_run_end_.end(), begin) -
+               ub_run_end_.begin();
+    for (; k < runs && ub_run_begin_[k] < end; ++k)
+      f(std::max(ub_run_begin_[k], begin), std::min(ub_run_end_[k], end));
   }
 
   bool hasLb(Int j) const { return std::isfinite(lower_[j]); }

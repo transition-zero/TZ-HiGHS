@@ -1,5 +1,6 @@
 #include "VectorOperations.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 
@@ -47,11 +48,21 @@ double norm2(const std::vector<double>& x) {
 }
 
 double infNorm(const std::vector<double>& x) {
-  double norm{};
-  for (Int i = 0; i < static_cast<Int>(x.size()); ++i) {
-    norm = std::max(norm, std::fabs(x[i]));
+  // Four independent running maxima instead of one serial chain. The result
+  // is the same: a maximum does not depend on the order of its arguments, and
+  // std::max(norm, nan) keeps norm, so NaNs are skipped in both versions.
+  const Int size = static_cast<Int>(x.size());
+  const double* p = x.data();
+  double n0{}, n1{}, n2{}, n3{};
+  Int i = 0;
+  for (; i + 4 <= size; i += 4) {
+    n0 = std::max(n0, std::fabs(p[i]));
+    n1 = std::max(n1, std::fabs(p[i + 1]));
+    n2 = std::max(n2, std::fabs(p[i + 2]));
+    n3 = std::max(n3, std::fabs(p[i + 3]));
   }
-  return norm;
+  for (; i < size; ++i) n0 = std::max(n0, std::fabs(p[i]));
+  return std::max(std::max(n0, n1), std::max(n2, n3));
 }
 
 bool isNanVector(const std::vector<double>& x) {
@@ -66,6 +77,13 @@ bool isInfVector(const std::vector<double>& x) {
     if (std::isinf(x[i])) return true;
   }
   return false;
+}
+
+bool isFiniteVector(const std::vector<double>& x) {
+  bool finite = true;
+  for (Int i = 0; i < static_cast<Int>(x.size()); ++i)
+    finite &= std::isfinite(x[i]);
+  return finite;
 }
 
 }  // namespace hipo

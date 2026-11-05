@@ -139,6 +139,7 @@ void Solver::reset() {
   stagnation_accepted_ = false;
   exit_certified_ = false;
   absorbed_rows_found_ = false;
+  absorbed_large_residual_ = true;
   alpha_primal_ = 0.0;
   alpha_dual_ = 0.0;
   sigma_ = 0.0;
@@ -169,6 +170,7 @@ void Solver::doSolve() {
     info_.error = kErrorFailedAllocation;
     return;
   }
+  it_->diagnostics = logger_.debug(1);
 
   if (checkInterrupt()) return;
 
@@ -384,7 +386,7 @@ bool Solver::polishDual() {
       if (!info_.error) refine(it_->delta, kRefineTol, kDualPolishRefineIter);
       it_->zl = zlk;
       it_->zu = zuk;
-      if (info_.error || it_->isDirNan(it_->delta) || it_->isDirInf(it_->delta)) {
+      if (info_.error || !it_->isDirFinite(it_->delta)) {
         info_.error = 0;
         logger_.printInfo("Dual polish: no direction\n");
         break;
@@ -475,6 +477,7 @@ isFailure Solver::initialise() {
   chooseNumberOfCorrectors();
 
   if (startingPoint()) return true;
+  it_->invalidateStepCache();
 
   if (!model_.qp()) {
     start_x_ = it_->x;
@@ -513,7 +516,8 @@ shouldTerminate Solver::prepareIter() {
 
   ++iter_;
 
-  model_.adjustFreeVars(it_->x, it_->xl, it_->xu, logger_);
+  const Int num_free_adjusted =
+      model_.adjustFreeVars(it_->x, it_->xl, it_->xu, logger_);
 
   it_->clearDir();
 
@@ -522,15 +526,22 @@ shouldTerminate Solver::prepareIter() {
   it_->data.append();
   it_->data.back().factorisation_used = LS_->type();
 
-  it_->computeScaling();
-  checkAbsorbedRows();
+  // Theta^-1 (and the diagonal of checkAbsorbedRows) from the last step,
+  // unless a free-variable bound moved since
+  const bool step_cache = it_->scaling_next_valid && num_free_adjusted == 0;
+  if (step_cache)
+    it_->useScalingNext();
+  else
+    it_->computeScaling();
+  checkAbsorbedRows(step_cache && it_->absorbed_diag_valid);
+  it_->invalidateStepCache();
   keepGuardColumns();
 
   info_.times[kPrepareTime] += clock.stop();
   return false;
 }
 
-void Solver::checkAbsorbedRows() {
+void Solver::checkAbsorbedRows(bool diag_cached) {
   // Augmented system with FactorHighs only: the up-looking factorisation and
   // the normal equations use regul_ instead.
   if (options_.nla == kHipoNormalEqString || LS_->type() == kUpLookingType)
@@ -540,14 +551,29 @@ void Solver::checkAbsorbedRows() {
     LS_->setDualRegScale(kAbsorbedRowRegScale);
     return;
   }
+  // rows with a residual above the tolerance: without one, the count below
+  // is zero whatever the diagonal is
+  bool large_residual = false;
+  for (Int i = 0; i < m_; ++i)
+    large_residual |= std::abs(it_->res.r1[i]) >
+                      options_.feasibility_tol * (1.0 + std::abs(model_.b()[i]));
+  // speed only: the next step computes the diagonal in its pass over A while
+  // the residual stays large
+  absorbed_large_residual_ = large_residual;
+  if (!large_residual) return;
+
   // diagonal of A Theta A^T, with Theta^-1 as in the factorised matrix
-  const HighsSparseMatrix& A = model_.A();
-  std::vector<double>& diag = absorbed_work_;
-  diag.assign(m_, 0.0);
-  for (Int j = 0; j < n_; ++j) {
-    const double theta = 1.0 / (it_->scaling[j] + kRegAugmentedFactorHighsPrimal);
-    for (Int el = A.start_[j]; el < A.start_[j + 1]; ++el)
-      diag[A.index_[el]] += A.value_[el] * A.value_[el] * theta;
+  // (makeStepAndIndicators computes it with the same expressions and order)
+  std::vector<double>& diag = diag_cached ? it_->absorbed_diag : absorbed_work_;
+  if (!diag_cached) {
+    const HighsSparseMatrix& A = model_.A();
+    diag.assign(m_, 0.0);
+    for (Int j = 0; j < n_; ++j) {
+      const double theta =
+          1.0 / (it_->scaling[j] + kRegAugmentedFactorHighsPrimal);
+      for (Int el = A.start_[j]; el < A.start_[j + 1]; ++el)
+        diag[A.index_[el]] += A.value_[el] * A.value_[el] * theta;
+    }
   }
   Int num_rows = 0;
   for (Int i = 0; i < m_; ++i)
@@ -563,6 +589,7 @@ void Solver::checkAbsorbedRows() {
     return;
   absorbed_rows_found_ = true;
   std::vector<double>().swap(absorbed_work_);
+  std::vector<double>().swap(it_->absorbed_diag);
   LS_->setDualRegScale(kAbsorbedRowRegScale);
   logger_.print(
       "%d rows with residual absorbed by the regularisation at iteration %d: "
@@ -837,7 +864,11 @@ isFailure Solver::solveNewtonSystem(NewtonDir& delta) {
 
   if (!terminate) {
     refine(delta);
-    if (it_->isDirNan(delta)) {
+    const bool finite = refine_dir_finite_ >= 0 ? refine_dir_finite_ == 1
+                                                : it_->isDirFinite(delta);
+    if (finite) {
+      // usual case: neither nan nor inf
+    } else if (it_->isDirNan(delta)) {
       logger_.printInfo("Direction is nan\n");
       terminate = true;
       info_.error = kErrorNan;
@@ -873,11 +904,15 @@ void Solver::solve2x2(NewtonDir& delta, const Residuals& rhs) {
 
   std::vector<double>& theta_inv = it_->scaling;
 
-  std::vector<double> res7 = it_->residual7(rhs);
+  std::vector<double>& res7 = res7_;
+  it_->residual7(rhs, res7);
+
+  it_->normal_eq = options_.nla == kHipoNormalEqString;
 
   // NORMAL EQUATIONS
   if (options_.nla == kHipoNormalEqString) {
-    std::vector<double> res8 = it_->residual8(rhs, res7);
+    std::vector<double>& res8 = res8_;
+    it_->residual8(rhs, res7, res8, res8_temp_);
 
     if (!LS_->valid_) {
       info_.error = LS_->factorNE(theta_inv);
@@ -894,18 +929,29 @@ void Solver::solve2x2(NewtonDir& delta, const Residuals& rhs) {
       return;
     }
 
-    // Compute delta.x
+    // Compute delta.x, column by column in one pass (same expressions and
+    // order as delta.x = res7; A.alphaProductPlusY(-1.0, delta.y, delta.x,
+    // true) followed by the scaling loop)
     // Deltax = A^T * Deltay - res7;
-    delta.x = res7;
-    model_.A().alphaProductPlusY(-1.0, delta.y, delta.x, true);
-    vectorScale(delta.x, -1.0);
-
-    // Deltax = (Theta^-1+Rp+Q)^-1 * Deltax
-    for (Int i = 0; i < n_; ++i) {
-      double denom = theta_inv[i] + regul_.primal;
-      if (model_.qp()) denom += model_.sense() * model_.Q().diag(i);
-      delta.x[i] /= denom;
-    }
+    // Deltax = (Theta^-1+Rp+Q)^-1 * (-Deltax)
+    const HighsSparseMatrix& A = model_.A();
+    const HighsInt* A_start = A.start_.data();
+    const HighsInt* A_index = A.index_.data();
+    const double* A_value = A.value_.data();
+    const double* dy = delta.y.data();
+    const double alpha = -1.0;
+    delta.x.resize(n_);
+    it_->forBlocks(n_, [&](Int begin, Int end) {
+      for (Int i = begin; i < end; ++i) {
+        double x_i = res7[i];
+        for (HighsInt el = A_start[i]; el < A_start[i + 1]; ++el)
+          x_i += alpha * A_value[el] * dy[A_index[el]];
+        double v = x_i * -1.0;
+        double denom = theta_inv[i] + regul_.primal;
+        if (model_.qp()) denom += model_.sense() * model_.Q().diag(i);
+        delta.x[i] = v / denom;
+      }
+    });
 
   }
 
@@ -959,24 +1005,30 @@ void Solver::recoverDirection(NewtonDir& delta, const Residuals& rhs) {
   const std::vector<double>& res5 = rhs.r5;
   const std::vector<double>& res6 = rhs.r6;
 
-  for (Int i = 0; i < n_; ++i) {
-    if (model_.hasLb(i)) {
-      delta.xl[i] = delta.x[i] - res2[i];
-      delta.zl[i] = (res5[i] - zl[i] * delta.xl[i]) / xl[i];
-    } else {
-      delta.xl[i] = 0.0;
-      delta.zl[i] = 0.0;
+  it_->forBlocks(n_, [&](Int begin, Int end) {
+    for (Int i = begin; i < end; ++i) {
+      if (model_.hasLb(i)) {
+        delta.xl[i] = delta.x[i] - res2[i];
+        delta.zl[i] = (res5[i] - zl[i] * delta.xl[i]) / xl[i];
+      } else {
+        delta.xl[i] = 0.0;
+        delta.zl[i] = 0.0;
+      }
     }
-  }
-  for (Int i = 0; i < n_; ++i) {
-    if (model_.hasUb(i)) {
-      delta.xu[i] = res3[i] - delta.x[i];
-      delta.zu[i] = (res6[i] - zu[i] * delta.xu[i]) / xu[i];
-    } else {
-      delta.xu[i] = 0.0;
-      delta.zu[i] = 0.0;
-    }
-  }
+    model_.forUbSegments(begin, end, [&](Int s0, Int s1, bool has_ub) {
+      if (has_ub) {
+        for (Int i = s0; i < s1; ++i) {
+          delta.xu[i] = res3[i] - delta.x[i];
+          delta.zu[i] = (res6[i] - zu[i] * delta.xu[i]) / xu[i];
+        }
+      } else {
+        for (Int i = s0; i < s1; ++i) {
+          delta.xu[i] = 0.0;
+          delta.zu[i] = 0.0;
+        }
+      }
+    });
+  });
 
   info_.times[kRecoverTime] += clock.stop();
 }
@@ -990,22 +1042,111 @@ double Solver::stepToBoundary(const std::vector<double>& x,
   // Use lo=1 for xl and zl, lo=0 for xu and zu.
   // Return the blocking index in block.
 
-  const double damp = 1.0 - 1e3 * std::numeric_limits<double>::epsilon();
-
   double alpha = 1.0;
   Int bl = -1;
 
-  for (Int i = 0; i < n_; ++i) {
-    if ((lo && model_.hasLb(i)) || (!lo && model_.hasUb(i))) {
+  if (!it_->parallelLarge()) {
+    stepToBoundaryRange(x, dx, cor, weight, lo, 0, n_, alpha, bl);
+    if (block) *block = bl;
+    return alpha;
+  }
+
+  // Two phases, bitwise identical to the serial loop.
+  // Phase 1 (parallel): each block runs the serial loop over its own entries
+  // from alpha = 1 and keeps the entries that updated its local alpha, plus
+  // those that are not finite or have x < 0 (the only ones whose test is not
+  // monotone in alpha), with the local alpha after each.
+  // Phase 2 (serial): replay the kept entries in index order with the serial
+  // loop body. A finite entry with x >= 0 that did not update the local alpha
+  // la does not update a global alpha g in [0, la] either: for s < 0,
+  // fl(x + g * s) >= fl(x + la * s) >= 0; for s >= 0, x + g * s >= 0. So as
+  // long as g stays in [0, la] at every kept entry and block start, the
+  // skipped entries do not fire and the result is that of the serial loop;
+  // otherwise, fall back to the serial loop.
+  const double damp = 1.0 - 1e3 * std::numeric_limits<double>::epsilon();
+  const Int blocks = (n_ + kParallelRefineBlock - 1) / kParallelRefineBlock;
+  if ((Int)step_kept_.size() < blocks) step_kept_.resize(blocks);
+  highs::parallel::for_each(
+      0, blocks,
+      [&](Int start, Int stop) {
+        for (Int b = start; b < stop; ++b) {
+          std::vector<std::pair<Int, double>>& kept = step_kept_[b];
+          kept.clear();
+          const Int begin = b * kParallelRefineBlock;
+          const Int end = std::min(n_, begin + kParallelRefineBlock);
+          double la = 1.0;
+          auto entry = [&](Int i) {
+            double c = (cor ? (*cor)[i] * weight : 0.0);
+            if (x[i] + la * (dx[i] + c) < 0.0) {
+              la = -(x[i] * damp) / (dx[i] + c);
+              kept.emplace_back(i, la);
+            } else if (!(x[i] >= 0.0) || !std::isfinite(x[i]) ||
+                       !std::isfinite(dx[i] + c)) {
+              kept.emplace_back(i, la);
+            }
+          };
+          if (lo) {
+            for (Int i = begin; i < end; ++i)
+              if (model_.hasLb(i)) entry(i);
+          } else {
+            model_.forUbRuns(begin, end, [&](Int s0, Int s1) {
+              for (Int i = s0; i < s1; ++i) entry(i);
+            });
+          }
+        }
+      },
+      1);
+
+  bool ok = true;
+  for (Int b = 0; b < blocks && ok; ++b) {
+    if (!(alpha >= 0.0 && alpha <= 1.0)) {
+      ok = false;
+      break;
+    }
+    for (const std::pair<Int, double>& e : step_kept_[b]) {
+      const Int i = e.first;
       double c = (cor ? (*cor)[i] * weight : 0.0);
       if (x[i] + alpha * (dx[i] + c) < 0.0) {
         alpha = -(x[i] * damp) / (dx[i] + c);
         bl = i;
       }
+      if (!(alpha >= 0.0 && alpha <= e.second)) {
+        ok = false;
+        break;
+      }
     }
+  }
+  if (!ok) {
+    alpha = 1.0;
+    bl = -1;
+    stepToBoundaryRange(x, dx, cor, weight, lo, 0, n_, alpha, bl);
   }
   if (block) *block = bl;
   return alpha;
+}
+
+void Solver::stepToBoundaryRange(const std::vector<double>& x,
+                                 const std::vector<double>& dx,
+                                 const std::vector<double>* cor,
+                                 double weight, bool lo, Int begin, Int end,
+                                 double& alpha, Int& bl) const {
+  const double damp = 1.0 - 1e3 * std::numeric_limits<double>::epsilon();
+
+  auto entry = [&](Int i) {
+    double c = (cor ? (*cor)[i] * weight : 0.0);
+    if (x[i] + alpha * (dx[i] + c) < 0.0) {
+      alpha = -(x[i] * damp) / (dx[i] + c);
+      bl = i;
+    }
+  };
+  if (lo) {
+    for (Int i = begin; i < end; ++i)
+      if (model_.hasLb(i)) entry(i);
+  } else {
+    model_.forUbRuns(begin, end, [&](Int s0, Int s1) {
+      for (Int i = s0; i < s1; ++i) entry(i);
+    });
+  }
 }
 
 void Solver::stepsToBoundary(double& alpha_primal, double& alpha_dual,
@@ -1057,16 +1198,18 @@ void Solver::stepSizes() {
   // compute mu with current stepsizes
   double mu_full = 0.0;
   Int num_finite = 0;
-  for (Int i = 0; i < n_; ++i) {
-    if (model_.hasLb(i)) {
-      mu_full += (xl[i] + max_p * dxl[i]) * (zl[i] + max_d * dzl[i]);
-      ++num_finite;
+  model_.forUbSegments(0, n_, [&](Int s0, Int s1, bool has_ub) {
+    for (Int i = s0; i < s1; ++i) {
+      if (model_.hasLb(i)) {
+        mu_full += (xl[i] + max_p * dxl[i]) * (zl[i] + max_d * dzl[i]);
+        ++num_finite;
+      }
+      if (has_ub) {
+        mu_full += (xu[i] + max_p * dxu[i]) * (zu[i] + max_d * dzu[i]);
+        ++num_finite;
+      }
     }
-    if (model_.hasUb(i)) {
-      mu_full += (xu[i] + max_p * dxu[i]) * (zu[i] + max_d * dzu[i]);
-      ++num_finite;
-    }
-  }
+  });
   mu_full /= num_finite;
   mu_full /= gamma_a;
 
@@ -1118,10 +1261,12 @@ void Solver::stepSizes() {
 void Solver::makeStep() {
   Clock clock;
   stepSizes();
-  it_->makeStep(alpha_primal_, alpha_dual_);
-  it_->residual1234();
-  it_->computeMu();
-  it_->indicators();
+  // the next checkAbsorbedRows computes the diagonal of A Theta A^T (same
+  // test as there, plus a large residual at the last check)
+  it_->absorbed_armed = options_.nla != kHipoNormalEqString &&
+                        LS_->type() != kUpLookingType &&
+                        !absorbed_rows_found_ && absorbed_large_residual_;
+  it_->makeStepAndIndicators(alpha_primal_, alpha_dual_);
   info_.times[kStepTime] += clock.stop();
 }
 
@@ -1369,7 +1514,7 @@ void Solver::sigmaCorrectors() {
   it_->data.back().sigma = sigma_;
 }
 
-void Solver::residualsMcc() {
+void Solver::residualsMcc(const double* alpha_known) {
   Clock clock;
 
   // compute right-hand side for multiple centrality correctors
@@ -1380,71 +1525,94 @@ void Solver::residualsMcc() {
   std::vector<double>& res5 = it_->res.r5;
   std::vector<double>& res6 = it_->res.r6;
   double& mu = it_->mu;
+  Residuals& res = it_->res;
+  res.r1.resize(m_);
+  res.r2.resize(n_);
+  res.r3.resize(n_);
+  res.r4.resize(n_);
+  res5.resize(n_);
+  res6.resize(n_);
 
-  it_->clearRes();
+  // res1 to res4 are zero for the correctors (as after clearRes); res5 and
+  // res6 start from zero in the loop below
+  it_->forBlocks(m_, [&](Int begin, Int end) {
+    std::fill(res.r1.begin() + begin, res.r1.begin() + end, 0.0);
+  });
 
-  // stepsizes of current direction
+  // stepsizes of current direction (given by the caller when it has just
+  // computed them for the same direction)
   double alpha_p, alpha_d;
-  stepsToBoundary(alpha_p, alpha_d, it_->delta);
+  if (alpha_known) {
+    alpha_p = alpha_known[0];
+    alpha_d = alpha_known[1];
+  } else {
+    stepsToBoundary(alpha_p, alpha_d, it_->delta);
+  }
 
   // compute increased stepsizes
   alpha_p = std::max(1.0, alpha_p + kMccIncreaseAlpha);
   alpha_d = std::max(1.0, alpha_d + kMccIncreaseAlpha);
 
-  // compute trial point
-  std::vector<double> xlt = xl;
-  std::vector<double> xut = xu;
-  std::vector<double> zlt = zl;
-  std::vector<double> zut = zu;
-  vectorAdd(xlt, 1.0, it_->delta.xl, alpha_p);
-  vectorAdd(xut, 1.0, it_->delta.xu, alpha_p);
-  vectorAdd(zlt, 1.0, it_->delta.zl, alpha_d);
-  vectorAdd(zut, 1.0, it_->delta.zu, alpha_d);
+  // compute the trial point (same expression as vectorAdd(xlt, 1.0, dxl,
+  // alpha_p) on a copy of xl) and the right-hand side for mcc, entry by entry
+  const std::vector<double>& dxl = it_->delta.xl;
+  const std::vector<double>& dxu = it_->delta.xu;
+  const std::vector<double>& dzl = it_->delta.zl;
+  const std::vector<double>& dzu = it_->delta.zu;
+  it_->forBlocks(n_, [&](Int begin, Int end) {
+    std::fill(res.r2.begin() + begin, res.r2.begin() + end, 0.0);
+    std::fill(res.r3.begin() + begin, res.r3.begin() + end, 0.0);
+    std::fill(res.r4.begin() + begin, res.r4.begin() + end, 0.0);
+    for (Int i = begin; i < end; ++i) res5[i] = 0.0;
+    for (Int i = begin; i < end; ++i) res6[i] = 0.0;
+    for (Int i = begin; i < end; ++i) {
+      // res5
+      if (model_.hasLb(i)) {
+        const double xlt = 1.0 * xl[i] + alpha_p * dxl[i];
+        const double zlt = 1.0 * zl[i] + alpha_d * dzl[i];
+        double prod = xlt * zlt;
+        if (prod < sigma_ * mu * kGammaCorrector) {
+          // prod is small, we add something positive to res5
 
-  // compute right-hand side for mcc
-  for (Int i = 0; i < n_; ++i) {
-    // res5
-    if (model_.hasLb(i)) {
-      double prod = xlt[i] * zlt[i];
-      if (prod < sigma_ * mu * kGammaCorrector) {
-        // prod is small, we add something positive to res5
+          double temp = sigma_ * mu * kGammaCorrector - prod;
+          res5[i] += temp;
 
-        double temp = sigma_ * mu * kGammaCorrector - prod;
-        res5[i] += temp;
+        } else if (prod > sigma_ * mu / kGammaCorrector) {
+          // prod is large, we may subtract something large from res5.
+          // limit the amount to subtract to -sigma*mu/gamma
 
-      } else if (prod > sigma_ * mu / kGammaCorrector) {
-        // prod is large, we may subtract something large from res5.
-        // limit the amount to subtract to -sigma*mu/gamma
-
-        double temp = sigma_ * mu / kGammaCorrector - prod;
-        temp = std::max(temp, -sigma_ * mu / kGammaCorrector);
-        res5[i] += temp;
+          double temp = sigma_ * mu / kGammaCorrector - prod;
+          temp = std::max(temp, -sigma_ * mu / kGammaCorrector);
+          res5[i] += temp;
+        }
+      } else {
+        res5[i] = 0.0;
       }
-    } else {
-      res5[i] = 0.0;
     }
 
-    // res6
-    if (model_.hasUb(i)) {
-      double prod = xut[i] * zut[i];
-      if (prod < sigma_ * mu * kGammaCorrector) {
-        // prod is small, we add something positive to res6
+    // res6 (zero above for the columns without an upper bound)
+    model_.forUbRuns(begin, end, [&](Int s0, Int s1) {
+      for (Int i = s0; i < s1; ++i) {
+        const double xut = 1.0 * xu[i] + alpha_p * dxu[i];
+        const double zut = 1.0 * zu[i] + alpha_d * dzu[i];
+        double prod = xut * zut;
+        if (prod < sigma_ * mu * kGammaCorrector) {
+          // prod is small, we add something positive to res6
 
-        double temp = sigma_ * mu * kGammaCorrector - prod;
-        res6[i] += temp;
+          double temp = sigma_ * mu * kGammaCorrector - prod;
+          res6[i] += temp;
 
-      } else if (prod > sigma_ * mu / kGammaCorrector) {
-        // prod is large, we may subtract something large from res6.
-        // limit the amount to subtract to -sigma*mu/gamma
+        } else if (prod > sigma_ * mu / kGammaCorrector) {
+          // prod is large, we may subtract something large from res6.
+          // limit the amount to subtract to -sigma*mu/gamma
 
-        double temp = sigma_ * mu / kGammaCorrector - prod;
-        temp = std::max(temp, -sigma_ * mu / kGammaCorrector);
-        res6[i] += temp;
+          double temp = sigma_ * mu / kGammaCorrector - prod;
+          temp = std::max(temp, -sigma_ * mu / kGammaCorrector);
+          res6[i] += temp;
+        }
       }
-    } else {
-      res6[i] = 0.0;
-    }
-  }
+    });
+  });
 
   info_.times[kResidualsTime] += clock.stop();
 }
@@ -1511,11 +1679,22 @@ isFailure Solver::centralityCorrectors() {
   double alpha_p_old, alpha_d_old;
   stepsToBoundary(alpha_p_old, alpha_d_old, it_->delta);
 
+  // work space kept between calls, zero before each solve as when freshly
+  // allocated
+  NewtonDir& corrector = corrector_;
+  if (static_cast<Int>(corrector.x.size()) != n_ ||
+      static_cast<Int>(corrector.y.size()) != m_)
+    corrector = NewtonDir(m_, n_);
+
   Int cor;
   for (cor = 0; cor < info_.correctors; ++cor) {
-    residualsMcc();
+    // the first corrector starts from the direction whose steps were just
+    // computed
+    const double alpha_old[2] = {alpha_p_old, alpha_d_old};
+    residualsMcc(cor == 0 ? alpha_old : nullptr);
 
-    NewtonDir corrector(m_, n_);
+    // no clear needed: a successful solve overwrites every entry of
+    // corrector, and a failed one clears it before solving again
     if (solveNewtonSystem(corrector)) return true;
 
     double alpha_p, alpha_d;
@@ -1529,20 +1708,38 @@ isFailure Solver::centralityCorrectors() {
       break;
     }
 
-    if (alpha_p >= alpha_p_old + kMccIncreaseAlpha * kMccIncreaseMin) {
-      // accept primal corrector
-      vectorAdd(it_->delta.x, 1.0, corrector.x, wp);
-      vectorAdd(it_->delta.xl, 1.0, corrector.xl, wp);
-      vectorAdd(it_->delta.xu, 1.0, corrector.xu, wp);
-      alpha_p_old = alpha_p;
+    // accept the primal and / or dual corrector, elementwise with the same
+    // expression as vectorAdd(v, 1.0, cor, w)
+    const bool accept_p =
+        alpha_p >= alpha_p_old + kMccIncreaseAlpha * kMccIncreaseMin;
+    const bool accept_d =
+        alpha_d >= alpha_d_old + kMccIncreaseAlpha * kMccIncreaseMin;
+    NewtonDir& d = it_->delta;
+    const double one = 1.0;
+    it_->forBlocks(n_, [&](Int begin, Int end) {
+      if (accept_p) {
+        for (Int i = begin; i < end; ++i)
+          d.x[i] = one * d.x[i] + wp * corrector.x[i];
+        for (Int i = begin; i < end; ++i)
+          d.xl[i] = one * d.xl[i] + wp * corrector.xl[i];
+        for (Int i = begin; i < end; ++i)
+          d.xu[i] = one * d.xu[i] + wp * corrector.xu[i];
+      }
+      if (accept_d) {
+        for (Int i = begin; i < end; ++i)
+          d.zl[i] = one * d.zl[i] + wd * corrector.zl[i];
+        for (Int i = begin; i < end; ++i)
+          d.zu[i] = one * d.zu[i] + wd * corrector.zu[i];
+      }
+    });
+    if (accept_d) {
+      it_->forBlocks(m_, [&](Int begin, Int end) {
+        for (Int i = begin; i < end; ++i)
+          d.y[i] = one * d.y[i] + wd * corrector.y[i];
+      });
     }
-    if (alpha_d >= alpha_d_old + kMccIncreaseAlpha * kMccIncreaseMin) {
-      // accept dual corrector
-      vectorAdd(it_->delta.y, 1.0, corrector.y, wd);
-      vectorAdd(it_->delta.zl, 1.0, corrector.zl, wd);
-      vectorAdd(it_->delta.zu, 1.0, corrector.zu, wd);
-      alpha_d_old = alpha_d;
-    }
+    if (accept_p) alpha_p_old = alpha_p;
+    if (accept_d) alpha_d_old = alpha_d;
 
     if (alpha_p > 0.95 && alpha_d > 0.95) {
       // stepsizes are large enough, stop
@@ -1576,39 +1773,217 @@ void Solver::bestWeight(const NewtonDir& delta, const NewtonDir& corrector,
   // divide interval into 9 points
   const double step = (1.0 - w) / 8;
 
-  // for each weight, compute stepsizes and save best ones
+  // the weights, generated by the same loop as before the fusion
+  constexpr Int kMaxWeights = 16;
+  double weights[kMaxWeights];
+  Int num_w = 0;
   for (; w <= 1.0; w += step) {
-    double ap, ad;
-    stepsToBoundary(ap, ad, delta, &corrector, w);
+    if (num_w == kMaxWeights) break;
+    weights[num_w++] = w;
+    if (step == 0.0) break;
+  }
+
+  // steps to boundary for all weights, one pass per vector
+  double axl[kMaxWeights], axu[kMaxWeights], azl[kMaxWeights],
+      azu[kMaxWeights];
+  stepsToBoundaryWeights<true>(num_w, weights, it_->xl, delta.xl, corrector.xl,
+                               axl);
+  stepsToBoundaryWeights<false>(num_w, weights, it_->xu, delta.xu,
+                                corrector.xu, axu);
+  stepsToBoundaryWeights<true>(num_w, weights, it_->zl, delta.zl, corrector.zl,
+                               azl);
+  stepsToBoundaryWeights<false>(num_w, weights, it_->zu, delta.zu,
+                                corrector.zu, azu);
+
+  // for each weight, save best stepsizes
+  for (Int k = 0; k < num_w; ++k) {
+    double ap = std::min(axl[k], axu[k]);
+    ap = std::min(ap, 1.0);
+    double ad = std::min(azl[k], azu[k]);
+    ad = std::min(ad, 1.0);
     if (ap > alpha_p) {
       alpha_p = ap;
-      wp = w;
+      wp = weights[k];
     }
     if (ad > alpha_d) {
       alpha_d = ad;
-      wd = w;
+      wd = weights[k];
     }
+  }
 
-    if (step == 0.0) break;
+  // more weights than expected (only if step is tiny): the remaining ones one
+  // pass at a time
+  if (num_w == kMaxWeights) {
+    for (w = weights[kMaxWeights - 1] + step; w <= 1.0; w += step) {
+      double ap, ad;
+      stepsToBoundary(ap, ad, delta, &corrector, w);
+      if (ap > alpha_p) {
+        alpha_p = ap;
+        wp = w;
+      }
+      if (ad > alpha_d) {
+        alpha_d = ad;
+        wd = w;
+      }
+    }
+  }
+}
+
+template <bool lo>
+void Solver::stepsToBoundaryWeights(Int num_w, const double* w,
+                                    const std::vector<double>& x,
+                                    const std::vector<double>& dx,
+                                    const std::vector<double>& cor,
+                                    double* alpha) const {
+  // Same as stepToBoundary(x, dx, &cor, w[k], lo) for k = 0..num_w-1, in one
+  // pass over the vectors: each alpha[k] goes through the same updates in the
+  // same order, with the same expressions, so the results are identical.
+  const double damp = 1.0 - 1e3 * std::numeric_limits<double>::epsilon();
+  for (Int k = 0; k < num_w; ++k) alpha[k] = 1.0;
+
+  // Most entries cannot block for any weight; they are skipped after one test.
+  // The weights are non-decreasing and rounding is monotone, so
+  // s_k = dxi + fl(ci * w[k]) is smallest at the first weight (ci >= 0) or at
+  // the last one (ci < 0). While every alpha[k] is in [0, 1], xi >= 0 and
+  // fl(xi + s_min) >= 0 imply xi + alpha[k] * s_k >= 0 for every k, with or
+  // without a fused multiply-add, so the test below is false for all k. NaNs
+  // fail the comparisons and take the full path.
+  const double w_first = w[0];
+  const double w_last = w[num_w - 1];
+
+  // the serial loop over [begin, end) from the given alphas and in_range;
+  // with kept, also record the entries that update an alpha or whose test is
+  // not monotone in alpha (x < 0 or not finite, or a step not finite), with
+  // the alphas after each
+  auto range = [&](Int begin, Int end, double* a, bool& in_range,
+                   std::vector<Int>* kept, std::vector<double>* kept_a) {
+    auto entries = [&](Int s0, Int s1) {
+      for (Int i = s0; i < s1; ++i) {
+        if (lo && !model_.hasLb(i)) continue;
+        const double xi = x[i];
+        const double dxi = dx[i];
+        const double ci = cor[i];
+        const double c_min = ci * (ci >= 0.0 ? w_first : w_last);
+        const double s_min = dxi + c_min;
+        const double t = xi + s_min;
+        if (in_range && xi >= 0.0 && t >= 0.0) continue;
+        bool keep = !(xi >= 0.0) || !std::isfinite(xi);
+        for (Int k = 0; k < num_w; ++k) {
+          double c = ci * w[k];
+          if (xi + a[k] * (dxi + c) < 0.0) {
+            a[k] = -(xi * damp) / (dxi + c);
+            keep = true;
+            if (!(a[k] >= 0.0 && a[k] <= 1.0)) in_range = false;
+          } else if (!std::isfinite(dxi + c)) {
+            keep = true;
+          }
+        }
+        if (kept && keep) {
+          kept->push_back(i);
+          kept_a->insert(kept_a->end(), a, a + num_w);
+        }
+      }
+    };
+    if (lo)
+      entries(begin, end);
+    else
+      model_.forUbRuns(begin, end, entries);
+  };
+
+  if (!it_->parallelLarge()) {
+    bool in_range = true;
+    range(0, n_, alpha, in_range, nullptr, nullptr);
+    return;
+  }
+
+  // Two phases, bitwise identical to the serial loop (as in stepToBoundary).
+  // Phase 1 (parallel): each block runs the serial loop over its entries
+  // from alpha = 1 and keeps the entries that may update an alpha. Phase 2
+  // (serial): replay the kept entries in index order with the serial loop
+  // body. A finite entry with x >= 0 and a finite step that did not update
+  // the local alpha la[k] does not update a global alpha g[k] in [0, la[k]]
+  // either, and the skip test above holds for any alphas in [0, 1]. So as
+  // long as every g[k] stays in [0, la[k]] at every kept entry (and in
+  // [0, 1] at every block start), the result is that of the serial loop;
+  // otherwise, fall back to the serial loop.
+  const Int blocks = (n_ + kParallelRefineBlock - 1) / kParallelRefineBlock;
+  if ((Int)weights_kept_.size() < blocks) {
+    weights_kept_.resize(blocks);
+    weights_kept_alpha_.resize(blocks);
+  }
+  std::vector<char> block_ok(blocks, 1);
+  highs::parallel::for_each(
+      0, blocks,
+      [&](Int start, Int stop) {
+        for (Int b = start; b < stop; ++b) {
+          weights_kept_[b].clear();
+          weights_kept_alpha_[b].clear();
+          const Int begin = b * kParallelRefineBlock;
+          const Int end = std::min(n_, begin + kParallelRefineBlock);
+          double la[16];
+          for (Int k = 0; k < num_w; ++k) la[k] = 1.0;
+          bool in_range = true;
+          range(begin, end, la, in_range, &weights_kept_[b],
+                &weights_kept_alpha_[b]);
+          block_ok[b] = in_range;
+        }
+      },
+      1);
+
+  bool ok = true;
+  for (Int b = 0; b < blocks && ok; ++b) {
+    if (!block_ok[b]) {
+      ok = false;
+      break;
+    }
+    for (Int k = 0; k < num_w; ++k)
+      if (!(alpha[k] >= 0.0 && alpha[k] <= 1.0)) ok = false;
+    const std::vector<Int>& kept = weights_kept_[b];
+    const double* kept_a = weights_kept_alpha_[b].data();
+    for (size_t e = 0; e < kept.size() && ok; ++e) {
+      const Int i = kept[e];
+      const double xi = x[i];
+      const double dxi = dx[i];
+      const double ci = cor[i];
+      for (Int k = 0; k < num_w; ++k) {
+        double c = ci * w[k];
+        if (xi + alpha[k] * (dxi + c) < 0.0)
+          alpha[k] = -(xi * damp) / (dxi + c);
+        if (!(alpha[k] >= 0.0 && alpha[k] <= kept_a[e * num_w + k]))
+          ok = false;
+      }
+    }
+  }
+  if (!ok) {
+    for (Int k = 0; k < num_w; ++k) alpha[k] = 1.0;
+    bool in_range = true;
+    range(0, n_, alpha, in_range, nullptr, nullptr);
   }
 }
 
 shouldTerminate Solver::checkIterate() {
   bool terminate = false;
 
-  if (it_->isNan()) {
+  // one branch-free pass per vector in the usual case of a finite iterate;
+  // makeStepAndIndicators records both tests for the iterate it made
+  const bool cached = it_->step_checks_valid;
+  it_->step_checks_valid = false;
+  const bool finite = cached ? it_->step_finite : it_->isFinite();
+
+  if (!finite && it_->isNan()) {
     logger_.printInfo("\nIterate is nan\n");
     info_.error = kErrorNan;
     terminate = true;
-  } else if (it_->isInf()) {
+  } else if (!finite && it_->isInf()) {
     logger_.printInfo("\nIterate is inf\n");
     info_.error = kErrorNan;
     terminate = true;
-  } else if (it_->isResNan() || it_->isResInf()) {
+  } else if (!std::isfinite(it_->pinf) || !std::isfinite(it_->dinf) ||
+             !std::isfinite(it_->pdgap) || !std::isfinite(it_->mu)) {
     logger_.printInfo("\nResiduals are nan or inf\n");
     info_.error = kErrorNan;
     terminate = true;
-  } else {
+  } else if (cached ? it_->step_negative : it_->hasNegativeComponent()) {
     for (Int i = 0; i < n_; ++i) {
       if ((model_.hasLb(i) && it_->xl[i] < 0) ||
           (model_.hasLb(i) && it_->zl[i] < 0) ||
@@ -2319,6 +2694,12 @@ void Solver::restartFresh() {
   postponed_ = false;
   obj_hist_.clear();
   absorbed_work_.clear();
+  refine_correction_ = NewtonDir{0, 0};
+  refine_temp_ = NewtonDir{0, 0};
+  corrector_ = NewtonDir{0, 0};
+  res7_.clear();
+  res8_.clear();
+  res8_temp_.clear();
   guard_cols_.clear();
   guard_mark_.clear();
   guard_scaling_.clear();
@@ -2326,6 +2707,7 @@ void Solver::restartFresh() {
   status_phase2 = kStatusNotSet;
 
   it_.reset(new Iterate(model_, info_, regul_));
+  it_->diagnostics = logger_.debug(1);
 
   kkt_->S = Symbolic{};
   if (!on_AS) kkt_->freeASmemory();

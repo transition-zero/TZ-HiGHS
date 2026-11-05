@@ -36,6 +36,9 @@ bool isNanVector(const std::vector<double>& x);
 
 bool isInfVector(const std::vector<double>& x);
 
+// true if no component is nan or infinite (one pass, no early exit)
+bool isFiniteVector(const std::vector<double>& x);
+
 }  // namespace hipo
 
 #endif

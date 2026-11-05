@@ -11,8 +11,15 @@ namespace hipo {
 void Solver::refine(NewtonDir& delta, double tol, Int max_iter) {
   Clock clock;
 
-  NewtonDir correction(m_, n_);
-  NewtonDir temp(m_, n_);
+  // work space kept between calls: correction is cleared before each use,
+  // temp is overwritten
+  NewtonDir& correction = refine_correction_;
+  NewtonDir& temp = refine_temp_;
+  if (static_cast<Int>(temp.x.size()) != n_ ||
+      static_cast<Int>(temp.y.size()) != m_) {
+    correction = NewtonDir(m_, n_);
+    temp = NewtonDir(m_, n_);
+  }
 
   // Parallel residuals/omega only pay off when a factorisation is much more
   // expensive than a pass over A (otherwise iterations are short and the idle
@@ -21,17 +28,25 @@ void Solver::refine(NewtonDir& delta, double tol, Int max_iter) {
       LS_->flops() >= kParallelRefineMinFlopsPerNnz * model_.A().numNz();
 
   // columns with finite bounds, for the bound blocks of computeOmega
-  it_->lb_cols.clear();
-  it_->ub_cols.clear();
-  for (Int j = 0; j < n_; ++j) {
-    if (model_.hasLb(j)) it_->lb_cols.push_back(j);
-    if (model_.hasUb(j)) it_->ub_cols.push_back(j);
+  if (!it_->bound_cols_valid) {
+    it_->lb_cols.clear();
+    it_->ub_cols.clear();
+    for (Int j = 0; j < n_; ++j) {
+      if (model_.hasLb(j)) it_->lb_cols.push_back(j);
+      if (model_.hasUb(j)) it_->ub_cols.push_back(j);
+    }
+    it_->bound_cols_valid = true;
   }
 
   // compute the residuals of the linear system in it_->ires
   clock.start();
   it_->residuals6x6(delta);
   info_.times[kRefinementResTime] += clock.stop();
+
+  // finiteness of delta from the pass of residuals6x6 (when it computed it),
+  // for solveNewtonSystem
+  const bool stats = it_->dir_stats_valid;
+  refine_dir_finite_ = stats ? (it_->dir_finite ? 1 : 0) : -1;
 
   clock.start();
   double omega = computeOmega(delta);
@@ -42,15 +57,32 @@ void Solver::refine(NewtonDir& delta, double tol, Int max_iter) {
   for (Int iter = 0; iter < max_iter; ++iter) {
     if (omega < tol) break;
 
-    correction.clear();
+    // solve6x6 overwrites every entry of correction when it succeeds and
+    // none when it fails; then correction is zero, as when it was cleared
+    // before the solve
     solve6x6(correction, it_->ires);
+    if (info_.error) correction.clear();
 
-    temp = delta;
-    temp.add(correction);
+    // temp = delta + correction (same values as copy and add), elementwise
+    it_->forBlocks(n_, [&](Int begin, Int end) {
+      for (Int i = begin; i < end; ++i) {
+        temp.x[i] = delta.x[i] + correction.x[i];
+        temp.xl[i] = delta.xl[i] + correction.xl[i];
+        temp.xu[i] = delta.xu[i] + correction.xu[i];
+        temp.zl[i] = delta.zl[i] + correction.zl[i];
+        temp.zu[i] = delta.zu[i] + correction.zu[i];
+      }
+    });
+    it_->forBlocks(m_, [&](Int begin, Int end) {
+      for (Int i = begin; i < end; ++i)
+        temp.y[i] = delta.y[i] + correction.y[i];
+    });
 
     clock.start();
     it_->residuals6x6(temp);
     info_.times[kRefinementResTime] += clock.stop();
+    const int temp_finite =
+        it_->dir_stats_valid ? (it_->dir_finite ? 1 : 0) : -1;
 
     old_omega = omega;
 
@@ -61,7 +93,9 @@ void Solver::refine(NewtonDir& delta, double tol, Int max_iter) {
     info_.times[kRefinementOmegaTime] += clock.stop();
 
     if (omega < old_omega) {
-      delta = temp;
+      // delta = temp; temp is overwritten before its next use
+      delta.swap(temp);
+      refine_dir_finite_ = temp_finite;
     } else {
       omega = old_omega;
       break;
@@ -99,7 +133,8 @@ double Solver::computeOmega(const NewtonDir& delta, double stop_at) const {
 
   // |A| * |dx| and |A^T| * |dy| are computed by residuals6x6 in its pass over
   // A. If it was not called just before on this direction, compute them here.
-  if (it_->abs_prod_dir != &delta) {
+  const bool from_residuals = it_->abs_prod_dir == &delta;
+  if (!from_residuals) {
     it_->abs_prod_A.assign(m_, 0.0);
     it_->abs_prod_At.assign(n_, 0.0);
     for (Int col = 0; col < n_; ++col) {
@@ -118,12 +153,17 @@ double Solver::computeOmega(const NewtonDir& delta, double stop_at) const {
   const std::vector<double>& abs_prod_At = it_->abs_prod_At;
 
   double inf_norm_delta{};
-  inf_norm_delta = std::max(inf_norm_delta, infNorm(delta.x));
-  inf_norm_delta = std::max(inf_norm_delta, infNorm(delta.xl));
-  inf_norm_delta = std::max(inf_norm_delta, infNorm(delta.xu));
-  inf_norm_delta = std::max(inf_norm_delta, infNorm(delta.y));
-  inf_norm_delta = std::max(inf_norm_delta, infNorm(delta.zl));
-  inf_norm_delta = std::max(inf_norm_delta, infNorm(delta.zu));
+  if (from_residuals && it_->dir_stats_valid) {
+    // computed by residuals6x6 in its pass over delta
+    inf_norm_delta = it_->dir_norm;
+  } else {
+    inf_norm_delta = std::max(inf_norm_delta, infNorm(delta.x));
+    inf_norm_delta = std::max(inf_norm_delta, infNorm(delta.xl));
+    inf_norm_delta = std::max(inf_norm_delta, infNorm(delta.xu));
+    inf_norm_delta = std::max(inf_norm_delta, infNorm(delta.y));
+    inf_norm_delta = std::max(inf_norm_delta, infNorm(delta.zl));
+    inf_norm_delta = std::max(inf_norm_delta, infNorm(delta.zu));
+  }
 
   // rhs is in it_->res
   // residual of linear system is in it_->ires

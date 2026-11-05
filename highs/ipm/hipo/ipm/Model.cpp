@@ -42,9 +42,26 @@ Int Model::init(const HighsLp& lp, const HighsHessian& Q,
 
   if (checkData()) return kErrorModel;
 
+  buildUbRuns();
+
   ready_ = true;
 
   return 0;
+}
+
+void Model::buildUbRuns() {
+  ub_run_begin_.clear();
+  ub_run_end_.clear();
+  Int j = 0;
+  while (j < n_) {
+    if (!hasUb(j)) {
+      ++j;
+      continue;
+    }
+    ub_run_begin_.push_back(j);
+    while (j < n_ && hasUb(j)) ++j;
+    ub_run_end_.push_back(j);
+  }
 }
 
 void Model::nzBounds() {
@@ -641,10 +658,12 @@ void Model::printDense() const {
   printf("offset %6.2f\n", offset_);
 }
 
-void Model::adjustFreeVars(std::vector<double>& x, std::vector<double>& xl,
-                           std::vector<double>& xu, const Logger& logger) {
+Int Model::adjustFreeVars(std::vector<double>& x, std::vector<double>& xl,
+                          std::vector<double>& xu, const Logger& logger) {
+  Int num_adjusted = 0;
   for (Int i : free_variables_) {
     if (x[i] < lower_[i] * kFreeVarsCloseRatio) {
+      ++num_adjusted;
       // getting close to lower bound
       const double new_lower = x[i] / kFreeVarsCloseRatio;
       logger.printDetailed(
@@ -654,6 +673,7 @@ void Model::adjustFreeVars(std::vector<double>& x, std::vector<double>& xl,
       xl[i] = x[i] - lower_[i];
     }
     if (x[i] > upper_[i] * kFreeVarsCloseRatio) {
+      ++num_adjusted;
       // getting close to upper bound
       const double new_upper = x[i] / kFreeVarsCloseRatio;
       logger.printDetailed(
@@ -663,6 +683,7 @@ void Model::adjustFreeVars(std::vector<double>& x, std::vector<double>& xl,
       xu[i] = upper_[i] - x[i];
     }
   }
+  return num_adjusted;
 }
 
 void Model::saveBounds() {

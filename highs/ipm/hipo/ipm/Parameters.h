@@ -179,6 +179,10 @@ const Int kParallelRefineBlock = 16384;
 const Int kParallelRefineMinNnz = 200000;
 // ... and the flops of a factorisation per nonzero of A (small models: <= 200)
 const double kParallelRefineMinFlopsPerNnz = 500;
+// ... and, for the normal equations products with A (makeStepAndIndicators,
+// residual8), the nonzeros of A: below this one product takes about a
+// millisecond or less and the spawned tasks mostly spin
+const Int kParallelNEMinNnz = 1000000;
 // static regularisation of the augmented system with FactorHighs
 const double kRegAugmentedFactorHighsPrimal = 1e-9;  // x block
 const double kRegAugmentedFactorHighsDual = 1e-8;    // y block

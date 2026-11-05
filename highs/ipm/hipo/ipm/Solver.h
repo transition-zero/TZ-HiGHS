@@ -43,6 +43,8 @@ class Solver {
   // rows whose residual the y-block regularisation absorbs were found
   bool absorbed_rows_found_ = false;
   std::vector<double> absorbed_work_;
+  // last checkAbsorbedRows saw a large residual (speed only)
+  bool absorbed_large_residual_ = true;
   double sigma_{};
   Regularisation regul_{};
   Info info_;
@@ -96,6 +98,19 @@ class Solver {
   std::vector<Int> guard_cols_;
   std::vector<char> guard_mark_;
   std::vector<double> guard_scaling_;
+
+  // work space of refine, kept between calls to avoid reallocating it
+  NewtonDir refine_correction_{0, 0};
+  NewtonDir refine_temp_{0, 0};
+  // whether every entry of the direction returned by the last refine is
+  // finite, as found by residuals6x6 (1 yes, 0 no, -1 not known)
+  int refine_dir_finite_ = -1;
+  // work space of centralityCorrectors
+  NewtonDir corrector_{0, 0};
+  // rhs of the 2x2 system, kept between solves
+  std::vector<double> res7_;
+  // rhs of the normal equations and its work space, kept between solves
+  std::vector<double> res8_, res8_temp_;
 
   // Status of ipm iterations up to pd feas solution found (potentially using
   // ipx to refine, in which case the ipx status_ipm is converted to hipo
@@ -267,6 +282,22 @@ class Solver {
                         const std::vector<double>* cor, double weight, bool lo,
                         Int* block = nullptr) const;
 
+  // the serial running-alpha loop of stepToBoundary over [begin, end), from
+  // alpha and bl
+  void stepToBoundaryRange(const std::vector<double>& x,
+                           const std::vector<double>& dx,
+                           const std::vector<double>* cor, double weight,
+                           bool lo, Int begin, Int end, double& alpha,
+                           Int& bl) const;
+
+  // per block of kParallelRefineBlock entries: the entries kept by
+  // stepToBoundary's block-local filter, with the block-local alpha after each
+  mutable std::vector<std::vector<std::pair<Int, double>>> step_kept_;
+  // the same for stepsToBoundaryWeights: per block, the kept entries and the
+  // block-local alphas (one per weight) after each
+  mutable std::vector<std::vector<Int>> weights_kept_;
+  mutable std::vector<std::vector<double>> weights_kept_alpha_;
+
   // primal and dual steps to boundary
   void stepsToBoundary(double& alpha_primal, double& alpha_dual,
                        const NewtonDir& delta, const NewtonDir* cor = nullptr,
@@ -320,7 +351,7 @@ class Solver {
   // Compute the residuals for the computation of multiple centrality
   // correctors.
   // ===================================================================================
-  void residualsMcc();
+  void residualsMcc(const double* alpha_known = nullptr);
 
   // ===================================================================================
   // Iteratively compute correctors, until they improve the stepsizes.
@@ -339,6 +370,15 @@ class Solver {
   void bestWeight(const NewtonDir& delta, const NewtonDir& corrector,
                   double& wp, double& wd, double& alpha_p,
                   double& alpha_d) const;
+
+  // steps to boundary of x + alpha * (dx + w[k] * cor) for num_w weights, in
+  // one pass over the vectors (lo as in stepToBoundary)
+  template <bool lo>
+  void stepsToBoundaryWeights(Int num_w, const double* w,
+                              const std::vector<double>& x,
+                              const std::vector<double>& dx,
+                              const std::vector<double>& cor,
+                              double* alpha) const;
 
   // ===================================================================================
   // If the current iterate is nan or inf, abort the iterations.
@@ -422,7 +462,7 @@ class Solver {
   bool noProgressAfterRetry() const;
   bool noProgressLongSteps() const;
   bool frozenNearOptimal() const;
-  void checkAbsorbedRows();
+  void checkAbsorbedRows(bool diag_cached = false);
   isSuccess switchToMultifrontal();
 
   void chooseAllowedParallelism(const HighsOptions& highs_options);

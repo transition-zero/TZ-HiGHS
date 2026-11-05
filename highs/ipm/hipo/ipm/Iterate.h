@@ -7,7 +7,9 @@
 #include "IpmData.h"
 #include "LinearSolver.h"
 #include "Model.h"
+#include "Parameters.h"
 #include "ipm/hipo/auxiliary/IntConfig.h"
+#include "parallel/HighsParallel.h"
 
 namespace hipo {
 
@@ -23,6 +25,9 @@ struct NewtonDir {
   NewtonDir(Int m, Int n);
   void clear();
   void add(const NewtonDir& d);
+  // *this = a + b (same values as *this = a; add(b)); sizes must match
+  void setSum(const NewtonDir& a, const NewtonDir& b);
+  void swap(NewtonDir& d);
 };
 
 struct Residuals {
@@ -50,10 +55,24 @@ struct Iterate {
   // direction: |A|*|dx| and |A^T|*|dy|.
   std::vector<double> abs_prod_A, abs_prod_At;
   const NewtonDir* abs_prod_dir = nullptr;
+  // Also by-products of residuals6x6 (parallel path, LP only; dir_stats_valid
+  // says whether they were computed by the last call): the infinity norms of
+  // the direction, of ires and of res (the same values as the maxima of
+  // infNorm over the blocks of each, as infNorm skips NaNs), and whether
+  // every entry of the direction is finite.
+  bool dir_stats_valid = false;
+  bool dir_finite = true;
+  double dir_norm = 0.0, ires_norm = 0.0, res_norm = 0.0;
+  // per block of residuals6x6Parallel: dir, ires, res norms and finiteness
+  std::vector<double> blk_norms_;
+  std::vector<char> blk_finite_;
 
-  // Columns with a finite lower/upper bound, in increasing order, refreshed by
-  // Solver::refine for Solver::computeOmega
+  // Columns with a finite lower/upper bound, in increasing order, built by the
+  // first Solver::refine for Solver::computeOmega. Which bounds are finite does
+  // not change during the iterations (Model::adjustFreeVars and resetBounds
+  // move finite bounds of free columns to other finite values).
   std::vector<Int> lb_cols, ub_cols;
+  bool bound_cols_valid = false;
 
   // Row-wise copy of A, for the parallel residuals (rows in fixed blocks)
   std::vector<HighsInt> At_start_, At_index_;
@@ -96,6 +115,55 @@ struct Iterate {
   bool isResInf() const;
   bool isDirNan(const NewtonDir& d) const;
   bool isDirInf(const NewtonDir& d) const;
+  // false iff isDirNan(d) || isDirInf(d), in one pass per vector
+  bool isDirFinite(const NewtonDir& d) const;
+  // no nan or inf in the iterate
+  bool isFinite() const;
+  // a component of xl, xu, zl, zu with a finite bound is negative
+  bool hasNegativeComponent() const;
+
+  // ===================================================================================
+  // makeStep, residual1234, computeMu and indicators in one pass over the
+  // columns (LP only; QP calls the separate functions). Same expressions,
+  // same summation order: bitwise identical results. It also records
+  // isFinite() and hasNegativeComponent() of the new iterate, which the next
+  // checkIterate takes once instead of two more passes (step_checks_valid).
+  // ===================================================================================
+  void makeStepAndIndicators(double alpha_primal, double alpha_dual);
+  // The same with parallelLarge(): the elementwise and order-free work over
+  // fixed row / column blocks in parallel, the ordered sums (b'y, mu, c'x,
+  // dual objective) in one serial pass in index order, alongside A * x.
+  void makeStepAndIndicatorsParallel(double alpha_primal, double alpha_dual);
+  bool step_checks_valid = false;
+  bool step_finite = true;
+  bool step_negative = false;
+
+  // By-products of makeStepAndIndicators for the next prepareIter, valid for
+  // the iterate it made only (invalidateStepCache on any other change):
+  // - scaling_next: computeScaling() of the new iterate, when computeScaling
+  //   would run serially (computed in the column loop, same expressions);
+  // - step_dx_x_max / step_dy_y_max: the largest finite |dx_i / x_i| and
+  //   |dy_i / y_i| of stagnation();
+  // - absorbed_diag: diagonal of A Theta A^T of Solver::checkAbsorbedRows, if
+  //   absorbed_armed (set by the solver), from the same pass over A as res4.
+  std::vector<double> scaling_next;
+  bool scaling_next_valid = false;
+  double step_dx_x_max = 0.0, step_dy_y_max = 0.0;
+  bool step_ratios_valid = false;
+  bool absorbed_armed = false;
+  std::vector<double> absorbed_diag;
+  bool absorbed_diag_valid = false;
+  void invalidateStepCache() {
+    scaling_next_valid = false;
+    step_ratios_valid = false;
+    absorbed_diag_valid = false;
+  }
+  // computeScaling() from scaling_next (when valid)
+  void useScalingNext();
+
+  // min / max theta and the complementarity products are only read by the
+  // debug log; skip their passes when it is off.
+  bool diagnostics = true;
 
   // ===================================================================================
   // Compute:
@@ -112,6 +180,10 @@ struct Iterate {
   // bound is finite.
   // ===================================================================================
   void computeScaling();
+  // min / max theta of the trace and debug log (diagnostics only)
+  void scalingDiagnostics();
+  // whether computeScaling runs over a single block (serially)
+  bool scalingSerial() const;
 
   // ===================================================================================
   // Compute convergence indicators
@@ -162,14 +234,26 @@ struct Iterate {
   // (the computation of res7 takes into account only the components for which
   // the correspoding upper/lower bounds are finite)
   // ===================================================================================
-  std::vector<double> residual7(const Residuals& r) const;
+  void residual7(const Residuals& r, std::vector<double>& res7) const;
 
   // ===================================================================================
   // Compute:
   //  res8 = res1 + A * Theta * res7
   // ===================================================================================
-  std::vector<double> residual8(const Residuals& r,
-                                const std::vector<double>& res7) const;
+  // res8 and temp are work space of the caller (temp = Theta * res7)
+  void residual8(const Residuals& r, const std::vector<double>& res7,
+                 std::vector<double>& res8, std::vector<double>& temp);
+
+  // Build At_start_, At_index_, At_value_ if not built yet
+  void buildRowCopy();
+
+  // y = y0 + alpha * A * v, row by row over fixed blocks of rows in parallel.
+  // Same values as y = y0; A.alphaProductPlusY(alpha, v, y): the rows of the
+  // row-wise copy hold their entries in increasing column order, the order in
+  // which the column-wise product adds them.
+  void productRowsParallel(double alpha, const std::vector<double>& v,
+                           const std::vector<double>& y0,
+                           std::vector<double>& y);
 
   // ===================================================================================
   // Construct a complementary point (x,y,z), such that for each j, either xj is
@@ -192,7 +276,45 @@ struct Iterate {
   // parallel. Results are bitwise identical to the serial code.
   bool parallelRefine() const;
   bool refine_factor_heavy = false;
+
+  // Whether the products with A of makeStepAndIndicators and residual8 run
+  // over fixed row/column blocks in parallel: only on the normal equations
+  // path (set by Solver::solve2x2), with parallelRefine() and a large A, where
+  // one product costs milliseconds. Results are bitwise identical to the
+  // serial code.
+  bool parallelNE() const;
+  bool normal_eq = false;
+
+  // Whether the per-iteration tails over n and m (makeStepAndIndicators'
+  // column and row passes and both products with A, the step to boundary)
+  // run over fixed blocks in parallel on either path: parallelRefine(), a
+  // large A (nnz >= kParallelNEMinNnz) and n, m spanning at least two
+  // blocks. Results are bitwise identical to the serial code.
+  bool parallelLarge() const;
   void residuals6x6Parallel(const NewtonDir& d);
+
+  // Run f(begin, end) over [0, len): in fixed blocks of kParallelRefineBlock
+  // entries in parallel when parallelRefine() holds and len spans at least
+  // two blocks, otherwise once over the whole range. Only for elementwise
+  // loops (entry i depends on entry i only): results are then bitwise
+  // identical to the serial loop for any number of threads.
+  template <typename F>
+  void forBlocks(Int len, const F& f) const {
+    if (len < 2 * kParallelRefineBlock || !parallelRefine()) {
+      f(0, len);
+      return;
+    }
+    const Int blocks = (len + kParallelRefineBlock - 1) / kParallelRefineBlock;
+    highs::parallel::for_each(
+        0, blocks,
+        [&](Int start, Int end) {
+          for (Int block = start; block < end; ++block) {
+            const Int begin = block * kParallelRefineBlock;
+            f(begin, std::min(len, begin + kParallelRefineBlock));
+          }
+        },
+        1);
+  }
 
   void makeStep(double alpha_primal, double alpha_dual);
 

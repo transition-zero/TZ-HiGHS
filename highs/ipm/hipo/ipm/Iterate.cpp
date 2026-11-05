@@ -1,6 +1,7 @@
 #include "Iterate.h"
 
 #include <cmath>
+#include <functional>
 
 #include "Parameters.h"
 #include "ipm/IpxWrapper.h"
@@ -31,6 +32,30 @@ void NewtonDir::add(const NewtonDir& d) {
   vectorAdd(zu, 1.0, d.zu, 1.0);
 }
 
+static void sumInto(std::vector<double>& v, const std::vector<double>& a,
+                    const std::vector<double>& b) {
+  const Int size = static_cast<Int>(v.size());
+  for (Int i = 0; i < size; ++i) v[i] = a[i] + b[i];
+}
+
+void NewtonDir::setSum(const NewtonDir& a, const NewtonDir& b) {
+  sumInto(x, a.x, b.x);
+  sumInto(y, a.y, b.y);
+  sumInto(xl, a.xl, b.xl);
+  sumInto(xu, a.xu, b.xu);
+  sumInto(zl, a.zl, b.zl);
+  sumInto(zu, a.zu, b.zu);
+}
+
+void NewtonDir::swap(NewtonDir& d) {
+  x.swap(d.x);
+  y.swap(d.y);
+  xl.swap(d.xl);
+  xu.swap(d.xu);
+  zl.swap(d.zl);
+  zu.swap(d.zu);
+}
+
 Iterate::Iterate(Model& model_input, Info& info_input, Regularisation& r)
     : model{model_input},
       info{info_input},
@@ -50,6 +75,22 @@ bool Iterate::isInf() const {
   return (isInfVector(x) || isInfVector(xl) || isInfVector(xu) ||
           isInfVector(y) || isInfVector(zl) || isInfVector(zu));
 }
+bool Iterate::isFinite() const {
+  return (isFiniteVector(x) && isFiniteVector(xl) && isFiniteVector(xu) &&
+          isFiniteVector(y) && isFiniteVector(zl) && isFiniteVector(zu));
+}
+bool Iterate::hasNegativeComponent() const {
+  // same test as Solver::checkIterate, without branches
+  const Int n = model.n();
+  bool negative = false;
+  for (Int i = 0; i < n; ++i) {
+    const bool lb = model.hasLb(i);
+    const bool ub = model.hasUb(i);
+    negative |= (lb & ((xl[i] < 0) | (zl[i] < 0))) |
+                (ub & ((xu[i] < 0) | (zu[i] < 0)));
+  }
+  return negative;
+}
 bool Iterate::isResNan() const {
   return (isNanVector(res.r1) || isNanVector(res.r2) || isNanVector(res.r3) ||
           isNanVector(res.r4) || isNanVector(res.r5) || isNanVector(res.r6));
@@ -66,20 +107,27 @@ bool Iterate::isDirInf(const NewtonDir& d) const {
   return (isInfVector(d.x) || isInfVector(d.xl) || isInfVector(d.xu) ||
           isInfVector(d.y) || isInfVector(d.zl) || isInfVector(d.zu));
 }
+bool Iterate::isDirFinite(const NewtonDir& d) const {
+  return (isFiniteVector(d.x) && isFiniteVector(d.xl) &&
+          isFiniteVector(d.xu) && isFiniteVector(d.y) &&
+          isFiniteVector(d.zl) && isFiniteVector(d.zu));
+}
 
 void Iterate::computeMu() {
   mu = 0.0;
   Int number_finite_bounds{};
-  for (Int i = 0; i < model.n(); ++i) {
-    if (model.hasLb(i)) {
-      mu += xl[i] * zl[i];
-      ++number_finite_bounds;
+  model.forUbSegments(0, model.n(), [&](Int s0, Int s1, bool has_ub) {
+    for (Int i = s0; i < s1; ++i) {
+      if (model.hasLb(i)) {
+        mu += xl[i] * zl[i];
+        ++number_finite_bounds;
+      }
+      if (has_ub) {
+        mu += xu[i] * zu[i];
+        ++number_finite_bounds;
+      }
     }
-    if (model.hasUb(i)) {
-      mu += xu[i] * zu[i];
-      ++number_finite_bounds;
-    }
-  }
+  });
   mu /= number_finite_bounds;
 
   if (best_mu > 0.0)
@@ -88,25 +136,48 @@ void Iterate::computeMu() {
     best_mu = mu;
 }
 void Iterate::computeScaling() {
-  scaling.assign(model.n(), 0.0);
+  scaling.resize(model.n());
 
-  for (Int i = 0; i < model.n(); ++i) {
-    if (model.hasLb(i)) scaling[i] += zl[i] / xl[i];
-    if (model.hasUb(i)) scaling[i] += zu[i] / xu[i];
+  forBlocks(model.n(), [&](Int begin, Int end) {
+    model.forUbSegments(begin, end, [&](Int s0, Int s1, bool has_ub) {
+      for (Int i = s0; i < s1; ++i) {
+        double s = 0.0;
+        if (model.hasLb(i)) s += zl[i] / xl[i];
+        if (has_ub) s += zu[i] / xu[i];
 
-    // slow down the growth of theta
-    if (scaling[i] < 1e-12) scaling[i] = sqrt(1e-12 * scaling[i]);
-  }
+        // slow down the growth of theta
+        if (s < 1e-12) s = sqrt(1e-12 * s);
+        scaling[i] = s;
+      }
+    });
+  });
 
-  // compute extremes of theta
-  data.back().min_theta = kHighsInf;
-  data.back().max_theta = 0.0;
+  scalingDiagnostics();
+}
+bool Iterate::scalingSerial() const {
+  return model.n() < 2 * kParallelRefineBlock || !parallelRefine();
+}
+void Iterate::useScalingNext() {
+  scaling.swap(scaling_next);
+  scaling_next_valid = false;
+  scalingDiagnostics();
+}
+void Iterate::scalingDiagnostics() {
+  if (!diagnostics) return;
+
+  // compute extremes of theta = 1 / scaling over the nonzero entries. The
+  // entries are positive, +inf or NaN (a sum of quotients of positive values,
+  // checked by checkIterate), and 1 / d is decreasing and correctly rounded,
+  // so min theta = 1 / max d and max theta = 1 / min d, without a division
+  // per entry. NaNs are skipped as by std::min / std::max.
+  double max_d = 0.0;
+  double min_d = kHighsInf;
   for (double d : scaling) {
-    if (d != 0.0) {
-      data.back().min_theta = std::min(data.back().min_theta, 1.0 / d);
-      data.back().max_theta = std::max(data.back().max_theta, 1.0 / d);
-    }
+    if (d > max_d) max_d = d;
+    if (d < min_d && d != 0.0) min_d = d;
   }
+  data.back().min_theta = 1.0 / max_d;
+  data.back().max_theta = 1.0 / min_d;
 }
 void Iterate::products() {
   double& min_prod = data.back().min_prod;
@@ -143,7 +214,7 @@ void Iterate::indicators() {
   primalInfeasUnscaled();
   dualInfeasUnscaled();
   pdGap();
-  products();
+  if (diagnostics) products();
 }
 
 void Iterate::primalObj() {
@@ -227,20 +298,22 @@ void Iterate::residual1234() {
   }
 
   // res3
-  for (Int i = 0; i < model.n(); ++i) {
-    if (model.hasUb(i))
-      res.r3[i] = model.ub(i) - x[i] - xu[i];
+  model.forUbSegments(0, model.n(), [&](Int s0, Int s1, bool has_ub) {
+    if (has_ub)
+      for (Int i = s0; i < s1; ++i) res.r3[i] = model.ub(i) - x[i] - xu[i];
     else
-      res.r3[i] = 0.0;
-  }
+      for (Int i = s0; i < s1; ++i) res.r3[i] = 0.0;
+  });
 
   // res4
   res.r4 = model.c();
   model.A().alphaProductPlusY(-1.0, y, res.r4, true);
-  for (Int i = 0; i < model.n(); ++i) {
-    if (model.hasLb(i)) res.r4[i] -= zl[i];
-    if (model.hasUb(i)) res.r4[i] += zu[i];
-  }
+  model.forUbSegments(0, model.n(), [&](Int s0, Int s1, bool has_ub) {
+    for (Int i = s0; i < s1; ++i) {
+      if (model.hasLb(i)) res.r4[i] -= zl[i];
+      if (has_ub) res.r4[i] += zu[i];
+    }
+  });
   if (model.qp()) model.Q().alphaProductPlusY(model.sense(), x, res.r4);
 
   info.times[kResidualsTime] += clock.stop();
@@ -248,47 +321,108 @@ void Iterate::residual1234() {
 void Iterate::residual56(double sigma) {
   Clock clock;
 
-  for (Int i = 0; i < model.n(); ++i) {
+  forBlocks(model.n(), [&](Int begin, Int end) {
     // res5
-    if (model.hasLb(i))
-      res.r5[i] = sigma * mu - xl[i] * zl[i];
-    else
-      res.r5[i] = 0.0;
-
+    for (Int i = begin; i < end; ++i) {
+      if (model.hasLb(i))
+        res.r5[i] = sigma * mu - xl[i] * zl[i];
+      else
+        res.r5[i] = 0.0;
+    }
     // res6
-    if (model.hasUb(i))
-      res.r6[i] = sigma * mu - xu[i] * zu[i];
-    else
-      res.r6[i] = 0.0;
-  }
+    model.forUbSegments(begin, end, [&](Int s0, Int s1, bool has_ub) {
+      if (has_ub)
+        for (Int i = s0; i < s1; ++i) res.r6[i] = sigma * mu - xu[i] * zu[i];
+      else
+        for (Int i = s0; i < s1; ++i) res.r6[i] = 0.0;
+    });
+  });
 
   info.times[kResidualsTime] += clock.stop();
 }
 
-std::vector<double> Iterate::residual7(const Residuals& r) const {
-  std::vector<double> res7(r.r4);
-  for (Int i = 0; i < model.n(); ++i) {
-    if (model.hasLb(i)) res7[i] -= ((r.r5[i] + zl[i] * r.r2[i]) / xl[i]);
-    if (model.hasUb(i)) res7[i] += ((r.r6[i] - zu[i] * r.r3[i]) / xu[i]);
-  }
-  return res7;
+void Iterate::residual7(const Residuals& r, std::vector<double>& res7) const {
+  res7.resize(model.n());
+  forBlocks(model.n(), [&](Int begin, Int end) {
+    model.forUbSegments(begin, end, [&](Int s0, Int s1, bool has_ub) {
+      for (Int i = s0; i < s1; ++i) {
+        double v = r.r4[i];
+        if (model.hasLb(i)) v -= ((r.r5[i] + zl[i] * r.r2[i]) / xl[i]);
+        if (has_ub) v += ((r.r6[i] - zu[i] * r.r3[i]) / xu[i]);
+        res7[i] = v;
+      }
+    });
+  });
 }
-std::vector<double> Iterate::residual8(const Residuals& r,
-                                       const std::vector<double>& res7) const {
-  std::vector<double> res8(r.r1);
-  std::vector<double> temp(res7);
-
+void Iterate::residual8(const Residuals& r, const std::vector<double>& res7,
+                        std::vector<double>& res8, std::vector<double>& temp) {
   // temp = (Theta^-1+Rp+Q)^-1 * res7
-  for (Int i = 0; i < model.n(); ++i) {
-    double denom = scaling[i] + regul.primal;
-    if (model.qp()) denom += model.sense() * model.Q().diag(i);
-    temp[i] /= denom;
+  temp.resize(model.n());
+  forBlocks(model.n(), [&](Int begin, Int end) {
+    for (Int i = begin; i < end; ++i) {
+      double denom = scaling[i] + regul.primal;
+      if (model.qp()) denom += model.sense() * model.Q().diag(i);
+      temp[i] = res7[i] / denom;
+    }
+  });
+
+  // res8 = res1 + A * temp
+  if (parallelNE()) {
+    productRowsParallel(1.0, temp, r.r1, res8);
+  } else {
+    res8 = r.r1;
+    model.A().alphaProductPlusY(1.0, temp, res8);
   }
+}
 
-  // res8 += A * temp
-  model.A().alphaProductPlusY(1.0, temp, res8);
+void Iterate::productRowsParallel(double alpha, const std::vector<double>& v,
+                                  const std::vector<double>& y0,
+                                  std::vector<double>& y) {
+  buildRowCopy();
+  const Int m = model.m();
+  y.resize(m);
+  const HighsInt* At_start = At_start_.data();
+  const HighsInt* At_index = At_index_.data();
+  const double* At_value = At_value_.data();
+  const double* vp = v.data();
+  const double* y0p = y0.data();
+  double* yp = y.data();
+  const Int blocks = (m + kParallelRefineBlock - 1) / kParallelRefineBlock;
+  highs::parallel::for_each(
+      0, blocks,
+      [&](Int start, Int end) {
+        for (Int block = start; block < end; ++block) {
+          const Int begin = block * kParallelRefineBlock;
+          const Int last = std::min(m, begin + kParallelRefineBlock);
+          for (Int row = begin; row < last; ++row) {
+            double y_row = y0p[row];
+            for (HighsInt el = At_start[row]; el < At_start[row + 1]; ++el)
+              y_row += alpha * At_value[el] * vp[At_index[el]];
+            yp[row] = y_row;
+          }
+        }
+      },
+      1);
+}
 
-  return res8;
+void Iterate::buildRowCopy() {
+  const Int m = model.m();
+  const Int n = model.n();
+  if (static_cast<Int>(At_start_.size()) == m + 1) return;
+  const HighsSparseMatrix& A = model.A();
+  At_start_.assign(m + 1, 0);
+  At_index_.resize(A.numNz());
+  At_value_.resize(A.numNz());
+  for (HighsInt el = 0; el < A.start_[n]; ++el) ++At_start_[A.index_[el] + 1];
+  for (Int i = 0; i < m; ++i) At_start_[i + 1] += At_start_[i];
+  std::vector<HighsInt> next(At_start_.begin(), At_start_.end() - 1);
+  for (Int col = 0; col < n; ++col) {
+    for (HighsInt el = A.start_[col]; el < A.start_[col + 1]; ++el) {
+      const HighsInt pos = next[A.index_[el]]++;
+      At_index_[pos] = col;
+      At_value_[pos] = A.value_[el];
+    }
+  }
 }
 
 void Iterate::clearIter() {
@@ -528,6 +662,17 @@ bool Iterate::parallelRefine() const {
          model.A().numNz() >= kParallelRefineMinNnz;
 }
 
+bool Iterate::parallelLarge() const {
+  return model.A().numNz() >= kParallelNEMinNnz &&
+         model.n() >= 2 * kParallelRefineBlock &&
+         model.m() >= 2 * kParallelRefineBlock && parallelRefine();
+}
+
+bool Iterate::parallelNE() const {
+  return normal_eq && model.A().numNz() >= kParallelNEMinNnz &&
+         model.m() >= 2 * kParallelRefineBlock && parallelRefine();
+}
+
 void Iterate::residuals6x6Parallel(const NewtonDir& d) {
   // Same results as the serial code, bit for bit: each entry is computed with
   // the same expressions in the same order. ires1 and |A|*|dx| use a row-wise
@@ -538,21 +683,7 @@ void Iterate::residuals6x6Parallel(const NewtonDir& d) {
   assert(Rd || m == 0);
   const HighsSparseMatrix& A = model.A();
 
-  if (static_cast<Int>(At_start_.size()) != m + 1) {
-    At_start_.assign(m + 1, 0);
-    At_index_.resize(A.numNz());
-    At_value_.resize(A.numNz());
-    for (HighsInt el = 0; el < A.start_[n]; ++el) ++At_start_[A.index_[el] + 1];
-    for (Int i = 0; i < m; ++i) At_start_[i + 1] += At_start_[i];
-    std::vector<HighsInt> next(At_start_.begin(), At_start_.end() - 1);
-    for (Int col = 0; col < n; ++col) {
-      for (HighsInt el = A.start_[col]; el < A.start_[col + 1]; ++el) {
-        const HighsInt pos = next[A.index_[el]]++;
-        At_index_[pos] = col;
-        At_value_[pos] = A.value_[el];
-      }
-    }
-  }
+  buildRowCopy();
 
   abs_prod_A.resize(m);
   abs_prod_At.resize(n);
@@ -575,16 +706,19 @@ void Iterate::residuals6x6Parallel(const NewtonDir& d) {
         ires.r2[i] = res.r2[i] - dx[i] + dxl[i];
       else
         ires.r2[i] = 0.0;
-    for (Int i = begin; i < end; ++i)
-      if (model.hasUb(i))
-        ires.r3[i] = res.r3[i] - dx[i] - dxu[i];
+    model.forUbSegments(begin, end, [&](Int s0, Int s1, bool has_ub) {
+      if (has_ub)
+        for (Int i = s0; i < s1; ++i) ires.r3[i] = res.r3[i] - dx[i] - dxu[i];
       else
-        ires.r3[i] = 0.0;
+        for (Int i = s0; i < s1; ++i) ires.r3[i] = 0.0;
+    });
     for (Int i = begin; i < end; ++i) ires.r4[i] = res.r4[i];
-    for (Int i = begin; i < end; ++i) {
-      if (model.hasLb(i)) ires.r4[i] -= dzl[i];
-      if (model.hasUb(i)) ires.r4[i] += dzu[i];
-    }
+    model.forUbSegments(begin, end, [&](Int s0, Int s1, bool has_ub) {
+      for (Int i = s0; i < s1; ++i) {
+        if (model.hasLb(i)) ires.r4[i] -= dzl[i];
+        if (has_ub) ires.r4[i] += dzu[i];
+      }
+    });
     const HighsInt* A_start = A.start_.data();
     const HighsInt* A_index = A.index_.data();
     const double* A_value = A.value_.data();
@@ -612,12 +746,34 @@ void Iterate::residuals6x6Parallel(const NewtonDir& d) {
       else
         ires.r5[i] = 0.0;
     }
-    for (Int i = begin; i < end; ++i) {
-      if (model.hasUb(i))
-        ires.r6[i] = res.r6[i] - zu[i] * dxu[i] - xu[i] * dzu[i];
+    model.forUbSegments(begin, end, [&](Int s0, Int s1, bool has_ub) {
+      if (has_ub)
+        for (Int i = s0; i < s1; ++i)
+          ires.r6[i] = res.r6[i] - zu[i] * dxu[i] - xu[i] * dzu[i];
       else
-        ires.r6[i] = 0.0;
-    }
+        for (Int i = s0; i < s1; ++i) ires.r6[i] = 0.0;
+    });
+    // norms of the block (std::max(norm, nan) keeps norm, as in infNorm)
+    double dn{}, in{}, rn{};
+    bool finite = true;
+    const double* dv[5] = {dx, dxl, dxu, dzl, dzu};
+    for (const double* v : dv)
+      for (Int i = begin; i < end; ++i) {
+        dn = std::max(dn, std::fabs(v[i]));
+        finite &= std::isfinite(v[i]);
+      }
+    const double* iv[5] = {ires.r2.data(), ires.r3.data(), ires.r4.data(),
+                           ires.r5.data(), ires.r6.data()};
+    for (const double* v : iv)
+      for (Int i = begin; i < end; ++i) in = std::max(in, std::fabs(v[i]));
+    const double* rv[5] = {res.r2.data(), res.r3.data(), res.r4.data(),
+                           res.r5.data(), res.r6.data()};
+    for (const double* v : rv)
+      for (Int i = begin; i < end; ++i) rn = std::max(rn, std::fabs(v[i]));
+    blk_norms_[3 * block] = dn;
+    blk_norms_[3 * block + 1] = in;
+    blk_norms_[3 * block + 2] = rn;
+    blk_finite_[block] = finite;
   };
 
   auto row_block = [&](Int block) {
@@ -643,7 +799,24 @@ void Iterate::residuals6x6Parallel(const NewtonDir& d) {
       abs_A[row] = abs_A_row;
     }
     for (Int i = begin; i < end; ++i) ires.r1[i] -= Rd[i] * dy[i];
+    double dn{}, in{}, rn{};
+    bool finite = true;
+    for (Int i = begin; i < end; ++i) {
+      dn = std::max(dn, std::fabs(dy[i]));
+      finite &= std::isfinite(dy[i]);
+    }
+    for (Int i = begin; i < end; ++i) in = std::max(in, std::fabs(r1[i]));
+    for (Int i = begin; i < end; ++i)
+      rn = std::max(rn, std::fabs(res.r1[i]));
+    const Int b = col_blocks + block;
+    blk_norms_[3 * b] = dn;
+    blk_norms_[3 * b + 1] = in;
+    blk_norms_[3 * b + 2] = rn;
+    blk_finite_[b] = finite;
   };
+
+  blk_norms_.resize(3 * (col_blocks + row_blocks));
+  blk_finite_.resize(col_blocks + row_blocks);
 
   highs::parallel::for_each(
       0, col_blocks + row_blocks,
@@ -659,6 +832,22 @@ void Iterate::residuals6x6Parallel(const NewtonDir& d) {
 
   if (model.qp()) model.Q().alphaProductPlusY(model.sense(), d.x, ires.r4);
   abs_prod_dir = &d;
+
+  // the maxima over the blocks are the infinity norms (order does not matter
+  // for a maximum); with Q, ires.r4 changes after the blocks
+  dir_stats_valid = !model.qp();
+  if (dir_stats_valid) {
+    dir_norm = 0.0;
+    ires_norm = 0.0;
+    res_norm = 0.0;
+    dir_finite = true;
+    for (Int b = 0; b < col_blocks + row_blocks; ++b) {
+      dir_norm = std::max(dir_norm, blk_norms_[3 * b]);
+      ires_norm = std::max(ires_norm, blk_norms_[3 * b + 1]);
+      res_norm = std::max(res_norm, blk_norms_[3 * b + 2]);
+      dir_finite = dir_finite && blk_finite_[b];
+    }
+  }
 }
 
 void Iterate::residuals6x6(const NewtonDir& d) {
@@ -666,6 +855,7 @@ void Iterate::residuals6x6(const NewtonDir& d) {
     residuals6x6Parallel(d);
     return;
   }
+  dir_stats_valid = false;
 
   const std::vector<double>& dx = d.x;
   const std::vector<double>& dy = d.y;
@@ -687,20 +877,23 @@ void Iterate::residuals6x6(const NewtonDir& d) {
       ires.r2[i] = 0.0;
 
   // ires3 = res3 - dx - dxu
-  for (Int i = 0; i < n; ++i)
-    if (model.hasUb(i))
-      ires.r3[i] = res.r3[i] - dx[i] - dxu[i];
+  model.forUbSegments(0, n, [&](Int s0, Int s1, bool has_ub) {
+    if (has_ub)
+      for (Int i = s0; i < s1; ++i) ires.r3[i] = res.r3[i] - dx[i] - dxu[i];
     else
-      ires.r3[i] = 0.0;
+      for (Int i = s0; i < s1; ++i) ires.r3[i] = 0.0;
+  });
 
   // ires1 = res1 - A * dx - Rd * dy
   // ires4 = res4 - A^T * dy - dzl + dzu + Q * dx + Rp * dx
   ires.r1 = res.r1;
   ires.r4 = res.r4;
-  for (Int i = 0; i < n; ++i) {
-    if (model.hasLb(i)) ires.r4[i] -= dzl[i];
-    if (model.hasUb(i)) ires.r4[i] += dzu[i];
-  }
+  model.forUbSegments(0, n, [&](Int s0, Int s1, bool has_ub) {
+    for (Int i = s0; i < s1; ++i) {
+      if (model.hasLb(i)) ires.r4[i] -= dzl[i];
+      if (has_ub) ires.r4[i] += dzu[i];
+    }
+  });
 
   // One pass over the columns of A for A * dx, A^T * dy and, for
   // Solver::computeOmega, |A| * |dx| and |A^T| * |dy|. Each entry accumulates
@@ -761,12 +954,13 @@ void Iterate::residuals6x6(const NewtonDir& d) {
   }
 
   // ires6 = res6 - zu * dxu - xu * dzu
-  for (Int i = 0; i < n; ++i) {
-    if (model.hasUb(i))
-      ires.r6[i] = res.r6[i] - zu[i] * dxu[i] - xu[i] * dzu[i];
+  model.forUbSegments(0, n, [&](Int s0, Int s1, bool has_ub) {
+    if (has_ub)
+      for (Int i = s0; i < s1; ++i)
+        ires.r6[i] = res.r6[i] - zu[i] * dxu[i] - xu[i] * dzu[i];
     else
-      ires.r6[i] = 0.0;
-  }
+      for (Int i = s0; i < s1; ++i) ires.r6[i] = 0.0;
+  });
 }
 
 void Iterate::assertConsistency(Int n, Int m) const {
@@ -790,6 +984,504 @@ void Iterate::makeStep(double alpha_primal, double alpha_dual) {
   vectorAdd(y, 1.0, delta.y, alpha_dual);
   vectorAdd(zl, 1.0, delta.zl, alpha_dual);
   vectorAdd(zu, 1.0, delta.zu, alpha_dual);
+}
+
+void Iterate::makeStepAndIndicators(double alpha_primal, double alpha_dual) {
+  const HighsSparseMatrix& A = model.A();
+  if (model.qp() || !A.isColwise()) {
+    makeStep(alpha_primal, alpha_dual);
+    residual1234();
+    computeMu();
+    indicators();
+    step_checks_valid = false;
+    invalidateStepCache();
+    return;
+  }
+
+  if (std::min(alpha_primal, alpha_dual) < 0.05)
+    ++bad_iter_;
+  else
+    bad_iter_ = 0;
+
+  if (parallelLarge()) {
+    makeStepAndIndicatorsParallel(alpha_primal, alpha_dual);
+    return;
+  }
+
+  // Every expression below is the one of makeStep (vectorAdd), residual1234
+  // (HighsSparseMatrix::alphaProductPlusY), computeMu, dotProd, dualObj,
+  // primalInfeasUnscaled and dualInfeasUnscaled, and every sum is taken in the
+  // same order, so the results are bitwise identical to calling them in turn.
+  const Int n = model.n();
+  const Int m = model.m();
+  const std::vector<double>& b = model.b();
+  const std::vector<double>& c = model.c();
+  const bool scaled = model.scaled();
+  res.r2.resize(n);
+  res.r3.resize(n);
+  std::vector<double>& r1 = res.r1;
+  std::vector<double>& r2 = res.r2;
+  std::vector<double>& r3 = res.r3;
+  std::vector<double>& r4 = res.r4;
+
+  // rows: y step, b' y and the largest finite |dy_i / y_i| (stagnation)
+  bool finite = true;
+  double yb{};
+  double dy_y_max = 0.0;
+  for (Int i = 0; i < m; ++i) {
+    y[i] = 1.0 * y[i] + alpha_dual * delta.y[i];
+    finite &= std::isfinite(y[i]);
+    yb += y[i] * b[i];
+    const double r = std::abs(delta.y[i] / y[i]);
+    if (std::isfinite(r)) dy_y_max = std::max(dy_y_max, r);
+  }
+
+  // next iteration's Theta^-1 in the column loop, where computeScaling would
+  // run serially; with it, the diagonal of A Theta A^T for
+  // Solver::checkAbsorbedRows if armed, in the same pass over A as res4
+  const bool fold_scaling = scalingSerial();
+  const bool fold_absorbed = fold_scaling && absorbed_armed;
+  if (fold_scaling) scaling_next.resize(n);
+  if (fold_absorbed) absorbed_diag.assign(m, 0.0);
+
+  // res4 = c - A^T * y, before the bound terms; on the normal equations
+  // path with a large A, over fixed blocks of columns in parallel with the
+  // same expression and order per column
+  const bool parallel_products = parallelNE();
+  if (fold_absorbed) {
+    // in the column loop
+  } else if (parallel_products) {
+    const HighsInt* A_start = A.start_.data();
+    const HighsInt* A_index = A.index_.data();
+    const double* A_value = A.value_.data();
+    const double* yp = y.data();
+    const double alpha = -1.0;
+    r4.resize(n);
+    forBlocks(n, [&](Int begin, Int end) {
+      for (Int i = begin; i < end; ++i) {
+        double r4i = c[i];
+        for (HighsInt el = A_start[i]; el < A_start[i + 1]; ++el)
+          r4i += alpha * A_value[el] * yp[A_index[el]];
+        r4[i] = r4i;
+      }
+    });
+  } else {
+    r4 = c;
+    A.alphaProductPlusY(-1.0, y, r4, true);
+  }
+
+  // columns: step, res2, res3, bound terms of res4, mu, objectives, column
+  // part of the unscaled infeasibilities, finite / negative tests. All
+  // accumulators are locals, so that they stay in registers.
+  double dob = model.offset() + yb;
+  double xc{};
+  double mu_sum = 0.0;
+  Int number_finite_bounds{};
+  double pinf_col = 0.0;
+  double dinf_col = 0.0;
+  bool negative = false;
+  double dx_x_max = 0.0;
+  const HighsInt* A_start = A.start_.data();
+  const HighsInt* A_index = A.index_.data();
+  const double* A_value = A.value_.data();
+  double* diag = absorbed_diag.data();
+  if (fold_absorbed) r4.resize(n);
+
+  for (Int i = 0; i < n; ++i) {
+    const double xi = 1.0 * x[i] + alpha_primal * delta.x[i];
+    const double xli = 1.0 * xl[i] + alpha_primal * delta.xl[i];
+    const double xui = 1.0 * xu[i] + alpha_primal * delta.xu[i];
+    const double zli = 1.0 * zl[i] + alpha_dual * delta.zl[i];
+    const double zui = 1.0 * zu[i] + alpha_dual * delta.zu[i];
+    x[i] = xi;
+    xl[i] = xli;
+    xu[i] = xui;
+    zl[i] = zli;
+    zu[i] = zui;
+    finite &= std::isfinite(xi) & std::isfinite(xli) & std::isfinite(xui) &
+              std::isfinite(zli) & std::isfinite(zui);
+
+    const bool has_lb = model.hasLb(i);
+    const bool has_ub = model.hasUb(i);
+    negative |= (has_lb & ((xli < 0) | (zli < 0))) |
+                (has_ub & ((xui < 0) | (zui < 0)));
+
+    // Branch-free: each term is computed whatever the bound and selected,
+    // with the same expression (and so the same contraction) as the original
+    // loops. A term with an infinite bound is never selected.
+    const double lbi = model.lb(i);
+    const double ubi = model.ub(i);
+
+    // res2, res3
+    const double r2v = lbi - xi + xli;
+    const double r3v = ubi - xi - xui;
+    const double r2i = has_lb ? r2v : 0.0;
+    const double r3i = has_ub ? r3v : 0.0;
+    r2[i] = r2i;
+    r3[i] = r3i;
+
+    // largest finite |dx_i / x_i| (stagnation)
+    const double rx = std::abs(delta.x[i] / xi);
+    if (std::isfinite(rx)) dx_x_max = std::max(dx_x_max, rx);
+
+    // Theta^-1 (computeScaling)
+    if (fold_scaling) {
+      double s = 0.0;
+      const double sl = s + zli / xli;
+      s = has_lb ? sl : s;
+      const double su = s + zui / xui;
+      s = has_ub ? su : s;
+
+      // slow down the growth of theta
+      if (s < 1e-12) s = sqrt(1e-12 * s);
+      scaling_next[i] = s;
+
+      if (fold_absorbed) {
+        // res4 = c - A^T y (alphaProductPlusY) and diag(A Theta A^T)
+        // (Solver::checkAbsorbedRows), in the same pass over the column
+        const double theta = 1.0 / (s + kRegAugmentedFactorHighsPrimal);
+        const double alpha = -1.0;
+        double r4c = c[i];
+        for (HighsInt el = A_start[i]; el < A_start[i + 1]; ++el) {
+          r4c += alpha * A_value[el] * y[A_index[el]];
+          diag[A_index[el]] += A_value[el] * A_value[el] * theta;
+        }
+        r4[i] = r4c;
+      }
+    }
+
+    // res4
+    double r4i = r4[i];
+    const double r4l = r4i - zli;
+    r4i = has_lb ? r4l : r4i;
+    const double r4u = r4i + zui;
+    r4i = has_ub ? r4u : r4i;
+    r4[i] = r4i;
+
+    // mu, objectives
+    const double mul = mu_sum + xli * zli;
+    mu_sum = has_lb ? mul : mu_sum;
+    const double muu = mu_sum + xui * zui;
+    mu_sum = has_ub ? muu : mu_sum;
+    number_finite_bounds += (Int)has_lb + (Int)has_ub;
+    xc += xi * c[i];
+    const double dl = dob + lbi * zli;
+    dob = has_lb ? dl : dob;
+    const double du = dob - ubi * zui;
+    dob = has_ub ? du : dob;
+
+    // unscaled infeasibilities, column part
+    double val = std::abs(r2i);
+    if (scaled) val *= model.colScale(i);
+    pinf_col = std::max(pinf_col, val);
+    val = std::abs(r3i);
+    if (scaled) val *= model.colScale(i);
+    pinf_col = std::max(pinf_col, val);
+
+    val = std::abs(r4i);
+    if (scaled) val /= model.colScale(i);
+    dinf_col = std::max(dinf_col, val);
+  }
+
+  // res1 = b - A * x
+  if (parallel_products) {
+    productRowsParallel(-1.0, x, b, r1);
+  } else {
+    r1 = b;
+    A.alphaProductPlusY(-1.0, x, r1);
+  }
+
+  mu = mu_sum / number_finite_bounds;
+  if (best_mu > 0.0)
+    best_mu = std::min(best_mu, mu);
+  else
+    best_mu = mu;
+
+  pobj = model.offset() + xc;
+  dobj = dob;
+
+  // unscaled primal infeasibility, row part (max, so the order of the
+  // entries does not matter; NaNs are skipped as by std::max)
+  double pinf_row = 0.0;
+  for (Int i = 0; i < m; ++i) {
+    double val = std::abs(r1[i]);
+    if (scaled) val /= model.rowScale(i);
+    pinf_row = std::max(pinf_row, val);
+  }
+  pinf = std::max(pinf_row, pinf_col) / (1.0 + model.normUnscaledRhs());
+  dinf = dinf_col / (1.0 + model.normUnscaledObj());
+
+  pdGap();
+  if (diagnostics) products();
+
+  step_finite = finite;
+  step_negative = negative;
+  step_checks_valid = true;
+
+  step_dx_x_max = dx_x_max;
+  step_dy_y_max = dy_y_max;
+  step_ratios_valid = true;
+  scaling_next_valid = fold_scaling;
+  absorbed_diag_valid = fold_absorbed;
+}
+
+void Iterate::makeStepAndIndicatorsParallel(double alpha_primal,
+                                            double alpha_dual) {
+  // Bitwise identical to the serial makeStepAndIndicators (without the folded
+  // Theta^-1, which parallelLarge() excludes): every entry is computed with
+  // the same expressions in the same order; the order-free reductions (max
+  // with NaNs skipped as by std::max, and / or of flags) are combined per
+  // block; the ordered sums run in one serial pass in index order.
+  const HighsSparseMatrix& A = model.A();
+  const Int n = model.n();
+  const Int m = model.m();
+  const std::vector<double>& b = model.b();
+  const std::vector<double>& c = model.c();
+  const bool scaled = model.scaled();
+  res.r2.resize(n);
+  res.r3.resize(n);
+  res.r4.resize(n);
+  res.r1.resize(m);
+  double* r1 = res.r1.data();
+  double* r2 = res.r2.data();
+  double* r3 = res.r3.data();
+  double* r4 = res.r4.data();
+
+  const Int row_blocks = (m + kParallelRefineBlock - 1) / kParallelRefineBlock;
+  const Int col_blocks = (n + kParallelRefineBlock - 1) / kParallelRefineBlock;
+  const Int max_blocks = std::max(row_blocks, col_blocks);
+  std::vector<double> block_a(max_blocks, 0.0);
+  std::vector<double> block_b(max_blocks, 0.0);
+  std::vector<double> block_c(max_blocks, 0.0);
+  std::vector<char> block_finite(max_blocks, 1);
+  std::vector<char> block_negative(max_blocks, 0);
+
+  auto run_blocks = [](Int blocks, const std::function<void(Int)>& f) {
+    highs::parallel::for_each(
+        0, blocks,
+        [&](Int start, Int end) {
+          for (Int block = start; block < end; ++block) f(block);
+        },
+        1);
+  };
+
+  // rows: y step, finite test, largest finite |dy_i / y_i|
+  {
+    double* yp = y.data();
+    const double* dy = delta.y.data();
+    run_blocks(row_blocks, [&](Int block) {
+      const Int begin = block * kParallelRefineBlock;
+      const Int end = std::min(m, begin + kParallelRefineBlock);
+      bool bfinite = true;
+      double dy_y_max = 0.0;
+      for (Int i = begin; i < end; ++i) {
+        yp[i] = 1.0 * yp[i] + alpha_dual * dy[i];
+        bfinite &= std::isfinite(yp[i]);
+        const double r = std::abs(dy[i] / yp[i]);
+        if (std::isfinite(r)) dy_y_max = std::max(dy_y_max, r);
+      }
+      block_finite[block] = bfinite;
+      block_a[block] = dy_y_max;
+    });
+  }
+  bool finite = true;
+  double dy_y_max = 0.0;
+  for (Int block = 0; block < row_blocks; ++block) {
+    finite &= (bool)block_finite[block];
+    dy_y_max = std::max(dy_y_max, block_a[block]);
+  }
+
+  // columns: res4 = c - A^T * y (same expression and order per column as
+  // alphaProductPlusY), step, res2, res3, bound terms of res4, column part of
+  // the unscaled infeasibilities, largest finite |dx_i / x_i|, finite /
+  // negative tests
+  {
+    const HighsInt* A_start = A.start_.data();
+    const HighsInt* A_index = A.index_.data();
+    const double* A_value = A.value_.data();
+    const double* yp = y.data();
+    std::fill(block_finite.begin(), block_finite.end(), 1);
+    run_blocks(col_blocks, [&](Int block) {
+      const Int begin = block * kParallelRefineBlock;
+      const Int end = std::min(n, begin + kParallelRefineBlock);
+      const double alpha = -1.0;
+      double pinf_col = 0.0;
+      double dinf_col = 0.0;
+      double dx_x_max = 0.0;
+      bool bfinite = true;
+      bool negative = false;
+      for (Int i = begin; i < end; ++i) {
+        double r4i = c[i];
+        for (HighsInt el = A_start[i]; el < A_start[i + 1]; ++el)
+          r4i += alpha * A_value[el] * yp[A_index[el]];
+
+        const double xi = 1.0 * x[i] + alpha_primal * delta.x[i];
+        const double xli = 1.0 * xl[i] + alpha_primal * delta.xl[i];
+        const double xui = 1.0 * xu[i] + alpha_primal * delta.xu[i];
+        const double zli = 1.0 * zl[i] + alpha_dual * delta.zl[i];
+        const double zui = 1.0 * zu[i] + alpha_dual * delta.zu[i];
+        x[i] = xi;
+        xl[i] = xli;
+        xu[i] = xui;
+        zl[i] = zli;
+        zu[i] = zui;
+        bfinite &= std::isfinite(xi) & std::isfinite(xli) &
+                   std::isfinite(xui) & std::isfinite(zli) &
+                   std::isfinite(zui);
+
+        const bool has_lb = model.hasLb(i);
+        const bool has_ub = model.hasUb(i);
+        negative |= (has_lb & ((xli < 0) | (zli < 0))) |
+                    (has_ub & ((xui < 0) | (zui < 0)));
+
+        const double lbi = model.lb(i);
+        const double ubi = model.ub(i);
+
+        // res2, res3
+        const double r2v = lbi - xi + xli;
+        const double r3v = ubi - xi - xui;
+        const double r2i = has_lb ? r2v : 0.0;
+        const double r3i = has_ub ? r3v : 0.0;
+        r2[i] = r2i;
+        r3[i] = r3i;
+
+        // largest finite |dx_i / x_i| (stagnation)
+        const double rx = std::abs(delta.x[i] / xi);
+        if (std::isfinite(rx)) dx_x_max = std::max(dx_x_max, rx);
+
+        // res4
+        const double r4l = r4i - zli;
+        r4i = has_lb ? r4l : r4i;
+        const double r4u = r4i + zui;
+        r4i = has_ub ? r4u : r4i;
+        r4[i] = r4i;
+
+        // unscaled infeasibilities, column part
+        double val = std::abs(r2i);
+        if (scaled) val *= model.colScale(i);
+        pinf_col = std::max(pinf_col, val);
+        val = std::abs(r3i);
+        if (scaled) val *= model.colScale(i);
+        pinf_col = std::max(pinf_col, val);
+
+        val = std::abs(r4i);
+        if (scaled) val /= model.colScale(i);
+        dinf_col = std::max(dinf_col, val);
+      }
+      block_a[block] = pinf_col;
+      block_b[block] = dinf_col;
+      block_c[block] = dx_x_max;
+      block_finite[block] = bfinite;
+      block_negative[block] = negative;
+    });
+  }
+  double pinf_col = 0.0;
+  double dinf_col = 0.0;
+  double dx_x_max = 0.0;
+  bool negative = false;
+  for (Int block = 0; block < col_blocks; ++block) {
+    pinf_col = std::max(pinf_col, block_a[block]);
+    dinf_col = std::max(dinf_col, block_b[block]);
+    dx_x_max = std::max(dx_x_max, block_c[block]);
+    finite &= (bool)block_finite[block];
+    negative |= (bool)block_negative[block];
+  }
+
+  // b'y, mu and objectives (ordered sums, same expressions as the serial
+  // loops) in a task, alongside res1 = b - A * x and the row part of the
+  // unscaled primal infeasibility over fixed row blocks
+  double dob{};
+  double xc{};
+  double mu_sum = 0.0;
+  Int number_finite_bounds{};
+  highs::parallel::TaskGroup tg;
+  auto sums = [&]() {
+    double yb{};
+    for (Int i = 0; i < m; ++i) yb += y[i] * b[i];
+    double dob_local = model.offset() + yb;
+    double xc_local{};
+    double mu_local = 0.0;
+    Int finite_bounds{};
+    for (Int i = 0; i < n; ++i) {
+      const double xi = x[i];
+      const double xli = xl[i];
+      const double xui = xu[i];
+      const double zli = zl[i];
+      const double zui = zu[i];
+      const bool has_lb = model.hasLb(i);
+      const bool has_ub = model.hasUb(i);
+      const double lbi = model.lb(i);
+      const double ubi = model.ub(i);
+      const double mul = mu_local + xli * zli;
+      mu_local = has_lb ? mul : mu_local;
+      const double muu = mu_local + xui * zui;
+      mu_local = has_ub ? muu : mu_local;
+      finite_bounds += (Int)has_lb + (Int)has_ub;
+      xc_local += xi * c[i];
+      const double dl = dob_local + lbi * zli;
+      dob_local = has_lb ? dl : dob_local;
+      const double du = dob_local - ubi * zui;
+      dob_local = has_ub ? du : dob_local;
+    }
+    dob = dob_local;
+    xc = xc_local;
+    mu_sum = mu_local;
+    number_finite_bounds = finite_bounds;
+  };
+  tg.spawn([&sums]() { sums(); });
+
+  buildRowCopy();
+  {
+    const HighsInt* At_start = At_start_.data();
+    const HighsInt* At_index = At_index_.data();
+    const double* At_value = At_value_.data();
+    const double* xp = x.data();
+    run_blocks(row_blocks, [&](Int block) {
+      const Int begin = block * kParallelRefineBlock;
+      const Int end = std::min(m, begin + kParallelRefineBlock);
+      const double alpha = -1.0;
+      double pinf_row = 0.0;
+      for (Int row = begin; row < end; ++row) {
+        double r1i = b[row];
+        for (HighsInt el = At_start[row]; el < At_start[row + 1]; ++el)
+          r1i += alpha * At_value[el] * xp[At_index[el]];
+        r1[row] = r1i;
+        double val = std::abs(r1i);
+        if (scaled) val /= model.rowScale(row);
+        pinf_row = std::max(pinf_row, val);
+      }
+      block_a[block] = pinf_row;
+    });
+  }
+  double pinf_row = 0.0;
+  for (Int block = 0; block < row_blocks; ++block)
+    pinf_row = std::max(pinf_row, block_a[block]);
+  tg.taskWait();
+
+  mu = mu_sum / number_finite_bounds;
+  if (best_mu > 0.0)
+    best_mu = std::min(best_mu, mu);
+  else
+    best_mu = mu;
+
+  pobj = model.offset() + xc;
+  dobj = dob;
+
+  pinf = std::max(pinf_row, pinf_col) / (1.0 + model.normUnscaledRhs());
+  dinf = dinf_col / (1.0 + model.normUnscaledObj());
+
+  pdGap();
+  if (diagnostics) products();
+
+  step_finite = finite;
+  step_negative = negative;
+  step_checks_valid = true;
+
+  step_dx_x_max = dx_x_max;
+  step_dy_y_max = dy_y_max;
+  step_ratios_valid = true;
+  scaling_next_valid = false;
+  absorbed_diag_valid = false;
 }
 
 void Iterate::saveBest(double feas_tol, double opt_tol, Int iter) {
@@ -855,6 +1547,7 @@ void Iterate::restoreFallback() {
 bool Iterate::resetBest(Int iter) {
   if (iter == best_iter) return false;
 
+  invalidateStepCache();
   x = best_x;
   xl = best_xl;
   xu = best_xu;
@@ -895,8 +1588,13 @@ bool Iterate::stagnation(std::stringstream& log_stream) {
     }
     return m;
   };
-  const double dx_x_max = finiteRatioMax(delta.x, x);
-  const double dy_y_max = finiteRatioMax(delta.y, y);
+  // makeStepAndIndicators computes both for the iterate it made
+  const bool cached = step_ratios_valid;
+  step_ratios_valid = false;
+  const double dx_x_max =
+      cached ? step_dx_x_max : finiteRatioMax(delta.x, x);
+  const double dy_y_max =
+      cached ? step_dy_y_max : finiteRatioMax(delta.y, y);
 
   largest_dx_x_ = std::max(largest_dx_x_, dx_x_max);
   largest_dy_y_ = std::max(largest_dy_y_, dy_y_max);
