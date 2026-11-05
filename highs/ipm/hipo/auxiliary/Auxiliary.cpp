@@ -278,13 +278,20 @@ Int64 getDiagStart(Int n, Int k, Int nb, Int n_blocks,
   if (n_blocks == 0) return 0;
 
   start.assign(n_blocks, 0);
+  return getDiagStart(n, k, nb, n_blocks, start.data(), triang);
+}
+
+Int64 getDiagStart(Int n, Int k, Int nb, Int n_blocks, Int64* start,
+                   bool triang) {
+  // start position of diagonal blocks for blocked dense formats
+  start[0] = 0;
   for (Int i = 1; i < n_blocks; ++i) {
     start[i] = start[i - 1] + nb * (n - (i - 1) * nb);
     if (triang) start[i] -= nb * (nb - 1) / 2;
   }
 
   Int jb = std::min(nb, k - (n_blocks - 1) * nb);
-  Int64 result = start.back() + (Int64)(n - (n_blocks - 1) * nb) * jb;
+  Int64 result = start[n_blocks - 1] + (Int64)(n - (n_blocks - 1) * nb) * jb;
   if (triang) result -= jb * (jb - 1) / 2;
   return result;
 }

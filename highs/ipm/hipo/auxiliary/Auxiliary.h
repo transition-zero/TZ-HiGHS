@@ -35,6 +35,9 @@ void processEdge(Int j, Int i, const std::vector<Int>& first,
                  std::vector<Int>& prevleaf, std::vector<Int>& ancestor);
 Int64 getDiagStart(Int n, Int k, Int nb, Int n_blocks,
                    std::vector<Int64>& start, bool triang = false);
+// Same, writing into start[0..n_blocks), which must have room for n_blocks.
+Int64 getDiagStart(Int n, Int k, Int nb, Int n_blocks, Int64* start,
+                   bool triang = false);
 Int maxDepthTree(const std::vector<Int>& parent);
 Int fullFromLower(Int n, Int nz, const Int* ptrL, const Int* rowsL,
                   std::vector<Int>& ptrF, std::vector<Int>& rowsF);

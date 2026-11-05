@@ -12,8 +12,10 @@ namespace hipo {
 
 HybridHybridFormatHandler::HybridHybridFormatHandler(
     const Symbolic& S, Int sn, DataCollector& data,
-    std::vector<double>& frontal, double* clique_ptr, const FHoptions& FH_opt)
-    : FormatHandler(S, sn, frontal, clique_ptr, FH_opt),
+    std::vector<double>& frontal, double* clique_ptr, const FHoptions& FH_opt,
+    double* total_reg, std::vector<Int>& swaps, std::vector<double>& pivot_2x2)
+    : FormatHandler(S, sn, frontal, clique_ptr, FH_opt, total_reg, swaps,
+                    pivot_2x2),
       data_{data},
       nb_{FH_opt_.nb} {
   // initialise frontal and clique
@@ -26,7 +28,10 @@ HybridHybridFormatHandler::HybridHybridFormatHandler(
 
 void HybridHybridFormatHandler::initFrontal() {
   const Int n_blocks = (sn_size_ - 1) / nb_ + 1;
-  diag_start_.resize(n_blocks);
+  if (n_blocks > kInlineBlocks) {
+    diag_start_vec_.resize(n_blocks);
+    diag_start_ = diag_start_vec_.data();
+  }
   Int64 frontal_size =
       getDiagStart(ldf_, sn_size_, nb_, n_blocks, diag_start_) +
       extra_space_frontal;
@@ -101,7 +106,7 @@ Int HybridHybridFormatHandler::denseFactorise(double reg_thresh) {
   const Int* pivot_sign = &S_->pivotSign().data()[sn_start];
 
   status = denseFactFH('H', ldf_, sn_size_, frontal_.data(), clique_ptr_,
-                       pivot_sign, reg_thresh, local_reg_.data(), swaps_.data(),
+                       pivot_sign, reg_thresh, local_reg_, swaps_.data(),
                        pivot_2x2_.data(), data_, FH_opt_);
 
   return status;

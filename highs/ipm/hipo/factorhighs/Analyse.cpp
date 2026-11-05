@@ -906,7 +906,8 @@ void Analyse::computeStorage(Int fr, Int sz, Int64& fr_entries,
   const Int nb = FH_opt_.nb;
 
   Int n_blocks = (sz - 1) / nb + 1;
-  std::vector<Int64> temp;
+  // scratch reused across calls (no task is spawned while it is in use)
+  thread_local std::vector<Int64> temp;
   fr_entries = getDiagStart(fr, sz, nb, n_blocks, temp);
 
   // clique is stored as a collection of rectangles

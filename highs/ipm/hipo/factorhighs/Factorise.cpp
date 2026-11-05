@@ -195,8 +195,10 @@ void Factorise::processSupernode(Int sn) {
 
   // initialise the format handler
   // this also allocates space for the frontal matrix and schur complement
-  std::unique_ptr<FormatHandler> FH(new HybridHybridFormatHandler(
-      S_, sn, data_, sn_columns_[sn], clique_ptr, FH_opt_));
+  HybridHybridFormatHandler FH_obj(S_, sn, data_, sn_columns_[sn], clique_ptr,
+                                   FH_opt_, total_reg_.data(), swaps_[sn],
+                                   pivot_2x2_[sn]);
+  FormatHandler* FH = &FH_obj;
 
   HIPO_CLOCK_STOP(2, data_, kTimeFactorisePrepare);
 
@@ -293,8 +295,7 @@ void Factorise::processSupernode(Int sn) {
   FH->extremeEntries();
 
   // terminate the format handler
-  FH->terminate(schur_contribution_[sn], total_reg_, swaps_[sn],
-                pivot_2x2_[sn]);
+  FH->terminate(schur_contribution_[sn]);
 
   if (serial) stack_->pushWork(sn);
 
@@ -329,6 +330,14 @@ void Factorise::processTreeParallel() {
 bool Factorise::run(Numeric& num) {
   HIPO_CLOCK_CREATE;
 
+  // Reuse the memory of the previous factorisation held by num (if any): the
+  // per-supernode swaps and 2x2 pivots are rewritten (and zeroed) in place by
+  // each supernode, total_reg is zeroed here, so the values are the same as
+  // with fresh vectors.
+  total_reg_ = std::move(num.total_reg_);
+  swaps_ = std::move(num.swaps_);
+  pivot_2x2_ = std::move(num.pivot_2x2_);
+
   total_reg_.assign(n_, 0.0);
 
   // allocate space
@@ -346,7 +355,13 @@ bool Factorise::run(Numeric& num) {
     processTreeSerial();
   }
 
-  if (flag_stop_.load(std::memory_order_relaxed)) return true;
+  if (flag_stop_.load(std::memory_order_relaxed)) {
+    // give the memory back, so that num keeps vectors of the right shape
+    num.total_reg_ = std::move(total_reg_);
+    num.swaps_ = std::move(swaps_);
+    num.pivot_2x2_ = std::move(pivot_2x2_);
+    return true;
+  }
 
   permuteVector(total_reg_, S_.iperm());
 

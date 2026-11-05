@@ -35,8 +35,17 @@ Int denseFactFH(char format, Int n, Int k, double* A, double* B,
   // number of blocks of columns
   const Int n_blocks = (k - 1) / nb + 1;
 
-  // start of diagonal blocks
-  std::vector<Int64> diag_start(n_blocks);
+  // start of diagonal blocks (inline storage for the common case of few
+  // blocks; not thread-local, since node parallelism may run other calls on
+  // this thread while it is in use)
+  const Int kInlineBlocks = 4;
+  Int64 diag_start_inline[kInlineBlocks];
+  std::vector<Int64> diag_start_vec;
+  Int64* diag_start = diag_start_inline;
+  if (n_blocks > kInlineBlocks) {
+    diag_start_vec.resize(n_blocks);
+    diag_start = diag_start_vec.data();
+  }
   getDiagStart(n, k, nb, n_blocks, diag_start);
 
   // size of blocks
@@ -44,7 +53,15 @@ Int denseFactFH(char format, Int n, Int k, double* A, double* B,
   const Int full_size = nb * nb;
 
   // buffer for copy of block column
-  std::vector<double> T(n * nb);
+  // Fully written (dcopy) before being read, so it needs no initialisation.
+  // Reuse thread-local memory, unless node parallelism is used, in which case a
+  // thread may run other denseFactFH calls while waiting.
+  const Int64 T_size = (Int64)n * std::min(nb, k);
+  std::vector<double> T_local;
+  thread_local std::vector<double> T_tl;
+  std::vector<double>& T_vec = options.parallel_node ? T_local : T_tl;
+  if ((Int64)T_vec.size() < T_size) T_vec.resize(T_size);
+  double* const T = T_vec.data();
 
   // number of rows/columns in the Schur complement
   const Int ns = n - k;
@@ -53,8 +70,13 @@ Int denseFactFH(char format, Int n, Int k, double* A, double* B,
   const Int s_blocks = (ns - 1) / nb + 1;
 
   // buffer for full-format of block of columns of Schur complement
-  std::vector<double> schur_buf;
-  if (format == 'P') schur_buf.resize(ns * nb);
+  // (beta is 0 when it is written, so no initialisation is needed)
+  std::vector<double> schur_buf_local;
+  thread_local std::vector<double> schur_buf_tl;
+  std::vector<double>& schur_buf =
+      options.parallel_node ? schur_buf_local : schur_buf_tl;
+  if (format == 'P' && (Int64)schur_buf.size() < (Int64)ns * nb)
+    schur_buf.resize((Int64)ns * nb);
 
   // ===========================================================================
   // LOOP OVER BLOCKS
@@ -91,8 +113,10 @@ Int denseFactFH(char format, Int n, Int k, double* A, double* B,
     }
 
     double* regul_current = &totalreg[j * nb];
-    std::vector<Int> pivot_sign_current(&pivot_sign[j * nb],
-                                        &pivot_sign[j * nb] + jb);
+    // copy of the pivot signs of the block (thread-local scratch: denseFactK
+    // spawns no tasks)
+    thread_local std::vector<Int> pivot_sign_current;
+    pivot_sign_current.assign(&pivot_sign[j * nb], &pivot_sign[j * nb] + jb);
     Int* swaps_current = &swaps[j * nb];
     double* pivot_2x2_current = &pivot_2x2[j * nb];
     Int info = denseFactK('U', jb, D, jb, pivot_sign_current.data(), thresh,
@@ -116,7 +140,7 @@ Int denseFactFH(char format, Int n, Int k, double* A, double* B,
       callAndTime_dtrsm('L', 'U', 'T', 'U', jb, M, 1.0, D, jb, R, jb, data);
 
       // make copy of partially solved columns
-      callAndTime_dcopy(jb * M, R, 1, T.data(), 1, data);
+      callAndTime_dcopy(jb * M, R, 1, T, 1, data);
 
       // solve block R with pivots
       Int step = 1;
@@ -138,8 +162,10 @@ Int denseFactFH(char format, Int n, Int k, double* A, double* B,
           double i_d2 = D[col + 1 + jb * (col + 1)];
           double i_off = pivot_2x2_current[col];
 
-          // copy of original col1
-          std::vector<double> c1_temp(M);
+          // copy of original col1 (fully written by dcopy; thread-local
+          // scratch: only BLAS level 1 calls while it is in use)
+          thread_local std::vector<double> c1_temp;
+          if ((Int)c1_temp.size() < M) c1_temp.resize(M);
           callAndTime_dcopy(M, c1, jb, c1_temp.data(), 1, data);
 
           // solve col and col+1
@@ -246,7 +272,10 @@ Int denseFactFP2FH(double* A, Int nrow, Int ncol, Int nb, DataCollector& data) {
 
   HIPO_CLOCK_CREATE;
 
-  std::vector<double> buf(nrow * nb);
+  // Fully written by dcopy before being read: reuse thread-local memory. No
+  // nested parallelism here.
+  thread_local std::vector<double> buf;
+  if ((Int64)buf.size() < (Int64)nrow * nb) buf.resize((Int64)nrow * nb);
 
   Int64 startAtoBuf = 0;
   Int64 startBuftoA = 0;

@@ -190,8 +190,12 @@ Int denseFactK(char uplo, Int n, double* A, Int lda, Int* pivot_sign,
     for (Int i = 0; i < n; ++i) swaps[i] = i;
 
     // allocate space for copy of col(s)
-    std::vector<double> temp(n - 1);
-    std::vector<double> temp2(n - 1);
+    // (thread-local, no nested parallelism inside this kernel)
+    thread_local std::vector<double> temp_tl, temp2_tl;
+    if ((Int)temp_tl.size() < n) temp_tl.resize(n);
+    if ((Int)temp2_tl.size() < n) temp2_tl.resize(n);
+    std::vector<double>& temp = temp_tl;
+    std::vector<double>& temp2 = temp2_tl;
 
     Int step = 1;
 

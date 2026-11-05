@@ -7,7 +7,12 @@
 namespace hipo {
 
 class HybridHybridFormatHandler : public FormatHandler {
-  std::vector<Int64> diag_start_;
+  // Start of the diagonal blocks of frontal: inline storage for the common
+  // case of few blocks, a vector otherwise (no allocation per supernode).
+  static constexpr Int kInlineBlocks = 4;
+  Int64 diag_start_inline_[kInlineBlocks];
+  std::vector<Int64> diag_start_vec_;
+  Int64* diag_start_ = diag_start_inline_;
   DataCollector& data_;
   const Int nb_;
 
@@ -25,7 +30,9 @@ class HybridHybridFormatHandler : public FormatHandler {
  public:
   HybridHybridFormatHandler(const Symbolic& S, Int sn, DataCollector& data,
                             std::vector<double>& frontal, double* clique_ptr,
-                            const FHoptions& FH_opt);
+                            const FHoptions& FH_opt, double* total_reg,
+                            std::vector<Int>& swaps,
+                            std::vector<double>& pivot_2x2);
 };
 
 }  // namespace hipo

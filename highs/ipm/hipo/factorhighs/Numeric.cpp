@@ -42,6 +42,27 @@ Int Numeric::prepare() {
   return kRetOk;
 }
 
+// Same as permuteVectorInverse / permuteVector, with a thread-local copy of x
+// instead of a fresh n-sized allocation per call (a solve performs two).
+static std::vector<double>& permuteScratchBuffer() {
+  thread_local std::vector<double> temp;
+  return temp;
+}
+
+static void permuteInverseScratch(double* x, const std::vector<Int>& iperm) {
+  std::vector<double>& temp = permuteScratchBuffer();
+  const Int n = iperm.size();
+  temp.assign(x, x + n);
+  for (Int i = 0; i < n; ++i) x[iperm[i]] = temp[i];
+}
+
+static void permuteScratch(double* x, const std::vector<Int>& perm) {
+  std::vector<double>& temp = permuteScratchBuffer();
+  const Int n = perm.size();
+  temp.assign(x, x + n);
+  for (Int i = 0; i < n; ++i) x[i] = temp[perm[i]];
+}
+
 Int Numeric::solve(double* x) const {
   // Return the number of solves performed
 
@@ -51,7 +72,7 @@ Int Numeric::solve(double* x) const {
 
   // permute rhs
   HIPO_CLOCK_START(2);
-  permuteVectorInverse(x, S_->iperm());
+  permuteInverseScratch(x, S_->iperm());
   HIPO_CLOCK_STOP(2, *data_, kTimeSolvePrepare);
 
   // solve
@@ -63,7 +84,7 @@ Int Numeric::solve(double* x) const {
 
   // unpermute solution
   HIPO_CLOCK_START(2);
-  permuteVector(x, S_->iperm());
+  permuteScratch(x, S_->iperm());
   HIPO_CLOCK_STOP(2, *data_, kTimeSolvePrepare);
 
   HIPO_CLOCK_STOP(1, *data_, kTimeSolve);
@@ -72,7 +93,7 @@ Int Numeric::solve(double* x) const {
 
 Int Numeric::forwardSolve(double* x) const {
   if (!SH_) return kRetGeneric;
-  permuteVectorInverse(x, S_->iperm());
+  permuteInverseScratch(x, S_->iperm());
   SH_->forwardSolve(x);
   return kRetOk;
 }
@@ -84,7 +105,7 @@ Int Numeric::diagSolve(double* x) const {
 Int Numeric::backwardSolve(double* x) const {
   if (!SH_) return kRetGeneric;
   SH_->backwardSolve(x);
-  permuteVector(x, S_->iperm());
+  permuteScratch(x, S_->iperm());
   return kRetOk;
 }
 
