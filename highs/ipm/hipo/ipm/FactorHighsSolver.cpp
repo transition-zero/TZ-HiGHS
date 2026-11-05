@@ -1,5 +1,7 @@
 #include "FactorHighsSolver.h"
 
+#include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -27,6 +29,11 @@
 #include "util/stringutil.h"
 
 namespace hipo {
+
+// Column count above which a column of A is ordered as an AS border column
+// (see borderOrdering).
+static const Int kBorderColCount = 200;
+static const char* const kMetisBorderString = "metis-border";
 
 // Physical memory in bytes, or a conservative fallback if it is not known.
 static double physicalMemoryBytes() {
@@ -88,6 +95,58 @@ void FactorHighsSolver::clear() {
 // =========================================================================
 // Analyse phase
 // =========================================================================
+
+// Columns of A with more than kBorderColCount nonzeros (e.g. capacity
+// variables with one entry per snapshot) sit in the top separators of a
+// nested dissection of the AS and couple nearly every front up to the root.
+// borderOrdering orders the AS with METIS after leaving out the A entries of
+// these columns, and then puts the columns last, as a dense root border: the
+// fill they cause is then confined to the reach of their rows in the sparse
+// part. Returns nonzero if no column qualifies or on failure; d is the number
+// of border columns.
+Int FactorHighsSolver::borderOrdering(const std::vector<Int>& rows,
+                                      const std::vector<Int>& ptr, Int* perm,
+                                      Int& d) const {
+  const HighsSparseMatrix& A = model_.A();
+  const Int n = A.num_col_;
+  const Int N = ptr.size() - 1;
+  std::vector<char> is_border(N, 0);
+  d = 0;
+  for (Int i = 0; i < n; ++i) {
+    if (A.start_[i + 1] - A.start_[i] > kBorderColCount) {
+      is_border[i] = 1;
+      ++d;
+    }
+  }
+  if (d == 0) return 1;
+
+  // lower triangle of the AS without the A entries of the border columns
+  std::vector<Int> ptr0(N + 1, 0), rows0;
+  rows0.reserve(rows.size());
+  for (Int j = 0; j < N; ++j) {
+    for (Int el = ptr[j]; el < ptr[j + 1]; ++el) {
+      if (is_border[j] && rows[el] >= n) continue;
+      rows0.push_back(rows[el]);
+    }
+    ptr0[j + 1] = rows0.size();
+  }
+  std::vector<Int> full_ptr, full_rows;
+  if (fullFromLower(N, rows0.size(), ptr0.data(), rows0.data(), full_ptr,
+                    full_rows))
+    return 1;
+  std::vector<Int> perm0(N);
+  if (FH_.reorderMetis(N, rows0.size(), full_rows.data(), full_ptr.data(),
+                       perm0.data(), true, options_.random_seed))
+    return 1;
+
+  Int next = 0;
+  for (Int j = 0; j < N; ++j)
+    if (!is_border[perm0[j]]) perm[next++] = perm0[j];
+  for (Int i = 0; i < n; ++i)
+    if (is_border[i]) perm[next++] = i;
+  assert(next == N);
+  return 0;
+}
 
 Int FactorHighsSolver::analyseAS(Symbolic& S) {
   // Perform analyse phase of augmented system and return symbolic factorisation
@@ -518,6 +577,17 @@ Int FactorHighsSolver::chooseOrdering(const std::vector<Int>& rows,
     orderings_to_try.push_back(kHipoMetisString);
 
     // rcm is much worse in general, so no point in trying for now
+
+    // AS with dense columns of A: also try METIS with them as a root border
+    if (nla == "AS") {
+      const HighsSparseMatrix& A = model_.A();
+      for (Int i = 0; i < A.num_col_; ++i) {
+        if (A.start_[i + 1] - A.start_[i] > kBorderColCount) {
+          orderings_to_try.push_back(kMetisBorderString);
+          break;
+        }
+      }
+    }
   }
 
   const Int k = orderings_to_try.size();
@@ -546,6 +616,7 @@ Int FactorHighsSolver::chooseOrdering(const std::vector<Int>& rows,
   std::vector<std::vector<Int>> permutations(k, std::vector<Int>(n));
 
   std::vector<Symbolic> symbolics(k, S);
+  Int border_d = 0;
 
   auto run_ordering_and_analyse = [&](Int i) {
     Int amd_status = 0;
@@ -567,6 +638,15 @@ Int FactorHighsSolver::chooseOrdering(const std::vector<Int>& rows,
           failure[i] = true;
           amd_status = status;
         }
+
+      } else if (orderings_to_try[i] == kMetisBorderString) {
+        Int d = 0;
+        if (borderOrdering(rows, ptr, permutations[i].data(), d))
+          failure[i] = true;
+        border_d = d;
+        logger_.printInfo("AS border ordering: %d columns of A with more "
+                          "than %d nonzeros\n",
+                          (int)d, (int)kBorderColCount);
 
       } else if (orderings_to_try[i] == kHipoRcmString) {
         Int status =
@@ -625,6 +705,42 @@ Int FactorHighsSolver::chooseOrdering(const std::vector<Int>& rows,
         0, k, [&](Int start, Int end) { run_ordering_and_analyse(start); }, 1);
   } else {
     for (Int i = 0; i < k; ++i) run_ordering_and_analyse(i);
+  }
+
+  // The border ordering is kept only if it is clearly cheaper than the
+  // standard orderings (outside the flops tie band), so that instances where
+  // the dense columns do not drive the fill keep their ordering, and only for
+  // the multifrontal factorisation: what it buys is a short critical path
+  // and one dense BLAS-3 root front instead of a chain of large fronts. A
+  // factor that hipo_factor = choose runs on the serial, scalar up-looking
+  // factorisation has neither, and there its smaller flops count only moves
+  // the flops-based IPM policies (refinement, correctors) of the instance.
+  const bool uplooking_forced = options_.factor == kHipoFactorUplooking;
+  const bool multifrontal_forced = options_.factor == kHipoFactorMultifrontal;
+  for (Int i = 0; i < k; ++i) {
+    if (orderings_to_try[i] != kMetisBorderString || failure[i]) continue;
+    if (!multifrontal_forced &&
+        (uplooking_forced ||
+         upLookingPreferred(symbolics[i].flops(), (double)symbolics[i].nz(),
+                            symbolics[i].spops(), (double)n))) {
+      logger_.printInfo("%20s for %s: %.2e, up-looking factor, dropped\n",
+                        orderings_to_try[i].c_str(), nla.c_str(),
+                        symbolics[i].flops());
+      failure[i] = true;
+      continue;
+    }
+    double best_other = kHighsInf;
+    for (Int j = 0; j < k; ++j) {
+      if (j != i && !failure[j])
+        best_other = std::min(best_other, symbolics[j].flops());
+    }
+    if (best_other < kHighsInf &&
+        kOrderingFlopsThresh * symbolics[i].flops() >= best_other) {
+      logger_.printInfo("%20s for %s: %.2e, not clearly cheaper, dropped\n",
+                        orderings_to_try[i].c_str(), nla.c_str(),
+                        symbolics[i].flops());
+      failure[i] = true;
+    }
   }
 
   Int num_success = 0;

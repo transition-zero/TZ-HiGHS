@@ -41,6 +41,8 @@ class FactorHighsSolver : public LinearSolver {
                      const std::vector<Int>& signs, Symbolic& S,
                      std::string& ordering, const std::string& nla);
   Int analyseAS(Symbolic& S);
+  Int borderOrdering(const std::vector<Int>& rows, const std::vector<Int>& ptr,
+                     Int* perm, Int& d) const;
   Int analyseNE(Symbolic& S);
 
  public:

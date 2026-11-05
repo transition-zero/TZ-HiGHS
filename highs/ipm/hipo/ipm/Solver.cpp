@@ -1388,16 +1388,10 @@ isFailure Solver::initialiseLinearSolver() {
 
   LS_->clear();
 
-  // Use uplooking factorisation instead of multifrontal if
-  // - very few operations needed or
-  // - very few nz per column in L or
-  // - multifrontal is dominated by assembly operations
-  const bool should_switch_to_uplooking =
-      LS_->flops() < kUplookFlopsThresh ||
-      LS_->nz() < kUplookNzPerColLower * kkt_->n() ||
-      LS_->flops() < kUplookSpopsRatioLower * LS_->spops() ||
-      (LS_->nz() < kUplookNzPerColUpper * kkt_->n() &&
-       LS_->flops() < kUplookSpopsRatioUpper * LS_->spops());
+  // Use uplooking factorisation instead of multifrontal, see
+  // upLookingPreferred
+  const bool should_switch_to_uplooking = upLookingPreferred(
+      LS_->flops(), LS_->nz(), LS_->spops(), kkt_->n());
 
   bool do_switch;
   if (options_.factor == kHipoFactorMultifrontal)

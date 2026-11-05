@@ -35,6 +35,19 @@ namespace hipo {
 
 enum LinearSolverType { kFactorHighsType = 1, kUpLookingType };
 
+// Whether hipo_factor = choose uses the up-looking factorisation instead of
+// the multifrontal one for a factor with these counts (n = dimension):
+// - very few operations needed or
+// - very few nz per column in L or
+// - multifrontal is dominated by assembly operations
+inline bool upLookingPreferred(double flops, double nz, double spops,
+                               double n) {
+  return flops < kUplookFlopsThresh || nz < kUplookNzPerColLower * n ||
+         flops < kUplookSpopsRatioLower * spops ||
+         (nz < kUplookNzPerColUpper * n &&
+          flops < kUplookSpopsRatioUpper * spops);
+}
+
 class LinearSolver {
  public:
   bool valid_ = false;
