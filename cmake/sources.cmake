@@ -278,6 +278,7 @@ set(hipo_headers
     ipm/hipo/ipm/Iterate.h
     ipm/hipo/ipm/KktMatrix.h
     ipm/hipo/ipm/LinearSolver.h
+    ipm/hipo/ipm/MemoryGuard.h
     ipm/hipo/ipm/Model.h
     ipm/hipo/ipm/Options.h
     ipm/hipo/ipm/PreProcess.h

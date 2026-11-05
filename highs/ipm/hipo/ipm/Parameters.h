@@ -54,6 +54,15 @@ const double kSystemRatioOpsThresh = 1.3;
 const double kSystemRatioOpsMin = 0.1;
 const double kSystemRatioSnThresh = 1.5;
 const double kSystemSymbNzMult = 5.0;
+// NE is not used if its predicted factor storage exceeds this fraction of the
+// physical memory and AS fits; fallback memory size (GB) if it is unknown.
+const double kSystemMemoryFraction = 0.5;
+const double kSystemMemoryFallbackGB = 16.0;
+// NE whose predicted factor storage exceeds this fraction of the memory does
+// not fit next to A, the IPM vectors and the parallel stacks: AS is used if it
+// needs less storage than NE, even if AS does not fit under
+// kSystemMemoryFraction (see MemoryGuard.h).
+const double kSystemMemoryHardFraction = 0.8;
 
 // parameters for choice of parallelism
 const double kParallelLargeFlopsThresh = 1e7;

@@ -9,6 +9,7 @@
 #include "io/Filereader.h"
 #include "ipm/hipo/factorhighs/DenseFact.h"
 #include "ipm/hipo/factorhighs/FactorHighs_c_api.h"
+#include "ipm/hipo/ipm/MemoryGuard.h"
 #include "ipm/hipo/ipm/Solver.h"
 #include "ipm/hipo/ipm/Status.h"
 #include "lp_data/HighsCallback.h"
@@ -527,4 +528,44 @@ TEST_CASE("test-hipo-dual-infeas-certificate", "[highs_hipo]") {
   status = hipoRayTestSolve(lp2, obj);
   REQUIRE((status == HighsModelStatus::kUnbounded ||
            status == HighsModelStatus::kUnboundedOrInfeasible));
+}
+
+TEST_CASE("test-hipo-memory-guard", "[highs_hipo]") {
+  using hipo::NlaMemoryGuard;
+  const double gb = 1024.0 * 1024.0 * 1024.0;
+  // faked memory readings
+  const double ram_252 = 252 * gb;
+
+  // fits everywhere: NE kept
+  REQUIRE(hipo::nlaMemoryGuard(10 * gb, 5 * gb, ram_252) ==
+          NlaMemoryGuard::kKeepNE);
+  // soft limit: NE above half the memory, AS below it
+  REQUIRE(hipo::nlaMemoryGuard(150 * gb, 100 * gb, ram_252) ==
+          NlaMemoryGuard::kASFits);
+  // NE above half but below the hard limit, AS above half: NE kept
+  REQUIRE(hipo::nlaMemoryGuard(150 * gb, 140 * gb, ram_252) ==
+          NlaMemoryGuard::kKeepNE);
+  // as on Mittelmann L2CTA3D: NE 250 GB on 252 GB, AS above half but smaller than NE
+  REQUIRE(hipo::nlaMemoryGuard(250 * gb, 180 * gb, ram_252) ==
+          NlaMemoryGuard::kNEDoesNotFit);
+  // NE does not fit, AS larger still: NE kept
+  REQUIRE(hipo::nlaMemoryGuard(250 * gb, 300 * gb, ram_252) ==
+          NlaMemoryGuard::kKeepNE);
+
+  // container limit below the physical memory
+  REQUIRE(hipo::parseCgroupMemoryLimit("max") == 0.0);
+  REQUIRE(hipo::parseCgroupMemoryLimit("") == 0.0);
+  REQUIRE(hipo::parseCgroupMemoryLimit("8589934592") == 8 * gb);
+  const double cgroup = hipo::parseCgroupMemoryLimit("8589934592\n");
+  REQUIRE(hipo::effectiveMemoryBytes(ram_252, cgroup) == 8 * gb);
+  REQUIRE(hipo::effectiveMemoryBytes(ram_252, 0.0) == ram_252);
+  // cgroup v1 "unlimited" value is above the physical memory
+  REQUIRE(hipo::effectiveMemoryBytes(
+              ram_252, hipo::parseCgroupMemoryLimit("9223372036854771712")) ==
+          ram_252);
+  // NE 7 GB under an 8 GB container limit, AS 5 GB: AS used
+  REQUIRE(hipo::nlaMemoryGuard(7 * gb, 5 * gb, 8 * gb) ==
+          NlaMemoryGuard::kNEDoesNotFit);
+  REQUIRE(hipo::nlaMemoryGuard(7 * gb, 5 * gb, ram_252) ==
+          NlaMemoryGuard::kKeepNE);
 }

@@ -1,9 +1,25 @@
 #include "FactorHighsSolver.h"
 
+#include <cstring>
+#include <fstream>
 #include <limits>
+#include <string>
 #include <thread>
 
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#include <sys/types.h>
+#elif defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#elif defined(__unix__)
+#include <unistd.h>
+#endif
+
 #include "HighsExternalApi.h"
+#include "MemoryGuard.h"
 #include "Status.h"
 #include "ipm/hipo/auxiliary/Auxiliary.h"
 #include "ipm/hipo/auxiliary/Logger.h"
@@ -11,6 +27,42 @@
 #include "util/stringutil.h"
 
 namespace hipo {
+
+// Physical memory in bytes, or a conservative fallback if it is not known.
+static double physicalMemoryBytes() {
+  double bytes = 0.0;
+#ifdef __APPLE__
+  uint64_t mem = 0;
+  size_t len = sizeof(mem);
+  if (sysctlbyname("hw.memsize", &mem, &len, nullptr, 0) == 0)
+    bytes = (double)mem;
+#elif defined(_WIN32)
+  MEMORYSTATUSEX st;
+  st.dwLength = sizeof(st);
+  if (GlobalMemoryStatusEx(&st)) bytes = (double)st.ullTotalPhys;
+#elif defined(_SC_PHYS_PAGES) && defined(_SC_PAGE_SIZE)
+  long pages = sysconf(_SC_PHYS_PAGES);
+  long page_size = sysconf(_SC_PAGE_SIZE);
+  if (pages > 0 && page_size > 0) bytes = (double)pages * (double)page_size;
+#endif
+#ifdef __linux__
+  // In a container, the cgroup memory limit can be below the physical memory
+  // (cgroup v2, then v1); sysconf does not see it.
+  double cgroup_limit = 0.0;
+  for (const char* path : {"/sys/fs/cgroup/memory.max",
+                           "/sys/fs/cgroup/memory/memory.limit_in_bytes"}) {
+    std::ifstream file(path);
+    std::string text;
+    if (file && std::getline(file, text)) {
+      cgroup_limit = parseCgroupMemoryLimit(text);
+      break;
+    }
+  }
+  bytes = effectiveMemoryBytes(bytes, cgroup_limit);
+#endif
+  if (bytes <= 0.0) bytes = kSystemMemoryFallbackGB * 1024.0 * 1024.0 * 1024.0;
+  return bytes;
+}
 
 FactorHighsSolver::FactorHighsSolver(KktMatrix& kkt, Options& options,
                                      const Model& model,
@@ -411,6 +463,26 @@ Int FactorHighsSolver::chooseNla() {
     } else {
       options_.nla = kHipoNormalEqString;
       log_stream << textline("Newton system:") << "NE preferred\n";
+
+      // Memory guard (MemoryGuard.h): if the NE factor would take too much
+      // of the memory and AS fits, or NE does not fit at all and AS needs
+      // less, use AS.
+      const double ram = physicalMemoryBytes();
+      const NlaMemoryGuard guard =
+          nlaMemoryGuard(symb_NE.storage(), symb_AS.storage(), ram);
+      if (guard != NlaMemoryGuard::kKeepNE) {
+        options_.nla = kHipoAugmentedString;
+        const double gb = 1024.0 * 1024.0 * 1024.0;
+        log_stream.str("");
+        log_stream << textline("Newton system:")
+                   << (guard == NlaMemoryGuard::kASFits
+                           ? "AS preferred (NE factor too large for memory: NE "
+                           : "AS preferred (NE factor does not fit in memory: "
+                             "NE ")
+                   << fix(symb_NE.storage() / gb, 0, 2) << " GB, AS "
+                   << fix(symb_AS.storage() / gb, 0, 2) << " GB, RAM "
+                   << fix(ram / gb, 0, 2) << " GB)\n";
+      }
     }
   }
 
