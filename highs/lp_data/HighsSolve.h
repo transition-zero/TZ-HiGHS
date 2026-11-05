@@ -23,6 +23,10 @@ HighsStatus solveQp(HighsQpSolverObject& solver_object,
                     const std::string& message);
 
 HighsStatus solveUnconstrainedLp(HighsLpSolverObject& solver_object);
+HighsInt crossoverCleanupSimplexStrategy(const HighsOptions& options,
+                                         const HighsLp& lp,
+                                         const HighsBasis& basis,
+                                         const HighsSolution& solution);
 HighsStatus solveUnconstrainedLp(const HighsOptions& options, const HighsLp& lp,
                                  HighsModelStatus& model_status,
                                  HighsInfo& highs_info, HighsSolution& solution,

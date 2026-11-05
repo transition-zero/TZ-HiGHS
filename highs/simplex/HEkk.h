@@ -209,6 +209,10 @@ class HEkk {
   HighsInt previous_iteration_cycling_detected;
 
   bool solve_bailout_;
+  // Set while cleaning up a basic solution from crossover: dual
+  // simplex then uses Devex rather than computing exact initial
+  // steepest edge weights if phase 2 is forced
+  bool crossover_cleanup_ = false;
   bool called_return_from_solve_;
   SimplexAlgorithm exit_algorithm_;
   HighsInt return_primal_solution_status_;

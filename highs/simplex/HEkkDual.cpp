@@ -69,6 +69,22 @@ HighsStatus HEkkDual::solve(const bool pass_force_phase2) {
   force_phase2 = pass_force_phase2 ||
                  info.max_dual_infeasibility * info.max_dual_infeasibility <
                      ekk_instance_.options_->dual_feasibility_tolerance;
+  // After crossover, the max rule above can miss a basis whose
+  // unperturbed dual infeasibilities are few and small in total, but
+  // with one large value. Force phase 2 if their count is at most 5%
+  // of the nonbasic variables and their sum is at most 1, and then
+  // don't perturb costs, since phase 2 shifts the few infeasibilities
+  bool cleanup_rule_fired = false;
+  if (ekk_instance_.crossover_cleanup_) {
+    const HighsInt num_tot = solver_num_col + solver_num_row;
+    HighsInt num_nonbasic = 0;
+    for (HighsInt iVar = 0; iVar < num_tot; iVar++)
+      if (ekk_instance_.basis_.nonbasicFlag_[iVar]) num_nonbasic++;
+    const bool rule = info.num_dual_infeasibilities <= 0.05 * num_nonbasic &&
+                      info.sum_dual_infeasibilities <= 1.0;
+    cleanup_rule_fired = rule && !force_phase2;
+    if (rule) force_phase2 = true;
+  }
   // Within the MIP solver, unless the basis supplied was alien, the
   // simplex solver should be able to start from dual feasibility, so
   // possibly debug this property. Note that debug_dual_feasible is
@@ -119,7 +135,7 @@ HighsStatus HEkkDual::solve(const bool pass_force_phase2) {
                 info.sum_primal_infeasibilities);
 
   // Perturb costs according to whether the solution is near-optimal
-  const bool perturb_costs = !near_optimal;
+  const bool perturb_costs = !near_optimal && !cleanup_rule_fired;
   if (!perturb_costs)
     highsLogDev(options.log_options, HighsLogType::kDetailed,
                 "Near-optimal, so don't use cost perturbation\n");
@@ -155,7 +171,13 @@ HighsStatus HEkkDual::solve(const bool pass_force_phase2) {
         status.has_dual_steepest_edge_weights = true;
       } else {
         // Non-logical basis
-        if (near_optimal) {
+        // After crossover, the basis is close to optimal if its dual
+        // infeasibilities are small enough to force phase 2
+        const bool crossover_near_optimal =
+            ekk_instance_.crossover_cleanup_ && force_phase2 &&
+            ekk_instance_.info_.dual_edge_weight_strategy ==
+                kSimplexEdgeWeightStrategyChoose;
+        if (near_optimal || crossover_near_optimal) {
           // Use Devex rather than compute steepest edge weights
           highsLogDev(
               options.log_options, HighsLogType::kDetailed,

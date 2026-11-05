@@ -155,7 +155,14 @@ HighsStatus solveLp(HighsLpSolverObject& solver_object,
           // returned by HiPO/IPX
           highsLogUser(options.log_options, HighsLogType::kWarning,
                        "IPM solution is imprecise, so clean up with simplex\n");
+          const HighsInt simplex_strategy = options.simplex_strategy;
+          options.simplex_strategy = crossoverCleanupSimplexStrategy(
+              options, solver_object.lp_, solver_object.basis_,
+              solver_object.solution_);
+          solver_object.ekk_instance_.crossover_cleanup_ = true;
           return_status = simplexSolve();
+          solver_object.ekk_instance_.crossover_cleanup_ = false;
+          options.simplex_strategy = simplex_strategy;
           if (return_status == HighsStatus::kError) return return_status;
         }  // options.run_crossover == kHighsOnString
            // clang-format off
@@ -172,6 +179,29 @@ HighsStatus solveLp(HighsLpSolverObject& solver_object,
       HighsDebugStatus::kLogicalError)
     return_status = HighsStatus::kError;
   return return_status;
+}
+
+// Simplex strategy for the clean-up of a basic solution from
+// crossover. If it has no primal infeasibilities, its few dual
+// infeasibilities are best removed by primal simplex: dual simplex
+// would perturb the costs, lose primal feasibility and need many
+// iterations to regain it. Only the default simplex strategy is
+// overridden
+HighsInt crossoverCleanupSimplexStrategy(const HighsOptions& options,
+                                         const HighsLp& lp,
+                                         const HighsBasis& basis,
+                                         const HighsSolution& solution) {
+  const HighsInt simplex_strategy = options.simplex_strategy;
+  if (simplex_strategy != kSimplexStrategyDual || !basis.valid ||
+      !solution.value_valid)
+    return simplex_strategy;
+  HighsInfo info;
+  getKktFailures(options, false, lp, lp.col_cost_, solution, info);
+  if (info.num_primal_infeasibilities != 0) return simplex_strategy;
+  highsLogUser(options.log_options, HighsLogType::kInfo,
+               "Crossover basis is primal feasible, so clean up with primal "
+               "simplex\n");
+  return kSimplexStrategyPrimal;
 }
 
 // Solves an unconstrained LP without scaling, setting HighsBasis, HighsSolution
