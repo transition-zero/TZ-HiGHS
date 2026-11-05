@@ -1114,6 +1114,104 @@ shouldTerminate Solver::checkStagnation() {
   return stagnation;
 }
 
+bool Solver::primalInfeasibilityCertified() const {
+  // Farkas: Ax = b, lb <= x <= ub is infeasible if b^T y > sup y^T A x over
+  // the bounds. The free variables' bounds are artificial (adjustFreeVars
+  // moves them): infinite here.
+  const std::vector<double>& y = it_->y;
+  double y_norm = 0.0;
+  for (Int i = 0; i < m_; ++i) y_norm = std::max(y_norm, std::abs(y[i]));
+  if (!(y_norm > 0.0) || !std::isfinite(y_norm)) return false;
+
+  std::vector<HighsBool> is_free(n_, false);
+  for (Int j : model_.freeVars()) is_free[j] = true;
+
+  const HighsSparseMatrix& A = model_.A();
+  double sup = 0.0;
+  for (Int j = 0; j < n_; ++j) {
+    double w = 0.0;
+    for (Int el = A.start_[j]; el < A.start_[j + 1]; ++el)
+      w += A.value_[el] * y[A.index_[el]];
+    const double lb = is_free[j] ? -kHighsInf : model_.lb(j);
+    const double ub = is_free[j] ? kHighsInf : model_.ub(j);
+    const double bound = w > 0.0 ? ub : lb;
+    if (std::isfinite(bound)) {
+      sup += w * bound;
+      continue;
+    }
+    // no bound on this side: the ray needs (A^T y)_j = 0 there, up to the
+    // c_j and the dual residual r4_j of A^T y = c - zl + zu - r4 (z = 0 on
+    // this side), which y / |y| loses as y grows
+    const double c = model_.c()[j];
+    const double tol =
+        kInfeasCertZeroTol * y_norm * std::max(1.0, model_.infNormCols(j)) +
+        std::abs(it_->res.r4[j]);
+    if (w > std::max(c, 0.0) + tol || w < std::min(c, 0.0) - tol)
+      return false;
+  }
+
+  double by = 0.0;
+  double b_norm = 0.0;
+  for (Int i = 0; i < m_; ++i) {
+    by += model_.b()[i] * y[i];
+    b_norm = std::max(b_norm, std::abs(model_.b()[i]));
+  }
+  return by - sup > kInfeasCertMargin * y_norm * (1.0 + b_norm);
+}
+
+bool Solver::dualInfeasibilityCertified() const {
+  // Ray: A d = 0, c^T d < 0, d in the recession cone of the bounds (d_j >= 0
+  // with only a lower bound, <= 0 with only an upper bound, 0 if boxed). The
+  // candidate is the last primal direction projected onto that cone. The
+  // free variables' bounds are artificial (adjustFreeVars moves them):
+  // infinite here.
+  const std::vector<double>& dx = it_->delta.x;
+  if ((Int)dx.size() != n_) return false;
+
+  std::vector<HighsBool> is_free(n_, false);
+  for (Int j : model_.freeVars()) is_free[j] = true;
+
+  std::vector<double> d(n_, 0.0);
+  double d_norm = 0.0;
+  double c_norm = 0.0;
+  double cd = 0.0;
+  for (Int j = 0; j < n_; ++j) {
+    const bool has_lb = !is_free[j] && std::isfinite(model_.lb(j));
+    const bool has_ub = !is_free[j] && std::isfinite(model_.ub(j));
+    double v = dx[j];
+    if (has_lb && has_ub)
+      v = 0.0;
+    else if (has_lb)
+      v = std::max(v, 0.0);
+    else if (has_ub)
+      v = std::min(v, 0.0);
+    d[j] = v;
+    d_norm = std::max(d_norm, std::abs(v));
+    c_norm = std::max(c_norm, std::abs(model_.c()[j]));
+    cd += model_.c()[j] * v;
+  }
+  if (!(d_norm > 0.0) || !std::isfinite(d_norm)) return false;
+  if (!(cd < -kInfeasCertMargin * d_norm * std::max(1.0, c_norm)))
+    return false;
+
+  const HighsSparseMatrix& A = model_.A();
+  std::vector<double> ad(m_, 0.0);
+  std::vector<double> row_norm(m_, 0.0);
+  for (Int j = 0; j < n_; ++j) {
+    for (Int el = A.start_[j]; el < A.start_[j + 1]; ++el) {
+      const Int i = A.index_[el];
+      ad[i] += A.value_[el] * d[j];
+      row_norm[i] = std::max(row_norm[i], std::abs(A.value_[el]));
+    }
+  }
+  for (Int i = 0; i < m_; ++i) {
+    if (std::abs(ad[i]) >
+        kInfeasCertZeroTol * d_norm * std::max(1.0, row_norm[i]))
+      return false;
+  }
+  return true;
+}
+
 shouldTerminate Solver::checkBadIter() {
   bool terminate = false;
   bool stagnation = iter_ > 0 ? checkStagnation() : false;
@@ -1135,6 +1233,24 @@ shouldTerminate Solver::checkBadIter() {
         it_->pobj < -std::max(std::abs(it_->dobj) * kDivergeTol, 1.0);
     bool dobj_is_larger =
         it_->dobj > std::max(std::abs(it_->pobj) * kDivergeTol, 1.0);
+
+    // A diverging dual objective also comes from y growing by r1 / Rd on
+    // rows whose residual the regularisation absorbs, on a feasible problem:
+    // without a Farkas certificate, handle the iterate as a stagnation
+    if (!pobj_is_larger && dobj_is_larger && !primalInfeasibilityCertified()) {
+      logger_.print(
+          "Dual objective diverging without an infeasibility certificate\n");
+      dobj_is_larger = false;
+      stagnation = true;
+    }
+
+    // Likewise a diverging primal objective needs a primal ray (LPs only)
+    if (pobj_is_larger && !model_.qp() && !dualInfeasibilityCertified()) {
+      logger_.print(
+          "Primal objective diverging without an unboundedness certificate\n");
+      pobj_is_larger = false;
+      stagnation = true;
+    }
 
     if (pobj_is_larger) {
       // problem is likely to be primal unbounded, i.e. dual infeasible

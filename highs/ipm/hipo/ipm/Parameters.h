@@ -11,6 +11,22 @@ const double kIpmTolDefault = 1e-8;
 const Int kMaxBadIter = 5;
 const double kDivergeTol = 1e3;
 
+// Primal infeasibility verdict (dual objective diverging): y is accepted as a
+// Farkas certificate only if, with the artificial bounds of free variables
+// taken as infinite, (A^T y)_j is within kInfeasCertZeroTol * |y|_inf *
+// max(1, |A_j|_inf) + |r4_j| of [min(c_j, 0), max(c_j, 0)] on every side
+// without a bound (A^T y = c - zl + zu - r4, with z = 0 there), and b^T y
+// exceeds sup { y^T A x : lb <= x <= ub } by more than kInfeasCertMargin *
+// |y|_inf * (1 + |b|_inf).
+// Dual infeasibility verdict (primal objective diverging, LPs): the last
+// primal direction dx, projected onto the recession cone of the bounds (free
+// variables' artificial bounds taken as infinite), is accepted as a ray d
+// only if |(A d)_i| <= kInfeasCertZeroTol * |d|_inf * max(1, |A_i|_inf) on
+// every row and c^T d < -kInfeasCertMargin * |d|_inf * max(1, |c|_inf).
+// Without a certificate, the iterate is handled as a stagnation.
+const double kInfeasCertZeroTol = 1e-7;
+const double kInfeasCertMargin = 1e-9;
+
 // parameters for correctors
 const double kGammaCorrector = 0.1;
 const double kSigmaAffine = 0.01;

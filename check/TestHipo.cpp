@@ -419,3 +419,65 @@ TEST_CASE("test-hipo-bk-2x2-sign", "[highs_hipo]") {
   }
   FactorHighs_terminate();
 }
+
+static HighsModelStatus hipoRayTestSolve(const HighsLp& lp, double& obj) {
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  h.setOptionValue("solver", "hipo");
+  h.setOptionValue("presolve", "off");
+  h.run();
+  obj = h.getInfo().objective_function_value;
+  const HighsModelStatus status = h.getModelStatus();
+  h.resetGlobalScheduler(true);
+  return status;
+}
+
+TEST_CASE("test-hipo-dual-infeas-certificate", "[highs_hipo]") {
+  // min -x0 - x2 + c1 x1
+  // s.t. x0 - x1 = 1, x2 + x3 <= 5, 0 <= x0 <= ub0, x1, x2, x3 >= 0
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {-1, 0, -1, 0};
+  lp.col_lower_ = {0, 0, 0, 0};
+  lp.col_upper_ = {kHighsInf, kHighsInf, kHighsInf, kHighsInf};
+  lp.row_lower_ = {1, -kHighsInf};
+  lp.row_upper_ = {1, 5};
+  lp.a_matrix_.start_ = {0, 1, 2, 3, 4};
+  lp.a_matrix_.index_ = {0, 0, 1, 1};
+  lp.a_matrix_.value_ = {1, -1, 1, 1};
+  lp.a_matrix_.format_ = MatrixFormat::kColwise;
+  double obj;
+
+  // unbounded: ray x0 = x1 -> inf
+  HighsModelStatus status = hipoRayTestSolve(lp, obj);
+  REQUIRE((status == HighsModelStatus::kUnbounded ||
+           status == HighsModelStatus::kUnboundedOrInfeasible));
+
+  // bounded, with a large upper bound on x0: the primal objective diverges
+  // from the dual one along a direction that leaves the box, which is no ray
+  lp.col_upper_[0] = 1e12;
+  lp.col_cost_[1] = 0.999;
+  status = hipoRayTestSolve(lp, obj);
+  REQUIRE(status == HighsModelStatus::kOptimal);
+  const double expected_obj = -0.001 * 1e12 - 0.999;
+  REQUIRE(std::abs(obj - expected_obj) / std::abs(expected_obj) < 1e-6);
+
+  // unbounded along free variables: x0 = x2 -> -inf
+  HighsLp lp2;
+  lp2.num_col_ = 3;
+  lp2.num_row_ = 2;
+  lp2.col_cost_ = {1, 1, 0};
+  lp2.col_lower_ = {-kHighsInf, 0, -kHighsInf};
+  lp2.col_upper_ = {kHighsInf, 10, kHighsInf};
+  lp2.row_lower_ = {0, -kHighsInf};
+  lp2.row_upper_ = {0, 4};
+  lp2.a_matrix_.start_ = {0, 1, 2, 4};
+  lp2.a_matrix_.index_ = {0, 1, 0, 1};
+  lp2.a_matrix_.value_ = {1, 1, -1, 1};
+  lp2.a_matrix_.format_ = MatrixFormat::kColwise;
+  status = hipoRayTestSolve(lp2, obj);
+  REQUIRE((status == HighsModelStatus::kUnbounded ||
+           status == HighsModelStatus::kUnboundedOrInfeasible));
+}

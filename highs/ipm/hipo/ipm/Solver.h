@@ -281,6 +281,8 @@ class Solver {
   // ===================================================================================
   shouldTerminate checkStagnation();
   shouldTerminate checkBadIter();
+  bool primalInfeasibilityCertified() const;
+  bool dualInfeasibilityCertified() const;
 
   // ===================================================================================
   // Check the termination criterion:
