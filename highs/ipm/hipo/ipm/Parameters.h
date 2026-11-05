@@ -50,6 +50,10 @@ const double kInfeasCertMargin = 1e-9;
 const double kGammaCorrector = 0.1;
 const double kSigmaAffine = 0.01;
 const Int kMaxCorrectors = 10;
+// minimum number of correctors when the factorise/solve cost ratio is at least
+// kCorrectorsFloorRatio
+const Int kCorrectorsFloor = 2;
+const double kCorrectorsFloorRatio = 0.4;
 const double kMccIncreaseAlpha = 0.1;
 const double kMccIncreaseMin = 0.1;
 const double kSmallProduct = 1e-3;

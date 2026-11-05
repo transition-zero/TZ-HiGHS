@@ -2119,6 +2119,14 @@ void Solver::chooseNumberOfCorrectors() {
 
     info_.correctors = std::floor(thresh);
     info_.correctors = std::max(info_.correctors, (Int)1);
+
+    // When the factorisation is not negligible compared to the solves, an
+    // extra corrector costs little relative to the iteration it saves: use at
+    // least kCorrectorsFloor correctors. Solve-dominated problems have ratio
+    // well below kCorrectorsFloorRatio and keep the count above.
+    if (ratio >= kCorrectorsFloorRatio)
+      info_.correctors = std::max(info_.correctors, kCorrectorsFloor);
+
     info_.correctors = std::min(info_.correctors, kMaxCorrectors);
 
   } else {
