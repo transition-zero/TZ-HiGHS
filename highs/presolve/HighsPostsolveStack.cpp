@@ -1714,11 +1714,18 @@ void HighsPostsolveStack::ZeroObjSingletonContinuousCol::undo(
     // with the row between its bound basic
     double act_with_col_at_lower = static_cast<double>(act + coef * lb);
     double act_with_col_at_upper = static_cast<double>(act + coef * ub);
-    if (act_with_col_at_lower >= origRowLower - primal_tol &&
-        act_with_col_at_lower <= origRowUpper + primal_tol) {
+    const bool lower_ok = act_with_col_at_lower >= origRowLower - primal_tol &&
+                          act_with_col_at_lower <= origRowUpper + primal_tol;
+    const bool upper_ok = act_with_col_at_upper >= origRowLower - primal_tol &&
+                          act_with_col_at_upper <= origRowUpper + primal_tol;
+    // Without a basis (primal-dual postsolve), the row dual may be
+    // nonzero, so the column dual -coef * row_dual is nonzero: prefer
+    // the bound at which it has the correct sign
+    const bool prefer_upper = !basis.valid && solution.dual_valid &&
+                              -coef * solution.row_dual[row] < 0;
+    if (lower_ok && !(prefer_upper && upper_ok)) {
       col_at_lower = true;
-    } else if (act_with_col_at_upper >= origRowLower - primal_tol &&
-               act_with_col_at_upper <= origRowUpper + primal_tol) {
+    } else if (upper_ok) {
       col_at_upper = true;
     } else {
       // Otherwise, there will be a column value for which the row is at a bound
@@ -1749,8 +1756,16 @@ void HighsPostsolveStack::ZeroObjSingletonContinuousCol::undo(
     // Column takes value between its bounds and inherits any basic status from
     // the row
     if (solution.dual_valid) {
-      solution.col_dual[col] = 0;
-      solution.row_dual[row] = 0;
+      if (basis.valid) {
+        solution.col_dual[col] = 0;
+        solution.row_dual[row] = 0;
+      } else {
+        // Without a basis the row dual need not be zero, and zeroing
+        // it would create dual residual errors in all the other
+        // columns of the row, so retain it and give the column the
+        // corresponding (small) dual value
+        solution.col_dual[col] = -coef * solution.row_dual[row];
+      }
     }
     if (basis.valid) {
       basis.row_status[row] =
