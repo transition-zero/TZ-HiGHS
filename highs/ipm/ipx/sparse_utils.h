@@ -43,6 +43,16 @@ Int DepthFirstSearch(Int istart, const Int* Ap, const Int* Ai,
 // @work2 size m+1 workspace.
 // @work3 size m+1 workspace.
 //
+// @failed optional (may be NULL) array of size n. If given, a column j with
+//         marked[j] >= 0 and failed[marked[j]] != 0 was visited in an earlier
+//         search that failed and is skipped: when columns are only ever added
+//         to the matching through AugmentingPath with the same @marked and
+//         @failed arrays, and the caller sets failed[jstart] = 1 after each
+//         failed search, no augmenting path can pass through such a column
+//         (it reaches no unmatched row, and later augmentations never touch the
+//         rows and columns it reaches). Skipping them does not change the
+//         result, only the cost of later failed searches.
+//
 // Returns true if the matching was extended.
 //
 // The code has been copied and adapted from cs_augment.c, included in the
@@ -51,7 +61,8 @@ Int DepthFirstSearch(Int istart, const Int* Ap, const Int* Ai,
 // [1] T. Davis, "Direct methods for sparse linear systems" (2006)
 //
 bool AugmentingPath(Int jstart, const Int* Ap, const Int* Ai, Int* jmatch,
-                    Int* cheap, Int* marked, Int* work, Int* work2, Int* work3);
+                    Int* cheap, Int* marked, Int* work, Int* work2, Int* work3,
+                    const char* failed = nullptr);
 
 }  // namespace ipx
 

@@ -38,7 +38,8 @@ Int DepthFirstSearch(Int istart, const Int* Ap, const Int* Ai,
 }
 
 bool AugmentingPath(Int jstart, const Int* Ap, const Int* Ai, Int* jmatch,
-                    Int* cheap, Int* marked, Int* work, Int* work2, Int* work3){
+                    Int* cheap, Int* marked, Int* work, Int* work2, Int* work3,
+                    const char* failed){
     // istack holds row indices without duplicates.
     // jstack holds jstart and up to m indices from jmatch.
     // pstack holds the corresponding column pointers.
@@ -72,11 +73,15 @@ bool AugmentingPath(Int jstart, const Int* Ap, const Int* Ai, Int* jmatch,
             if (jmatch[i] < -1) // row to be ignored
                 continue;
             assert(jmatch[i] >= 0);
-            if (marked[jmatch[i]] == jstart)
+            const Int jnext = jmatch[i];
+            if (marked[jnext] == jstart)
                 continue;
+            if (failed && marked[jnext] >= 0 && failed[marked[jnext]])
+                continue; // visited by a failed search: dead end
+
             pstack[head] = p+1;
             istack[head] = i;
-            jstack[++head] = jmatch[i]; // continue augmenting path here
+            jstack[++head] = jnext; // continue augmenting path here
             break;
         }
         if (p == Ap[j+1])

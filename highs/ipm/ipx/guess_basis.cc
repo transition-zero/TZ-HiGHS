@@ -168,6 +168,10 @@ static void ProcessRemaining(const Control& control, const Model& model,
             jmatch[i] = -2;
     }
     std::vector<Int> marked(n+m, -1);
+    // failed[j] != 0 if the search from column j failed. Columns visited by a
+    // failed search can never be on an augmenting path later, so the next
+    // searches skip them (same matching, failed searches cost O(nnz) in total).
+    std::vector<char> failed(n+m, 0);
     const Int* Ap = AI.colptr();
     const Int* Ai = AI.rowidx();
     std::vector<Int> cheap(Ap, Ap+n+m);
@@ -182,11 +186,12 @@ static void ProcessRemaining(const Control& control, const Model& model,
             break;
         bool matched = AugmentingPath(j, Ap, Ai, jmatch.data(), cheap.data(),
                                       marked.data(), work.data(), work2.data(),
-                                      work3.data());
+                                      work3.data(), failed.data());
         if (matched) {
             basis->push_back(j);
             num_matched++;
         } else {
+            failed[j] = 1;
             num_failed++;
         }
         if (num_failed >= 10*(m-(Int)basis->size()))
