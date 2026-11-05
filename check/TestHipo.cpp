@@ -243,6 +243,53 @@ TEST_CASE("test-hipo-linear-solver", "[highs_hipo]") {
   FactorHighs_terminate();
 }
 
+TEST_CASE("test-hipo-rowless", "[highs_hipo]") {
+  // HiPO removes fixed columns and then empty rows, so its internal model can
+  // have no rows (m = 0) or no rows and no columns (m = n = 0), although the
+  // original LP has a nonzero matrix. Check every Newton system option.
+  //
+  // min   x0 + x1 (+ x2)
+  // s.t.  x0      >= 1
+  //       x0 + x1 <= 5
+  //       x0 = 2, x1 = 1 fixed, 0 <= x2 <= 10 (first case only)
+
+  for (HighsInt num_col : {3, 2}) {
+    HighsLp lp;
+    lp.num_col_ = num_col;
+    lp.num_row_ = 2;
+    lp.col_cost_ = {1, 1};
+    lp.col_lower_ = {2, 1};
+    lp.col_upper_ = {2, 1};
+    if (num_col == 3) {
+      lp.col_cost_.push_back(1);
+      lp.col_lower_.push_back(0);
+      lp.col_upper_.push_back(10);
+    }
+    lp.row_lower_ = {1, -kHighsInf};
+    lp.row_upper_ = {+kHighsInf, 5};
+    lp.a_matrix_.format_ = MatrixFormat::kColwise;
+    lp.a_matrix_.start_ = {0, 2, 3};
+    lp.a_matrix_.index_ = {0, 1, 1};
+    lp.a_matrix_.value_ = {1, 1, 1};
+    if (num_col == 3) lp.a_matrix_.start_.push_back(3);
+
+    for (const std::string& system :
+         {kHighsChooseString, kHipoNormalEqString, kHipoAugmentedString}) {
+      Highs h;
+      h.setOptionValue("output_flag", dev_run);
+      REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+      h.setOptionValue("solver", "hipo");
+      h.setOptionValue("presolve", "off");
+      h.setOptionValue(kHipoSystemString, system);
+      REQUIRE(h.run() == HighsStatus::kOk);
+      REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+      REQUIRE(std::abs(h.getInfo().objective_function_value - 3) < 1e-6);
+    }
+  }
+  Highs h;
+  h.resetGlobalScheduler(true);
+}
+
 TEST_CASE("test-hipo-serial-blas", "[highs_hipo]") {
   // Test that HiPO forces OpenBLAS to run in serial, unless
   // hipo_serial_blas is false
