@@ -2,3 +2,6 @@ HIGHS_MAJOR=1
 HIGHS_MINOR=16
 HIGHS_PATCH=0
 #PRE_RELEASE=YES
+# TZ-HiGHS release version: keep equal to the version (before the '+')
+# in pyproject.toml and highspy-extras/pyproject.toml
+TZ_HIGHS_VERSION=1.0.0

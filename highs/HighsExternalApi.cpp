@@ -69,6 +69,10 @@ bool HighsExternalApi::tryLoad(const std::string& directory,
         // Check ABI compatibility
         std::string highs_version = STRINGFY(HIGHS_VERSION_MAJOR) "." STRINGFY(
             HIGHS_VERSION_MINOR) "." STRINGFY(HIGHS_VERSION_PATCH);
+#ifdef TZ_HIGHS_VERSION
+        // TZ-HiGHS changes the extras ABI: never load upstream extras
+        highs_version += "+tz" TZ_HIGHS_VERSION;
+#endif
 
         std::string extras_version =
             inst.library_.call<get_version_t>("HighsExtras_getVersion");

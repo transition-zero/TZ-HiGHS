@@ -23,4 +23,19 @@ function(set_version VERSION BASE_DIR)
   endif()
 
   set(${VERSION} "${MAJOR}.${MINOR}.${PATCH}" PARENT_SCOPE)
+
+  # TZ-HiGHS fork version (Version.txt), separate from the upstream HiGHS
+  # version above, which stays the upstream base the fork is built on
+  file(STRINGS "${BASE_DIR}/Version.txt" TZ_VERSION_STR REGEX "^TZ_HIGHS_VERSION=")
+  string(REGEX REPLACE "^TZ_HIGHS_VERSION=" "" TZ_VERSION "${TZ_VERSION_STR}")
+  if(NOT TZ_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")
+    message(FATAL_ERROR "Version.txt: bad or missing TZ_HIGHS_VERSION")
+  endif()
+  # A Python build must package the same fork version as Version.txt
+  if(DEFINED SKBUILD_PROJECT_VERSION AND
+     NOT SKBUILD_PROJECT_VERSION STREQUAL TZ_VERSION)
+    message(FATAL_ERROR "pyproject.toml version ${SKBUILD_PROJECT_VERSION} "
+      "does not match TZ_HIGHS_VERSION=${TZ_VERSION} in Version.txt")
+  endif()
+  set(TZ_HIGHS_VERSION "${TZ_VERSION}" PARENT_SCOPE)
 endfunction()

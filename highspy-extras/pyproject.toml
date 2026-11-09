@@ -7,9 +7,11 @@ build-backend = "build_backend"
 backend-path = ["."]
 
 [project]
-name = "highspy-extras"
-version = "1.16.0"
-description = "HiGHS external dependencies extension for highspy"
+# TZ-HiGHS build of highspy-extras (module name stays `highspy_extras`); it
+# carries the fork's METIS changes and only loads with a TZ-HiGHS highspy
+name = "tz-highspy-extras"
+version = "1.0.0+highs1.16.0"
+description = "TZ-HiGHS external dependencies extension for highspy (fork of highspy-extras)"
 authors = [{ name = "HiGHS developers", email = "highsopt@gmail.com" }]
 readme = "README.md"
 license = "Apache-2.0 AND BSD-3-Clause"
@@ -34,13 +36,17 @@ classifiers = [
 test = ["pytest"]
 
 [project.urls]
-"Source Code" = "https://github.com/ERGO-Code/HiGHS"
-"Bug Tracker" = "https://github.com/ERGO-Code/HiGHS/issues"
+"Source Code" = "https://github.com/transition-zero/TZ-HiGHS"
+"Bug Tracker" = "https://github.com/transition-zero/TZ-HiGHS/issues"
+"Upstream HiGHS" = "https://github.com/ERGO-Code/HiGHS"
 
 [tool.scikit-build]
 build.verbose = true
 wheel.expand-macos-universal-tags = true
 wheel.packages = ["highspy_extras"]
+# The extras hold no Python extension (highspy_extras loads the library with
+# ctypes), so one py3-none wheel per platform serves every Python version
+wheel.py-api = "py3"
 wheel.exclude = ["include", "lib*/", "bin", "LICENSE.txt", "README.md"]
 
 # Files to include in the SDist even if they are skipped by default. Supports

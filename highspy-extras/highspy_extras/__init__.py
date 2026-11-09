@@ -11,7 +11,7 @@ from pathlib import Path
 
 __all__ = ["__version__", "HighsExtrasFeatureInfo", "library"]
 
-__version__ = version("highspy-extras")
+__version__ = version("tz-highspy-extras")
 _PACKAGE_DIR = Path(__file__).resolve().parent
 
 

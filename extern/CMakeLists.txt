@@ -67,7 +67,10 @@ target_include_directories(highs_extras PUBLIC
     $<BUILD_INTERFACE:${PROJECT_BINARY_DIR}>
     $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}>)
 
-target_compile_definitions(highs_extras PRIVATE HIGHS_EXTRAS_VERSION="${VERSION}")
+# The ABI tag carries the fork version: the fork changes the extras ABI
+# (METIS_NOPTIONS), so upstream and TZ-HiGHS libraries must not load each other
+target_compile_definitions(highs_extras PRIVATE
+    HIGHS_EXTRAS_VERSION="${VERSION}+tz${TZ_HIGHS_VERSION}")
 
 if(MSVC)
   target_compile_options(highs_extras PRIVATE "/bigobj")

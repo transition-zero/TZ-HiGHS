@@ -6,12 +6,17 @@ import highspy_extras
 
 class TestHighsPyExtras(unittest.TestCase):
     def test_version(self):
-        # Ensure the library version matches the release part of the package version,
-        # e.g., "1.16.0.dev1" -> "1.16.0"
-        package_release = re.match(r"\d+(?:\.\d+)*", highspy_extras.__version__)
-        if package_release is None:
-            self.fail(f"Could not parse a release version from {highspy_extras.__version__!r}")
-        self.assertEqual(highspy_extras.library.version, package_release.group(0))
+        # The library's ABI tag is "<HiGHS base>+tz<TZ-HiGHS version>"; the package
+        # version is "<TZ-HiGHS version>+highs<HiGHS base>",
+        # e.g. "1.0.0+highs1.16.0" -> "1.16.0+tz1.0.0"
+        package = re.fullmatch(
+            r"(\d+(?:\.\d+)*)\S*\+highs(\d+(?:\.\d+)*)", highspy_extras.__version__
+        )
+        if package is None:
+            self.fail(f"Could not parse the package version {highspy_extras.__version__!r}")
+        self.assertEqual(
+            highspy_extras.library.version, f"{package.group(2)}+tz{package.group(1)}"
+        )
 
     def test_features(self):
         # Ensure the library has non-zero features available

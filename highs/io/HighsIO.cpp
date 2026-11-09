@@ -23,10 +23,16 @@ void highsLogHeader(const HighsLogOptions& log_options,
   const std::string githash_string(HIGHS_GITHASH);
   const std::string githash_text =
       log_githash ? " (git hash: " + githash_string + ")" : "";
+#ifdef TZ_HIGHS_VERSION
+  const std::string fork_text = " (TZ-HiGHS " TZ_HIGHS_VERSION ")";
+#else
+  const std::string fork_text = "";
+#endif
   highsLogUser(log_options, HighsLogType::kInfo,
-               "Running HiGHS %d.%d.%d%s: %s\n", (int)HIGHS_VERSION_MAJOR,
+               "Running HiGHS %d.%d.%d%s%s: %s\n", (int)HIGHS_VERSION_MAJOR,
                (int)HIGHS_VERSION_MINOR, (int)HIGHS_VERSION_PATCH,
-               githash_text.c_str(), kHighsCopyrightStatement.c_str());
+               fork_text.c_str(), githash_text.c_str(),
+               kHighsCopyrightStatement.c_str());
 
   highsLogUser(log_options, HighsLogType::kInfo, "%s\n",
                HighsExternalApi::thirdPartyNoticeHeader().c_str());
