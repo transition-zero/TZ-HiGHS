@@ -1,6 +1,12 @@
 name: sanitizers-cmake
 
-on: [pull_request]
+# TZ-HiGHS: on release tags (the fork adds threading) and on demand, not on
+# every pull request: the macOS and Debug sanitizer jobs are slow and costly
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

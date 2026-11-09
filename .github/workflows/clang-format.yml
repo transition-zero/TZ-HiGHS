@@ -1,6 +1,17 @@
 name: test-clang-format
 
-on: [push, pull_request]
+on:
+  push:
+    branches:
+      - release/series
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+  pull_request:
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+  workflow_dispatch:
 
 jobs:
   build:
