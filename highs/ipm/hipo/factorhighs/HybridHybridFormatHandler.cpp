@@ -14,8 +14,8 @@ namespace hipo {
 
 HybridHybridFormatHandler::HybridHybridFormatHandler(
     const Symbolic& S, Int sn, DataCollector& data,
-    std::vector<double>& frontal, double* clique_ptr, const FHoptions& FH_opt,
-    double* total_reg, std::vector<Int>& swaps, std::vector<double>& pivot_2x2,
+    double* frontal, double* clique_ptr, const FHoptions& FH_opt,
+    double* total_reg, Int* swaps, double* pivot_2x2,
     bool clique_init_by_child)
     : FormatHandler(S, sn, frontal, clique_ptr, FH_opt, total_reg, swaps,
                     pivot_2x2),
@@ -30,20 +30,22 @@ HybridHybridFormatHandler::HybridHybridFormatHandler(
   if (!clique_ptr_) initClique();
 }
 
+Int64 HybridHybridFormatHandler::frontalSize(Int ldf, Int sn_size, Int nb) {
+  // blocks of nb columns; block j stores (ldf - j * nb) rows of jb columns
+  const Int n_blocks = (sn_size - 1) / nb + 1;
+  const Int last_jb = sn_size - (n_blocks - 1) * nb;
+  const Int64 j = n_blocks - 1;
+  const Int64 last_diag_start =
+      (Int64)nb * (j * ldf - (Int64)nb * j * (j - 1) / 2);
+  return last_diag_start + (Int64)(ldf - j * nb) * last_jb;
+}
+
 void HybridHybridFormatHandler::initFrontal() {
-  const Int n_blocks = (sn_size_ - 1) / nb_ + 1;
-  const Int last_jb = sn_size_ - (n_blocks - 1) * nb_;
-  Int64 frontal_size = diagStart(n_blocks - 1) +
-                       (Int64)(ldf_ - (n_blocks - 1) * nb_) * last_jb +
-                       extra_space_frontal;
-  frontal_.resize(frontal_size);
-  std::memset(frontal_.data(), 0, frontal_size * sizeof(double));
-
-  // NB: extra_space_frontal is not strictly needed. However, it removes some
-  // weird problem on windows in debug. Who knows what's happening...
-
-  // frontal_ is actually allocated just the first time, then the memory is
-  // reused from the previous factorisations and just initialised.
+  // frontal_ points into the factor storage (SnColumns), allocated by
+  // Factorise; here it is only initialised. The storage keeps
+  // extra_space_frontal entries after the last supernode.
+  const Int64 frontal_size = frontalSize(ldf_, sn_size_, nb_);
+  std::memset(frontal_, 0, frontal_size * sizeof(double));
 }
 
 void HybridHybridFormatHandler::initClique() {
@@ -69,16 +71,16 @@ Int HybridHybridFormatHandler::denseFactorise(double reg_thresh) {
   // either clique is valid, or clique is not needed
   assert(clique_ptr_ || ldf_ == sn_size_);
 
-  status = denseFactFP2FH(frontal_.data(), ldf_, sn_size_, nb_, data_);
+  status = denseFactFP2FH(frontal_, ldf_, sn_size_, nb_, data_);
   if (status) return status;
 
   // find the position within pivot_sign corresponding to this supernode
   Int sn_start = S_->snStart(sn_);
   const Int* pivot_sign = &S_->pivotSign().data()[sn_start];
 
-  status = denseFactFH('H', ldf_, sn_size_, frontal_.data(), clique_ptr_,
-                       pivot_sign, reg_thresh, local_reg_, swaps_.data(),
-                       pivot_2x2_.data(), data_, FH_opt_);
+  status = denseFactFH('H', ldf_, sn_size_, frontal_, clique_ptr_,
+                       pivot_sign, reg_thresh, local_reg_, swaps_,
+                       pivot_2x2_, data_, FH_opt_);
 
   return status;
 }

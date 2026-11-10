@@ -6,9 +6,10 @@
 namespace hipo {
 
 class HybridSolveHandler : public SolveHandler {
-  const std::vector<std::vector<Int>>& swaps_;
-  const std::vector<std::vector<char>>& any_swaps_;
-  const std::vector<std::vector<double>>& pivot_2x2_;
+  // per-supernode data, stored contiguously from S_.snStart(sn)
+  const std::vector<Int>& swaps_;
+  const std::vector<char>& any_swaps_;
+  const std::vector<double>& pivot_2x2_;
 
   mutable std::vector<std::vector<double>> parallel_gemv_workspace_;
   mutable std::vector<double> serial_gemv_workspace_;
@@ -37,10 +38,10 @@ class HybridSolveHandler : public SolveHandler {
   void inertia(Int& pos, Int& neg, Int& zero, double tol) const override;
 
   HybridSolveHandler(const Symbolic& S,
-                     const std::vector<std::vector<double>>& sn_columns,
-                     const std::vector<std::vector<Int>>& swaps,
-                     const std::vector<std::vector<char>>& any_swap,
-                     const std::vector<std::vector<double>>& pivot_2x2,
+                     const SnColumns& sn_columns,
+                     const std::vector<Int>& swaps,
+                     const std::vector<char>& any_swap,
+                     const std::vector<double>& pivot_2x2,
                      DataCollector& data, const FHoptions& options);
 };
 

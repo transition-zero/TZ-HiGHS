@@ -63,20 +63,24 @@ class Factorise {
   // columns of L, stored as dense supernodes
   // This memory is managed outside of Factorise, so that it can be reused for
   // all ipm iterations.
-  std::vector<std::vector<double>>& sn_columns_;
+  SnColumns& sn_columns_;
+
+  // The per-supernode outputs below are stored contiguously, one entry per
+  // column of the matrix: supernode sn owns the range starting at
+  // S_.snStart(sn) (one allocation each instead of one per supernode).
 
   // swaps of columns for each supernode, ordered locally within a block
-  std::vector<std::vector<Int>> swaps_{};
+  std::vector<Int> swaps_{};
 
   // Information about 2x2 pivots.
-  // If pivot_2x2[sn][i] == 0, 1x1 pivot was used.
-  // If pivot_2x2[sn][i] != 0, 2x2 pivot was used and pivot_2x2[sn][i] stores
+  // If pivot_2x2[i] == 0, 1x1 pivot was used.
+  // If pivot_2x2[i] != 0, 2x2 pivot was used and pivot_2x2[i] stores
   //  the off-diagonal pivot entry (of the 2x2 inverse).
-  std::vector<std::vector<double>> pivot_2x2_{};
+  std::vector<double> pivot_2x2_{};
 
-  // any_swaps_[sn][j] nonzero if block j of supernode sn has a non-identical
-  // swap (see Numeric), computed when sn is factorised
-  std::vector<std::vector<char>> any_swaps_{};
+  // any_swaps_[snStart(sn) + j] nonzero if block j of supernode sn has a
+  // non-identical swap (see Numeric), computed when sn is factorised
+  std::vector<char> any_swaps_{};
 
   // largest diagonal element in the original matrix and norms of columns
   double max_diag_{};
@@ -121,7 +125,7 @@ class Factorise {
  public:
   Factorise(const Symbolic& S, Int n, Int nz, const Int* rowsM, const Int* ptrM,
             const double* valM, const FHoptions& FH_opt, const Logger* logger,
-            DataCollector& data, std::vector<std::vector<double>>& sn_columns,
+            DataCollector& data, SnColumns& sn_columns,
             CliqueStack* stack, PermutedMatrix& pm);
 
   bool run(Numeric& num);

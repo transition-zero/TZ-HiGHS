@@ -1,5 +1,7 @@
 #include "FormatHandler.h"
 
+#include <algorithm>
+
 #include "CallAndTimeBlas.h"
 #include "DenseFact.h"
 #include "ipm/hipo/auxiliary/Auxiliary.h"
@@ -7,10 +9,9 @@
 namespace hipo {
 
 FormatHandler::FormatHandler(const Symbolic& S, Int sn,
-                             std::vector<double>& frontal, double* clique_ptr,
+                             double* frontal, double* clique_ptr,
                              const FHoptions& FH_opt, double* total_reg,
-                             std::vector<Int>& swaps,
-                             std::vector<double>& pivot_2x2)
+                             Int* swaps, double* pivot_2x2)
     : S_{&S},
       sn_{sn},
       sn_size_{S_->snStart(sn_ + 1) - S_->snStart(sn_)},
@@ -23,9 +24,9 @@ FormatHandler::FormatHandler(const Symbolic& S, Int sn,
       swaps_{swaps},
       pivot_2x2_{pivot_2x2} {
   // total_reg is zero on entry to the factorisation; swaps and pivot_2x2 are
-  // zeroed as freshly allocated vectors would be (assign keeps the capacity).
-  swaps_.assign(sn_size_, 0);
-  pivot_2x2_.assign(sn_size_, 0.0);
+  // zeroed as freshly allocated vectors would be.
+  std::fill_n(swaps_, sn_size_, 0);
+  std::fill_n(pivot_2x2_, sn_size_, 0.0);
 }
 
 void FormatHandler::terminate(std::vector<double>& clique) {

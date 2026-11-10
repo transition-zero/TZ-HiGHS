@@ -1,5 +1,7 @@
 #include "Numeric.h"
 
+#include <algorithm>
+
 #include "DataCollector.h"
 #include "FactorHighsSettings.h"
 #include "HybridSolveHandler.h"
@@ -14,18 +16,21 @@ namespace hipo {
 
 void Numeric::computeAnySwaps() {
   // compute which blocks of columns require swaps
-  any_swaps_.resize(S_->sn());
+  any_swaps_.resize(swaps_.size());
   const Int nb = options_->nb;
   for (Int sn = 0; sn < S_->sn(); ++sn) {
-    const Int sn_size = S_->snStart(sn + 1) - S_->snStart(sn);
+    const Int sn_start = S_->snStart(sn);
+    const Int sn_size = S_->snStart(sn + 1) - sn_start;
     const Int n_blocks = (sn_size - 1) / nb + 1;
-    any_swaps_[sn].assign(n_blocks, 0);
+    char* any_swaps = any_swaps_.data() + sn_start;
+    const Int* swaps = swaps_.data() + sn_start;
+    std::fill_n(any_swaps, n_blocks, 0);
 
     for (Int j = 0; j < n_blocks; ++j) {
       const Int jb = std::min(nb, sn_size - nb * j);
       for (Int i = 0; i < jb; ++i) {
-        if (swaps_[sn][nb * j + i] != i) {
-          any_swaps_[sn][j] = 1;
+        if (swaps[nb * j + i] != i) {
+          any_swaps[j] = 1;
           break;
         }
       }

@@ -1,6 +1,7 @@
 #ifndef FACTORHIGHS_SOLVE_HANDLER_H
 #define FACTORHIGHS_SOLVE_HANDLER_H
 
+#include <memory>
 #include <vector>
 
 #include "DataCollector.h"
@@ -9,6 +10,32 @@
 #include "FactorHighsOptions.h"
 
 namespace hipo {
+
+// Columns of the factorisation, stored by supernode in one buffer: supernode
+// sn occupies entries [start(sn), start(sn + 1)). One allocation instead of
+// one per supernode; the buffer is reused by later factorisations and grows
+// only when a factorisation needs more space.
+class SnColumns {
+  std::unique_ptr<double[]> data_{};
+  Int64 capacity_ = 0;
+  std::vector<Int64> start_{};
+
+ public:
+  // start must have one entry per supernode plus one (the total size); the
+  // entries of the buffer are left uninitialised.
+  void setLayout(std::vector<Int64>&& start, Int64 extra_space) {
+    start_ = std::move(start);
+    const Int64 total = start_.back() + extra_space;
+    if (total > capacity_) {
+      data_.reset();
+      data_.reset(new double[total]);
+      capacity_ = total;
+    }
+  }
+  double* operator[](Int sn) { return data_.get() + start_[sn]; }
+  const double* operator[](Int sn) const { return data_.get() + start_[sn]; }
+  Int64 size(Int sn) const { return start_[sn + 1] - start_[sn]; }
+};
 
 // Interface class to handle different formats of dense matrices during the
 // solve phase.
@@ -20,14 +47,14 @@ namespace hipo {
 class SolveHandler {
  protected:
   const Symbolic& S_;
-  const std::vector<std::vector<double>>& sn_columns_;
+  const SnColumns& sn_columns_;
   DataCollector& data_;
 
   const FHoptions& options_;
 
  public:
   SolveHandler(const Symbolic& S,
-               const std::vector<std::vector<double>>& sn_columns,
+               const SnColumns& sn_columns,
                DataCollector& data, const FHoptions& options);
 
   // avoid copies

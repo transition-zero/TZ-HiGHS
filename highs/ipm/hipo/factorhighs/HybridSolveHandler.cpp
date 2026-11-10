@@ -175,10 +175,9 @@ static void backwardRowsSmall(Int jb, const double* L, double* xs,
 }
 
 HybridSolveHandler::HybridSolveHandler(
-    const Symbolic& S, const std::vector<std::vector<double>>& sn_columns,
-    const std::vector<std::vector<Int>>& swaps,
-    const std::vector<std::vector<char>>& any_swap,
-    const std::vector<std::vector<double>>& pivot_2x2, DataCollector& data,
+    const Symbolic& S, const SnColumns& sn_columns,
+    const std::vector<Int>& swaps, const std::vector<char>& any_swap,
+    const std::vector<double>& pivot_2x2, DataCollector& data,
     const FHoptions& options)
     : SolveHandler(S, sn_columns, data, options),
       swaps_{swaps},
@@ -259,9 +258,9 @@ void HybridSolveHandler::processForwardSn(Int sn, double* x,
 
     if (options_.pivoting) {
       HIPO_CLOCK_START(2);
-      any_swaps_in_block = any_swaps_[sn][0];
+      any_swaps_in_block = any_swaps_[sn_start];
       if (any_swaps_in_block) {
-        current_swaps = swaps_[sn].data();
+        current_swaps = &swaps_[sn_start];
         // apply swaps to portion of rhs that is affected
         permuteWithSwaps(&x[x_start], current_swaps, jb);
       }
@@ -280,7 +279,7 @@ void HybridSolveHandler::processForwardSn(Int sn, double* x,
     // same order. This is exactly what the in-place loop compiled to (it could
     // not be vectorised: the row index was an out-of-line call per entry), so
     // results are bit-identical, without the call and the store/reload of x.
-    const double* L = sn_columns_[sn].data();
+    const double* L = sn_columns_[sn];
     const double* xs = &x[x_start];
     const Int* sn_rows = S_.rowsData() + start_row;
 
@@ -331,9 +330,9 @@ void HybridSolveHandler::processForwardSn(Int sn, double* x,
 
       if (options_.pivoting) {
         HIPO_CLOCK_START(2);
-        any_swaps_in_block = any_swaps_[sn][j];
+        any_swaps_in_block = any_swaps_[sn_start + j];
         if (any_swaps_in_block) {
-          current_swaps = &swaps_[sn][nb * j];
+          current_swaps = &swaps_[sn_start + nb * j];
           // apply swaps to portion of rhs that is affected
           permuteWithSwaps(&x[x_start], current_swaps, jb);
         }
@@ -486,7 +485,7 @@ void HybridSolveHandler::processBackwardSn(Int sn, double* x,
 
   // index to access snColumns[sn]
   // initialised with the total number of entries of snColumns[sn]
-  Int64 SnCol_ind = sn_columns_[sn].size() - extra_space_frontal;
+  Int64 SnCol_ind = sn_columns_.size(sn);
 
   if (sn_size < nb) {
     // Fast solve
@@ -499,9 +498,9 @@ void HybridSolveHandler::processBackwardSn(Int sn, double* x,
 
     if (options_.pivoting) {
       HIPO_CLOCK_START(2);
-      any_swaps_in_block = any_swaps_[sn][0];
+      any_swaps_in_block = any_swaps_[sn_start];
       if (any_swaps_in_block) {
-        current_swaps = swaps_[sn].data();
+        current_swaps = &swaps_[sn_start];
         // apply swaps to portion of rhs that is affected
         permuteWithSwaps(&x[x_start], current_swaps, jb);
       }
@@ -515,7 +514,7 @@ void HybridSolveHandler::processBackwardSn(Int sn, double* x,
     // what the in-place loop compiled to (it could not be vectorised: the row
     // index was an out-of-line call per entry), so results are bit-identical.
     // The rows read are never among the columns written.
-    const double* L = sn_columns_[sn].data();
+    const double* L = sn_columns_[sn];
     const Int* sn_rows = S_.rowsData() + start_row;
     if (jb <= kMaxSpecialisedSolveCols) {
       backwardRowsSmall(jb, L, &x[x_start], sn_rows, ldSn, x);
@@ -559,9 +558,9 @@ void HybridSolveHandler::processBackwardSn(Int sn, double* x,
 
       if (options_.pivoting) {
         HIPO_CLOCK_START(2);
-        any_swaps_in_block = any_swaps_[sn][j];
+        any_swaps_in_block = any_swaps_[sn_start + j];
         if (any_swaps_in_block) {
-          current_swaps = &swaps_[sn][nb * j];
+          current_swaps = &swaps_[sn_start + nb * j];
           // apply swaps to portion of rhs that is affected
           permuteWithSwaps(&x[x_start], current_swaps, jb);
         }
@@ -671,9 +670,9 @@ void HybridSolveHandler::processDiagSn(Int sn, double* x) const {
 
     if (options_.pivoting) {
       HIPO_CLOCK_START(2);
-      any_swaps_in_block = any_swaps_[sn][j];
+      any_swaps_in_block = any_swaps_[sn_start + j];
       if (any_swaps_in_block) {
-        current_swaps = &swaps_[sn][nb * j];
+        current_swaps = &swaps_[sn_start + nb * j];
         // apply swaps to portion of rhs that is affected
         permuteWithSwaps(&x[sn_start + nb * j], current_swaps, jb);
       }
@@ -682,7 +681,7 @@ void HybridSolveHandler::processDiagSn(Int sn, double* x) const {
 
     HIPO_CLOCK_START(2);
 
-    const double* current_2x2 = &pivot_2x2_[sn][nb * j];
+    const double* current_2x2 = &pivot_2x2_[sn_start + nb * j];
     Int step = 1;
 
     // go through columns of block
@@ -773,7 +772,7 @@ void HybridSolveHandler::inertia(Int& pos, Int& neg, Int& zero,
     for (Int j = 0; j < n_blocks; ++j) {
       // number of columns in the block
       const Int jb = std::min(nb, sn_size - nb * j);
-      const double* current_2x2 = &pivot_2x2_[sn][nb * j];
+      const double* current_2x2 = &pivot_2x2_[S_.snStart(sn) + nb * j];
       Int step = 1;
 
       // go through columns of block

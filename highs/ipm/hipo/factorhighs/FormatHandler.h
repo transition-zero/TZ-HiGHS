@@ -46,22 +46,21 @@ class FormatHandler {
   const FHoptions& FH_opt_;
 
   // local copy of the clique, to be moved at the end
-  std::vector<double>& frontal_;
+  double* frontal_ = nullptr;
   std::vector<double> clique_{};
   double* clique_ptr_ = nullptr;
 
-  // Outputs of the supernode, written in place: the regularisation goes into
-  // the supernode's own (disjoint) range of total_reg, swaps and 2x2 pivots
-  // into the per-supernode vectors, whose memory is reused by the next
-  // factorisation.
+  // Outputs of the supernode, written in place into the supernode's own
+  // (disjoint) range of total_reg, swaps and 2x2 pivots (sn_size_ entries
+  // each), whose memory is reused by the next factorisation.
   double* local_reg_ = nullptr;
-  std::vector<Int>& swaps_;
-  std::vector<double>& pivot_2x2_;
+  Int* swaps_ = nullptr;
+  double* pivot_2x2_ = nullptr;
 
  public:
-  FormatHandler(const Symbolic& S, Int sn, std::vector<double>& frontal,
+  FormatHandler(const Symbolic& S, Int sn, double* frontal,
                 double* clique_ptr, const FHoptions& FH_opt, double* total_reg,
-                std::vector<Int>& swaps, std::vector<double>& pivot_2x2);
+                Int* swaps, double* pivot_2x2);
   void terminate(std::vector<double>& clique);
 
   // avoid copies

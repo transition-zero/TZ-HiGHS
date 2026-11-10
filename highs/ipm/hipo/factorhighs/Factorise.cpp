@@ -96,7 +96,7 @@ Factorise::Factorise(const Symbolic& S, Int n, Int nz, const Int* rowsM,
                      const Int* ptrM, const double* valM,
                      const FHoptions& FH_opt, const Logger* logger,
                      DataCollector& data,
-                     std::vector<std::vector<double>>& sn_columns,
+                     SnColumns& sn_columns,
                      CliqueStack* stack, PermutedMatrix& pm)
     : pm_{pm},
       rowsM_{pm.rows},
@@ -284,8 +284,10 @@ void Factorise::processSupernode(Int sn, CliqueStack* st, Int subtree_root) {
   // initialise the format handler
   // this also allocates space for the frontal matrix and schur complement
   HybridHybridFormatHandler FH_obj(S_, sn, data_, sn_columns_[sn], clique_ptr,
-                                   FH_opt_, total_reg_.data(), swaps_[sn],
-                                   pivot_2x2_[sn], clique_init_by_child);
+                                   FH_opt_, total_reg_.data(),
+                                   swaps_.data() + sn_begin,
+                                   pivot_2x2_.data() + sn_begin,
+                                   clique_init_by_child);
   FormatHandler* FH = &FH_obj;
 
   HIPO_CLOCK_STOP(2, data_, kTimeFactorisePrepare);
@@ -391,12 +393,13 @@ void Factorise::processSupernode(Int sn, CliqueStack* st, Int subtree_root) {
     // which blocks of columns of sn require swaps, while swaps_[sn] is hot
     const Int nb = FH_opt_.nb;
     const Int n_blocks = (sn_size - 1) / nb + 1;
-    std::vector<char>& any_swaps = any_swaps_[sn];
-    any_swaps.assign(n_blocks, 0);
+    char* any_swaps = any_swaps_.data() + sn_begin;
+    const Int* swaps = swaps_.data() + sn_begin;
+    std::fill_n(any_swaps, n_blocks, 0);
     for (Int j = 0; j < n_blocks; ++j) {
       const Int jb = std::min(nb, sn_size - nb * j);
       for (Int i = 0; i < jb; ++i) {
-        if (swaps_[sn][nb * j + i] != i) {
+        if (swaps[nb * j + i] != i) {
           any_swaps[j] = 1;
           break;
         }
@@ -510,13 +513,25 @@ bool Factorise::run(Numeric& num) {
 
   // allocate space
   schur_contribution_.resize(S_.sn());
-  swaps_.resize(S_.sn());
-  pivot_2x2_.resize(S_.sn());
-  if (FH_opt_.pivoting) any_swaps_.resize(S_.sn());
+  swaps_.resize(n_);
+  pivot_2x2_.resize(n_);
+  if (FH_opt_.pivoting) any_swaps_.resize(n_);
 
-  // This should actually allocate only the first time, then sn_columns_ reuses
-  // the memory of previous factorisations.
-  sn_columns_.resize(S_.sn());
+  // Layout of the factor: the frontal matrix of each supernode, one after the
+  // other. The buffer is allocated only the first time, then sn_columns_
+  // reuses the memory of previous factorisations.
+  {
+    std::vector<Int64> start(S_.sn() + 1);
+    start[0] = 0;
+    for (Int sn = 0; sn < S_.sn(); ++sn) {
+      const Int sn_size = S_.snStart(sn + 1) - S_.snStart(sn);
+      const Int ldf = (Int)(S_.ptr(sn + 1) - S_.ptr(sn));
+      start[sn + 1] =
+          start[sn] +
+          HybridHybridFormatHandler::frontalSize(ldf, sn_size, FH_opt_.nb);
+    }
+    sn_columns_.setLayout(std::move(start), extra_space_frontal);
+  }
 
   // parity of the depth of each supernode (parents come after children)
   sn_on_top_.resize(S_.sn());
