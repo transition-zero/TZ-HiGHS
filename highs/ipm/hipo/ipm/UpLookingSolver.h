@@ -43,7 +43,10 @@ class UpLookingSolver : public LinearSolver {
   std::vector<double> valT_;        // permuted upper triangle values
   std::vector<Int64> patptr_;       // pattern of rows of L
   std::vector<Int> pat_;
-  std::vector<double> x_;           // factorisation work space
+  // link_[c]: column c+1 is the parent of c and struct(L(:,c)) is
+  // {c} + struct(L(:,c+1)), so c and c+1 share all their off-diagonal rows
+  std::vector<char> link_;
+  std::vector<double> x_;          // factorisation work space
   std::vector<Int64> next_;
   double flops_;
 
@@ -62,6 +65,8 @@ class UpLookingSolver : public LinearSolver {
   // minimum total row work (inner-loop multiply-adds) to factorise in parallel
   const double kParMinWork = 1e7;
   const double kParMinCutoff = 1e5;
+  // maximum number of linked columns factorRow processes as one block
+  static constexpr Int kMaxBlock = 16;
 
   void buildSchedule(const std::vector<double>& rowwork);
   inline void factorRow(Int row, const double* val, double* x);

@@ -77,6 +77,14 @@ Int UpLookingSolver::setup() {
   computeRowPatterns(rowwork);
   buildSchedule(rowwork);
 
+  // Columns c and c+1 share their off-diagonal rows when c+1 is the parent
+  // of c and |L(:,c)| == |L(:,c+1)| + 1 (ptrL_ holds the column counts).
+  link_.assign(n_, 0);
+  for (Int c = 0; c + 1 < n_; ++c)
+    if (parent_[c] == c + 1 &&
+        ptrL_[c + 1] - ptrL_[c] == ptrL_[c + 2] - ptrL_[c + 1] + 1)
+      link_[c] = 1;
+
   regularisation_.assign(n_, 0.0);
 
   signs_.assign(n_, 1.0);
@@ -236,20 +244,88 @@ inline void UpLookingSolver::factorRow(Int row, const double* val,
 
   const Int64 pbegin = patptr_[row];
   const Int64 pend = patptr_[row + 1];
-  for (Int64 k = pbegin; k < pend; ++k) {
+  const char* link = link_.data();
+  Int64 k = pbegin;
+  while (k < pend) {
     const Int col = pat[k];
 
-    double value = x[col];
-    x[col] = 0.0;
-    assert(rowsL_[ptrL_[col]] == col);
-    for (Int64 el = ptrL_[col] + 1; el < next_[col]; ++el)
-      x[rowsL_[el]] -= valL_[el] * value;
+    // Block of linked columns col, col+1, ..., col+m-1 that are consecutive
+    // in the pattern. Their off-diagonal rows so far are the triangle rows
+    // col+j+1..col+m-1 followed by the shared rows of column col+m-1.
+    Int m = 1;
+    while (m < kMaxBlock && k + m < pend && pat[k + m] == col + m &&
+           link[col + m - 1])
+      ++m;
 
-    const double Dinv = valL_[ptrL_[col]];
-    valL_[next_[col]] = value * Dinv;
+    if (m == 1) {
+      double value = x[col];
+      x[col] = 0.0;
+      assert(rowsL_[ptrL_[col]] == col);
+      for (Int64 el = ptrL_[col] + 1; el < next_[col]; ++el)
+        x[rowsL_[el]] -= valL_[el] * value;
 
-    d -= value * valL_[next_[col]];
-    next_[col]++;
+      const double Dinv = valL_[ptrL_[col]];
+      valL_[next_[col]] = value * Dinv;
+
+      d -= value * valL_[next_[col]];
+      next_[col]++;
+      ++k;
+      continue;
+    }
+
+    // Same arithmetic in the same order for every x[i]: the triangle column
+    // by column, then the shared rows once, subtracting in column order.
+    const Int last = col + m - 1;
+    const Int64 nshared = next_[last] - ptrL_[last] - 1;
+    double v[kMaxBlock];
+    const double* L[kMaxBlock];
+    for (Int j = 0; j < m; ++j) {
+      const Int c = col + j;
+      const Int64 base = ptrL_[c];
+      assert(next_[c] - base - 1 == m - 1 - j + nshared);
+      double value = x[c];
+      x[c] = 0.0;
+      for (Int t = 1; t < m - j; ++t) {
+        assert(rowsL_[base + t] == c + t);
+        x[c + t] -= valL_[base + t] * value;
+      }
+      v[j] = value;
+      L[j] = &valL_[base + m - j];
+
+      const double Dinv = valL_[base];
+      valL_[next_[c]] = value * Dinv;
+
+      d -= value * valL_[next_[c]];
+      next_[c]++;
+    }
+
+    // Four shared rows at a time, so that their dependency chains overlap.
+    const Int* srows = &rowsL_[ptrL_[last] + 1];
+    Int64 s = 0;
+    for (; s + 4 <= nshared; s += 4) {
+      double x0 = x[srows[s]];
+      double x1 = x[srows[s + 1]];
+      double x2 = x[srows[s + 2]];
+      double x3 = x[srows[s + 3]];
+      for (Int j = 0; j < m; ++j) {
+        const double* Lj = L[j] + s;
+        const double vj = v[j];
+        x0 -= Lj[0] * vj;
+        x1 -= Lj[1] * vj;
+        x2 -= Lj[2] * vj;
+        x3 -= Lj[3] * vj;
+      }
+      x[srows[s]] = x0;
+      x[srows[s + 1]] = x1;
+      x[srows[s + 2]] = x2;
+      x[srows[s + 3]] = x3;
+    }
+    for (; s < nshared; ++s) {
+      double xi = x[srows[s]];
+      for (Int j = 0; j < m; ++j) xi -= L[j][s] * v[j];
+      x[srows[s]] = xi;
+    }
+    k += m;
   }
 
   // diagonal entry
