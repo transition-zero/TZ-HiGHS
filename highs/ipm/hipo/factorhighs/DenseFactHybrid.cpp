@@ -78,6 +78,12 @@ Int denseFactFH(char format, Int n, Int k, double* A, double* B,
   if (format == 'P' && (Int64)schur_buf.size() < (Int64)ns * nb)
     schur_buf.resize((Int64)ns * nb);
 
+  // per block: compressed list of column swaps and per-column scaling of the
+  // 1x1 pivots (1.0 on 2x2 columns, solved separately). Local, as with node
+  // parallelism a waiting thread may run another denseFactFH.
+  std::vector<Int> swap_pairs(2 * std::min(nb, k));
+  std::vector<double> col_scale(std::min(nb, k));
+
   // ===========================================================================
   // LOOP OVER BLOCKS
   // ===========================================================================
@@ -128,6 +134,30 @@ Int denseFactFH(char format, Int n, Int k, double* A, double* B,
     if (options.pivoting)
       permuteWithSwaps(regul_current, swaps_current, jb, true);
 
+    // compressed swap list and 1x1 pivot scaling of this block
+    Int npairs = 0;
+    if (options.pivoting) {
+      for (Int i = 0; i < jb; ++i) {
+        if (swaps_current[i] != i) {
+          swap_pairs[2 * npairs] = i;
+          swap_pairs[2 * npairs + 1] = swaps_current[i];
+          ++npairs;
+        }
+      }
+    }
+    bool has_2x2 = false;
+    for (Int col = 0; col < jb;) {
+      if (pivot_2x2_current[col] == 0.0) {
+        col_scale[col] = D[col + jb * col];
+        ++col;
+      } else {
+        col_scale[col] = 1.0;
+        if (col + 1 < jb) col_scale[col + 1] = 1.0;
+        has_2x2 = true;
+        col += 2;
+      }
+    }
+
     // Process rows [r0, r1) of block R: apply the column swaps, solve with D,
     // copy into T and solve with the pivots. Every row of R is processed
     // independently, so the rows can be split among tasks.
@@ -135,16 +165,8 @@ Int denseFactFH(char format, Int n, Int k, double* A, double* B,
       const Int m = r1 - r0;
       double* const Rs = &R[(Int64)r0 * jb];
 
-      // swap columns in R
-      if (options.pivoting) {
-        if (scalar) {
-          for (Int i = 0; i < jb; ++i)
-            if (swaps_current[i] != i)
-              smallSwap(m, &Rs[i], jb, &Rs[swaps_current[i]], jb);
-        } else {
-          applySwaps(swaps_current, m, jb, Rs, data);
-        }
-      }
+      // swap columns in R (one row at a time)
+      if (options.pivoting) applySwaps(swap_pairs.data(), npairs, m, jb, Rs);
 
       // solve block R with D (unit diagonal: nothing to do if jb == 1)
       if (jb > 1) {
@@ -157,19 +179,28 @@ Int denseFactFH(char format, Int n, Int k, double* A, double* B,
                             data);
       }
 
-      // make copy of partially solved columns
-      std::copy(Rs, Rs + (Int64)jb * m, &T[(Int64)r0 * jb]);
+      // make copy of partially solved columns and solve the 1x1 pivots, one
+      // row at a time (2x2 columns are scaled by 1.0, i.e. only copied)
+      {
+        double* const Ts = &T[(Int64)r0 * jb];
+        const double* const sc = col_scale.data();
+        for (Int i = 0; i < m; ++i) {
+          double* const row = &Rs[(Int64)i * jb];
+          double* const trow = &Ts[(Int64)i * jb];
+          for (Int c = 0; c < jb; ++c) {
+            const double v = row[c];
+            trow[c] = v;
+            row[c] = v * sc[c];
+          }
+        }
+      }
+      if (!has_2x2) return;
 
-      // solve block R with pivots
+      // solve block R with 2x2 pivots
       Int step = 1;
       for (Int col = 0; col < jb; col += step) {
         if (pivot_2x2_current[col] == 0.0) {
-          // 1x1 pivots
           step = 1;
-          // scale the column (same products as dscal, without the call)
-          const double d = D[col + jb * col];
-          double* const Rc = &Rs[col];
-          for (Int i = 0; i < m; ++i) Rc[(Int64)i * jb] *= d;
         } else {
           // 2x2 pivots
           step = 2;

@@ -40,18 +40,12 @@ void swapCols(char uplo, Int n, double* A, Int lda, Int i, Int j, Int* swaps,
                       data);
     callAndTime_dswap(j - i - 1, &A[i + 1 + i * lda], 1, &A[j + (i + 1) * lda],
                       lda, data);
-  } else if (scalar) {
-    // same swaps as below, as plain loops (small fronts, see TinyKernels.h)
+  } else {
+    // plain loops at every size (no BLAS call overhead; same moves)
     smallSwap(i, &A[i * lda], 1, &A[j * lda], 1);
     smallSwap(n - j - 1, &A[i + (j + 1) * lda], lda, &A[j + (j + 1) * lda],
               lda);
     smallSwap(j - i - 1, &A[i + (i + 1) * lda], lda, &A[i + 1 + j * lda], 1);
-  } else {
-    callAndTime_dswap(i, &A[i * lda], 1, &A[j * lda], 1, data);
-    callAndTime_dswap(n - j - 1, &A[i + (j + 1) * lda], lda,
-                      &A[j + (j + 1) * lda], lda, data);
-    callAndTime_dswap(j - i - 1, &A[i + (i + 1) * lda], lda,
-                      &A[i + 1 + j * lda], 1, data);
   }
 
   // swap pivot sign
@@ -63,13 +57,20 @@ void swapCols(char uplo, Int n, double* A, Int lda, Int i, Int j, Int* swaps,
   data.countSwap();
 }
 
-void applySwaps(const Int* swaps, Int nrow, Int ncol, double* R,
-                DataCollector& data) {
-  // apply the column swaps to block R
-  for (Int i = 0; i < ncol; ++i) {
-    if (swaps[i] != i) {
-      // swap col i and col swaps[i]
-      callAndTime_dswap(nrow, &R[i], ncol, &R[swaps[i]], ncol, data);
+void applySwaps(const Int* pairs, Int npairs, Int nrow, Int ncol,
+                double* R) {
+  // Apply the column swaps to block R one row at a time: each row is
+  // contiguous and receives the same swaps, in the same order, as a
+  // column-by-column pass, while it stays in L1.
+  if (npairs == 0) return;
+  for (Int r = 0; r < nrow; ++r) {
+    double* const row = &R[(Int64)r * ncol];
+    for (Int t = 0; t < npairs; ++t) {
+      const Int a = pairs[2 * t];
+      const Int b = pairs[2 * t + 1];
+      const double tmp = row[a];
+      row[a] = row[b];
+      row[b] = tmp;
     }
   }
 }
