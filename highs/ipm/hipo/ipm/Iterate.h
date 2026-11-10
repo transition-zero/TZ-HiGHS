@@ -67,6 +67,18 @@ struct Iterate {
   std::vector<double> blk_norms_;
   std::vector<char> blk_finite_;
 
+  // Infinity norm and finiteness of the direction *pre_dir, taken by the pass
+  // that wrote it (Solver::recoverDirection, the trial direction of
+  // Solver::refine), so that residuals6x6 and the backward error can be
+  // computed in one pass (residualsOmegaParallel). nullptr: not known.
+  const NewtonDir* pre_dir = nullptr;
+  double pre_norm = 0.0;
+  bool pre_finite = true;
+  std::vector<double> pre_blk_norm_;
+  std::vector<char> pre_blk_finite_;
+  // per block of residualsOmegaParallel: the two backward error maxima
+  std::vector<double> omega_blk_;
+
   // Columns with a finite lower/upper bound, in increasing order, built by the
   // first Solver::refine for Solver::computeOmega. Which bounds are finite does
   // not change during the iterations (Model::adjustFreeVars and resetBounds
@@ -292,6 +304,36 @@ struct Iterate {
   // blocks. Results are bitwise identical to the serial code.
   bool parallelLarge() const;
   void residuals6x6Parallel(const NewtonDir& d);
+
+  // residuals6x6Parallel and the backward error of Solver::computeOmega in
+  // one pass over fixed blocks, for an LP direction d whose infinity norm is
+  // inf_norm_delta; returns omega. Same values, bit for bit, as
+  // residuals6x6 followed by computeOmega.
+  double residualsOmegaParallel(const NewtonDir& d, double inf_norm_delta);
+
+  // The blocks of the backward error (Refine.cpp) on rows / columns
+  // [begin, end); abs_A / abs_At hold |A|*|dx| / |A^T|*|dy| at index i - off.
+  // o1, o2 are the running maxima.
+  void omegaRows(const NewtonDir& d, double inf_norm_delta, Int begin,
+                 Int end, const double* abs_A, Int off, double& o1,
+                 double& o2) const;
+  void omegaCols(const NewtonDir& d, double inf_norm_delta, Int begin,
+                 Int end, const double* abs_At, Int off, double& o1,
+                 double& o2) const;
+  double omegaTauConst() const;
+
+  // Columns / rows [begin, end) of residuals6x6Parallel: ires2-6 and
+  // |A^T|*|dy| / ires1 and |A|*|dx|, the products stored at abs_out[i - off].
+  void residualCols(const NewtonDir& d, Int begin, Int end, double* abs_out,
+                    Int off);
+  void residualRows(const NewtonDir& d, Int begin, Int end, double* abs_out,
+                    Int off);
+
+  // pre_blk_norm_ / pre_blk_finite_: blocks slots of 0 / true, filled by the
+  // passes over the direction; preNormReduce takes their maxima / conjunction
+  // into pre_norm / pre_finite and sets pre_dir = d.
+  void preNormSlots(Int blocks);
+  void preNormReduce(const NewtonDir* d);
 
   // Run f(begin, end) over [0, len): in fixed blocks of kParallelRefineBlock
   // entries in parallel when parallelRefine() holds and len spans at least

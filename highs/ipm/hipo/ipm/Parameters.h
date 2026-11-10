@@ -180,6 +180,9 @@ const double kParallelBackwardMinSpeedup = 1.2;
 // rows/columns, so that results do not depend on the number of threads; only
 // worth it when a pass over A costs much more than spawning the tasks
 const Int kParallelRefineBlock = 16384;
+// chunk of Iterate::residualsOmegaParallel: the vectors of one chunk of
+// residuals and backward error stay in a core's L2 cache
+const Int kResidualOmegaChunk = 2048;
 const Int kParallelRefineMinNnz = 200000;
 // ... and the flops of a factorisation per nonzero of A (small models: <= 200)
 const double kParallelRefineMinFlopsPerNnz = 500;

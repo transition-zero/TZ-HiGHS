@@ -673,6 +673,99 @@ bool Iterate::parallelNE() const {
          model.m() >= 2 * kParallelRefineBlock && parallelRefine();
 }
 
+// Columns [begin, end) of residuals6x6Parallel: ires2-6 and |A^T|*|dy|,
+// stored at abs_out[col - off]
+void Iterate::residualCols(const NewtonDir& d, Int begin, Int end,
+                           double* abs_out, Int off) {
+  const HighsSparseMatrix& A = model.A();
+  const double alpha = -1.0;
+  const double* dx = d.x.data();
+  const double* dy = d.y.data();
+  const double* dxl = d.xl.data();
+  const double* dxu = d.xu.data();
+  const double* dzl = d.zl.data();
+  const double* dzu = d.zu.data();
+  for (Int i = begin; i < end; ++i)
+    if (model.hasLb(i))
+      ires.r2[i] = res.r2[i] - dx[i] + dxl[i];
+    else
+      ires.r2[i] = 0.0;
+  model.forUbSegments(begin, end, [&](Int s0, Int s1, bool has_ub) {
+    if (has_ub)
+      for (Int i = s0; i < s1; ++i) ires.r3[i] = res.r3[i] - dx[i] - dxu[i];
+    else
+      for (Int i = s0; i < s1; ++i) ires.r3[i] = 0.0;
+  });
+  for (Int i = begin; i < end; ++i) ires.r4[i] = res.r4[i];
+  model.forUbSegments(begin, end, [&](Int s0, Int s1, bool has_ub) {
+    for (Int i = s0; i < s1; ++i) {
+      if (model.hasLb(i)) ires.r4[i] -= dzl[i];
+      if (has_ub) ires.r4[i] += dzu[i];
+    }
+  });
+  const HighsInt* A_start = A.start_.data();
+  const HighsInt* A_index = A.index_.data();
+  const double* A_value = A.value_.data();
+  double* r4 = ires.r4.data();
+  double* abs_At = abs_out;
+  for (Int col = begin; col < end; ++col) {
+    double r4_col = r4[col];
+    double abs_At_col = 0.0;
+    for (HighsInt el = A_start[col]; el < A_start[col + 1]; ++el) {
+      const double val = A_value[el];
+      const double dy_row = dy[A_index[el]];
+      r4_col += alpha * val * dy_row;
+      abs_At_col += std::abs(val) * std::abs(dy_row);
+    }
+    r4[col] = r4_col;
+    abs_At[col - off] = abs_At_col;
+  }
+  for (Int i = begin; i < end; ++i) {
+    double reg_p = Rp ? Rp[i] : regul.primal;
+    ires.r4[i] += reg_p * dx[i];
+  }
+  for (Int i = begin; i < end; ++i) {
+    if (model.hasLb(i))
+      ires.r5[i] = res.r5[i] - zl[i] * dxl[i] - xl[i] * dzl[i];
+    else
+      ires.r5[i] = 0.0;
+  }
+  model.forUbSegments(begin, end, [&](Int s0, Int s1, bool has_ub) {
+    if (has_ub)
+      for (Int i = s0; i < s1; ++i)
+        ires.r6[i] = res.r6[i] - zu[i] * dxu[i] - xu[i] * dzu[i];
+    else
+      for (Int i = s0; i < s1; ++i) ires.r6[i] = 0.0;
+  });
+}
+
+// Rows [begin, end) of residuals6x6Parallel: ires1 and |A|*|dx|, stored at
+// abs_out[row - off]
+void Iterate::residualRows(const NewtonDir& d, Int begin, Int end,
+                           double* abs_out, Int off) {
+  const double alpha = -1.0;
+  const double* dx = d.x.data();
+  const double* dy = d.y.data();
+  const HighsInt* At_start = At_start_.data();
+  const HighsInt* At_index = At_index_.data();
+  const double* At_value = At_value_.data();
+  double* r1 = ires.r1.data();
+  double* abs_A = abs_out;
+  for (Int row = begin; row < end; ++row) {
+    double r1_row = res.r1[row];
+    double abs_A_row = 0.0;
+    for (HighsInt el = At_start[row]; el < At_start[row + 1]; ++el) {
+      const double val = At_value[el];
+      const double dx_col = dx[At_index[el]];
+      r1_row += alpha * val * dx_col;
+      abs_A_row += std::abs(val) * std::abs(dx_col);
+    }
+    r1[row] = r1_row;
+    abs_A[row - off] = abs_A_row;
+  }
+  for (Int i = begin; i < end; ++i) ires.r1[i] -= Rd[i] * dy[i];
+}
+
 void Iterate::residuals6x6Parallel(const NewtonDir& d) {
   // Same results as the serial code, bit for bit: each entry is computed with
   // the same expressions in the same order. ires1 and |A|*|dx| use a row-wise
@@ -681,78 +774,24 @@ void Iterate::residuals6x6Parallel(const NewtonDir& d) {
   const Int m = model.m();
   const Int n = model.n();
   assert(Rd || m == 0);
-  const HighsSparseMatrix& A = model.A();
 
   buildRowCopy();
 
   abs_prod_A.resize(m);
   abs_prod_At.resize(n);
 
-  const double alpha = -1.0;
   const Int col_blocks = (n + kParallelRefineBlock - 1) / kParallelRefineBlock;
   const Int row_blocks = (m + kParallelRefineBlock - 1) / kParallelRefineBlock;
 
   auto column_block = [&](Int block) {
     const Int begin = block * kParallelRefineBlock;
     const Int end = std::min(n, begin + kParallelRefineBlock);
+    residualCols(d, begin, end, abs_prod_At.data(), 0);
     const double* dx = d.x.data();
-    const double* dy = d.y.data();
     const double* dxl = d.xl.data();
     const double* dxu = d.xu.data();
     const double* dzl = d.zl.data();
     const double* dzu = d.zu.data();
-    for (Int i = begin; i < end; ++i)
-      if (model.hasLb(i))
-        ires.r2[i] = res.r2[i] - dx[i] + dxl[i];
-      else
-        ires.r2[i] = 0.0;
-    model.forUbSegments(begin, end, [&](Int s0, Int s1, bool has_ub) {
-      if (has_ub)
-        for (Int i = s0; i < s1; ++i) ires.r3[i] = res.r3[i] - dx[i] - dxu[i];
-      else
-        for (Int i = s0; i < s1; ++i) ires.r3[i] = 0.0;
-    });
-    for (Int i = begin; i < end; ++i) ires.r4[i] = res.r4[i];
-    model.forUbSegments(begin, end, [&](Int s0, Int s1, bool has_ub) {
-      for (Int i = s0; i < s1; ++i) {
-        if (model.hasLb(i)) ires.r4[i] -= dzl[i];
-        if (has_ub) ires.r4[i] += dzu[i];
-      }
-    });
-    const HighsInt* A_start = A.start_.data();
-    const HighsInt* A_index = A.index_.data();
-    const double* A_value = A.value_.data();
-    double* r4 = ires.r4.data();
-    double* abs_At = abs_prod_At.data();
-    for (Int col = begin; col < end; ++col) {
-      double r4_col = r4[col];
-      double abs_At_col = 0.0;
-      for (HighsInt el = A_start[col]; el < A_start[col + 1]; ++el) {
-        const double val = A_value[el];
-        const double dy_row = dy[A_index[el]];
-        r4_col += alpha * val * dy_row;
-        abs_At_col += std::abs(val) * std::abs(dy_row);
-      }
-      r4[col] = r4_col;
-      abs_At[col] = abs_At_col;
-    }
-    for (Int i = begin; i < end; ++i) {
-      double reg_p = Rp ? Rp[i] : regul.primal;
-      ires.r4[i] += reg_p * dx[i];
-    }
-    for (Int i = begin; i < end; ++i) {
-      if (model.hasLb(i))
-        ires.r5[i] = res.r5[i] - zl[i] * dxl[i] - xl[i] * dzl[i];
-      else
-        ires.r5[i] = 0.0;
-    }
-    model.forUbSegments(begin, end, [&](Int s0, Int s1, bool has_ub) {
-      if (has_ub)
-        for (Int i = s0; i < s1; ++i)
-          ires.r6[i] = res.r6[i] - zu[i] * dxu[i] - xu[i] * dzu[i];
-      else
-        for (Int i = s0; i < s1; ++i) ires.r6[i] = 0.0;
-    });
     // norms of the block (std::max(norm, nan) keeps norm, as in infNorm)
     double dn{}, in{}, rn{};
     bool finite = true;
@@ -779,26 +818,9 @@ void Iterate::residuals6x6Parallel(const NewtonDir& d) {
   auto row_block = [&](Int block) {
     const Int begin = block * kParallelRefineBlock;
     const Int end = std::min(m, begin + kParallelRefineBlock);
-    const double* dx = d.x.data();
     const double* dy = d.y.data();
-    const HighsInt* At_start = At_start_.data();
-    const HighsInt* At_index = At_index_.data();
-    const double* At_value = At_value_.data();
-    double* r1 = ires.r1.data();
-    double* abs_A = abs_prod_A.data();
-    for (Int row = begin; row < end; ++row) {
-      double r1_row = res.r1[row];
-      double abs_A_row = 0.0;
-      for (HighsInt el = At_start[row]; el < At_start[row + 1]; ++el) {
-        const double val = At_value[el];
-        const double dx_col = dx[At_index[el]];
-        r1_row += alpha * val * dx_col;
-        abs_A_row += std::abs(val) * std::abs(dx_col);
-      }
-      r1[row] = r1_row;
-      abs_A[row] = abs_A_row;
-    }
-    for (Int i = begin; i < end; ++i) ires.r1[i] -= Rd[i] * dy[i];
+    const double* r1 = ires.r1.data();
+    residualRows(d, begin, end, abs_prod_A.data(), 0);
     double dn{}, in{}, rn{};
     bool finite = true;
     for (Int i = begin; i < end; ++i) {

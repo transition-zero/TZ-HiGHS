@@ -987,6 +987,7 @@ void Solver::solve2x2(NewtonDir& delta, const Residuals& rhs) {
 }
 
 void Solver::solve6x6(NewtonDir& delta, const Residuals& rhs) {
+  it_->pre_dir = nullptr;
   solve2x2(delta, rhs);
   if (info_.error) return;
   recoverDirection(delta, rhs);
@@ -1004,6 +1005,74 @@ void Solver::recoverDirection(NewtonDir& delta, const Residuals& rhs) {
   const std::vector<double>& res4 = rhs.r4;
   const std::vector<double>& res5 = rhs.r5;
   const std::vector<double>& res6 = rhs.r6;
+
+  if (it_->parallelRefine() && !model_.qp()) {
+    // the same direction, with its infinity norm and finiteness per block
+    // (std::max(norm, nan) keeps norm, as in infNorm), for the fused
+    // residuals + backward error of refine
+    // at least one slot each: forBlocks calls f(0, 0) on an empty range
+    const Int col_blocks = std::max<Int>(
+        1, (n_ + kParallelRefineBlock - 1) / kParallelRefineBlock);
+    const Int row_blocks = std::max<Int>(
+        1, (m_ + kParallelRefineBlock - 1) / kParallelRefineBlock);
+    it_->preNormSlots(col_blocks + row_blocks);
+    it_->forBlocks(n_, [&](Int begin, Int end) {
+      double dn{};
+      bool fin = true;
+      for (Int i = begin; i < end; ++i) {
+        const double dx = delta.x[i];
+        dn = std::max(dn, std::fabs(dx));
+        fin &= std::isfinite(dx);
+        if (model_.hasLb(i)) {
+          const double dxl = dx - res2[i];
+          const double dzl = (res5[i] - zl[i] * dxl) / xl[i];
+          delta.xl[i] = dxl;
+          delta.zl[i] = dzl;
+          dn = std::max(dn, std::fabs(dxl));
+          dn = std::max(dn, std::fabs(dzl));
+          fin &= std::isfinite(dxl) & std::isfinite(dzl);
+        } else {
+          delta.xl[i] = 0.0;
+          delta.zl[i] = 0.0;
+        }
+      }
+      model_.forUbSegments(begin, end, [&](Int s0, Int s1, bool has_ub) {
+        if (has_ub) {
+          for (Int i = s0; i < s1; ++i) {
+            const double dxu = res3[i] - delta.x[i];
+            const double dzu = (res6[i] - zu[i] * dxu) / xu[i];
+            delta.xu[i] = dxu;
+            delta.zu[i] = dzu;
+            dn = std::max(dn, std::fabs(dxu));
+            dn = std::max(dn, std::fabs(dzu));
+            fin &= std::isfinite(dxu) & std::isfinite(dzu);
+          }
+        } else {
+          for (Int i = s0; i < s1; ++i) {
+            delta.xu[i] = 0.0;
+            delta.zu[i] = 0.0;
+          }
+        }
+      });
+      const Int slot = begin / kParallelRefineBlock;
+      it_->pre_blk_norm_[slot] = dn;
+      it_->pre_blk_finite_[slot] = fin;
+    });
+    it_->forBlocks(m_, [&](Int begin, Int end) {
+      double dn{};
+      bool fin = true;
+      for (Int i = begin; i < end; ++i) {
+        dn = std::max(dn, std::fabs(delta.y[i]));
+        fin &= std::isfinite(delta.y[i]);
+      }
+      const Int slot = col_blocks + begin / kParallelRefineBlock;
+      it_->pre_blk_norm_[slot] = dn;
+      it_->pre_blk_finite_[slot] = fin;
+    });
+    it_->preNormReduce(&delta);
+    info_.times[kRecoverTime] += clock.stop();
+    return;
+  }
 
   it_->forBlocks(n_, [&](Int begin, Int end) {
     for (Int i = begin; i < end; ++i) {

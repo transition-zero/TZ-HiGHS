@@ -1,6 +1,7 @@
 #include "Solver.h"
 
 #include <algorithm>
+#include <cmath>
 
 #include "parallel/HighsParallel.h"
 
@@ -38,19 +39,30 @@ void Solver::refine(NewtonDir& delta, double tol, Int max_iter) {
     it_->bound_cols_valid = true;
   }
 
-  // compute the residuals of the linear system in it_->ires
-  clock.start();
-  it_->residuals6x6(delta);
-  info_.times[kRefinementResTime] += clock.stop();
+  // fused residuals + backward error when the norm of delta is known
+  const bool fused_ok = it_->parallelRefine() && !model_.qp();
+  double omega{};
+  if (fused_ok && it_->pre_dir == &delta) {
+    clock.start();
+    omega = it_->residualsOmegaParallel(delta, it_->pre_norm);
+    info_.times[kRefinementResTime] += clock.stop();
+    refine_dir_finite_ = it_->pre_finite ? 1 : 0;
+  } else {
+    // compute the residuals of the linear system in it_->ires
+    clock.start();
+    it_->residuals6x6(delta);
+    info_.times[kRefinementResTime] += clock.stop();
 
-  // finiteness of delta from the pass of residuals6x6 (when it computed it),
-  // for solveNewtonSystem
-  const bool stats = it_->dir_stats_valid;
-  refine_dir_finite_ = stats ? (it_->dir_finite ? 1 : 0) : -1;
+    // finiteness of delta from the pass of residuals6x6 (when it computed
+    // it), for solveNewtonSystem
+    const bool stats = it_->dir_stats_valid;
+    refine_dir_finite_ = stats ? (it_->dir_finite ? 1 : 0) : -1;
 
-  clock.start();
-  double omega = computeOmega(delta);
-  info_.times[kRefinementOmegaTime] += clock.stop();
+    clock.start();
+    omega = computeOmega(delta);
+    info_.times[kRefinementOmegaTime] += clock.stop();
+  }
+  it_->pre_dir = nullptr;
 
   double old_omega{};
 
@@ -63,34 +75,92 @@ void Solver::refine(NewtonDir& delta, double tol, Int max_iter) {
     solve6x6(correction, it_->ires);
     if (info_.error) correction.clear();
 
-    // temp = delta + correction (same values as copy and add), elementwise
-    it_->forBlocks(n_, [&](Int begin, Int end) {
-      for (Int i = begin; i < end; ++i) {
-        temp.x[i] = delta.x[i] + correction.x[i];
-        temp.xl[i] = delta.xl[i] + correction.xl[i];
-        temp.xu[i] = delta.xu[i] + correction.xu[i];
-        temp.zl[i] = delta.zl[i] + correction.zl[i];
-        temp.zu[i] = delta.zu[i] + correction.zu[i];
-      }
-    });
-    it_->forBlocks(m_, [&](Int begin, Int end) {
-      for (Int i = begin; i < end; ++i)
-        temp.y[i] = delta.y[i] + correction.y[i];
-    });
-
-    clock.start();
-    it_->residuals6x6(temp);
-    info_.times[kRefinementResTime] += clock.stop();
-    const int temp_finite =
-        it_->dir_stats_valid ? (it_->dir_finite ? 1 : 0) : -1;
-
+    int temp_finite = -1;
     old_omega = omega;
+    if (fused_ok) {
+      // temp = delta + correction with its norm and finiteness, then the
+      // fused residuals + backward error
+      // at least one slot each: forBlocks calls f(0, 0) on an empty range
+      const Int col_blocks = std::max<Int>(
+          1, (n_ + kParallelRefineBlock - 1) / kParallelRefineBlock);
+      const Int row_blocks = std::max<Int>(
+          1, (m_ + kParallelRefineBlock - 1) / kParallelRefineBlock);
+      it_->preNormSlots(col_blocks + row_blocks);
+      it_->forBlocks(n_, [&](Int begin, Int end) {
+        double dn{};
+        bool fin = true;
+        for (Int i = begin; i < end; ++i) {
+          const double vx = delta.x[i] + correction.x[i];
+          const double vxl = delta.xl[i] + correction.xl[i];
+          const double vxu = delta.xu[i] + correction.xu[i];
+          const double vzl = delta.zl[i] + correction.zl[i];
+          const double vzu = delta.zu[i] + correction.zu[i];
+          temp.x[i] = vx;
+          temp.xl[i] = vxl;
+          temp.xu[i] = vxu;
+          temp.zl[i] = vzl;
+          temp.zu[i] = vzu;
+          dn = std::max(dn, std::fabs(vx));
+          dn = std::max(dn, std::fabs(vxl));
+          dn = std::max(dn, std::fabs(vxu));
+          dn = std::max(dn, std::fabs(vzl));
+          dn = std::max(dn, std::fabs(vzu));
+          fin &= std::isfinite(vx) & std::isfinite(vxl) &
+                 std::isfinite(vxu) & std::isfinite(vzl) &
+                 std::isfinite(vzu);
+        }
+        const Int slot = begin / kParallelRefineBlock;
+        it_->pre_blk_norm_[slot] = dn;
+        it_->pre_blk_finite_[slot] = fin;
+      });
+      it_->forBlocks(m_, [&](Int begin, Int end) {
+        double dn{};
+        bool fin = true;
+        for (Int i = begin; i < end; ++i) {
+          const double vy = delta.y[i] + correction.y[i];
+          temp.y[i] = vy;
+          dn = std::max(dn, std::fabs(vy));
+          fin &= std::isfinite(vy);
+        }
+        const Int slot = col_blocks + begin / kParallelRefineBlock;
+        it_->pre_blk_norm_[slot] = dn;
+        it_->pre_blk_finite_[slot] = fin;
+      });
+      it_->preNormReduce(&temp);
 
-    // The step is rejected as soon as omega(temp) >= old_omega is certain, so
-    // computeOmega may stop early: its value is then only used for that test
-    clock.start();
-    omega = computeOmega(temp, old_omega);
-    info_.times[kRefinementOmegaTime] += clock.stop();
+      clock.start();
+      omega = it_->residualsOmegaParallel(temp, it_->pre_norm);
+      info_.times[kRefinementResTime] += clock.stop();
+      temp_finite = it_->pre_finite ? 1 : 0;
+      it_->pre_dir = nullptr;
+    } else {
+      // temp = delta + correction (same values as copy and add), elementwise
+      it_->forBlocks(n_, [&](Int begin, Int end) {
+        for (Int i = begin; i < end; ++i) {
+          temp.x[i] = delta.x[i] + correction.x[i];
+          temp.xl[i] = delta.xl[i] + correction.xl[i];
+          temp.xu[i] = delta.xu[i] + correction.xu[i];
+          temp.zl[i] = delta.zl[i] + correction.zl[i];
+          temp.zu[i] = delta.zu[i] + correction.zu[i];
+        }
+      });
+      it_->forBlocks(m_, [&](Int begin, Int end) {
+        for (Int i = begin; i < end; ++i)
+          temp.y[i] = delta.y[i] + correction.y[i];
+      });
+
+      clock.start();
+      it_->residuals6x6(temp);
+      info_.times[kRefinementResTime] += clock.stop();
+      temp_finite = it_->dir_stats_valid ? (it_->dir_finite ? 1 : 0) : -1;
+
+      // The step is rejected as soon as omega(temp) >= old_omega is certain,
+      // so computeOmega may stop early: its value is then only used for that
+      // test
+      clock.start();
+      omega = computeOmega(temp, old_omega);
+      info_.times[kRefinementOmegaTime] += clock.stop();
+    }
 
     if (omega < old_omega) {
       // delta = temp; temp is overwritten before its next use
@@ -154,6 +224,138 @@ static void updateOmega(double tau, double& omega1, double& omega2, double num,
   }
 }
 
+double Iterate::omegaTauConst() const {
+  return 1000.0 * (5 * model.n() + model.m()) * 1e-16;
+}
+
+// First block on rows [begin, end)
+void Iterate::omegaRows(const NewtonDir& delta, double inf_norm_delta,
+                        Int begin, Int end, const double* abs_prod_A, Int off,
+                        double& o1, double& o2) const {
+  // tau_i =
+  // tau_const * (inf_norm_rows(big 6x6 matrix)_i * inf_norm_delta + |rhs_i|)
+  const double tau_const = omegaTauConst();
+  double w1 = o1, w2 = o2;
+  for (Int i = begin; i < end; ++i) {
+    const double tau =
+        tau_const * (std::max(model.infNormRows(i), std::abs(Rd[i])) *
+                         inf_norm_delta +
+                     std::abs(res.r1[i]));
+    updateOmega(
+        tau, w1, w2,
+        // numerator
+        std::abs(ires.r1[i]),
+        // denominators
+        abs_prod_A[i - off] + std::abs(Rd[i]) * std::abs(delta.y[i]),
+        std::abs(res.r1[i]),
+        (model.oneNormRows(i) + std::abs(Rd[i])) * inf_norm_delta);
+  }
+  o1 = w1;
+  o2 = w2;
+}
+
+// Blocks two to six on columns [begin, end)
+void Iterate::omegaCols(const NewtonDir& delta, double inf_norm_delta,
+                        Int begin, Int end, const double* abs_prod_At, Int off,
+                        double& o1, double& o2) const {
+  const double tau_const = omegaTauConst();
+  double w1 = o1, w2 = o2;
+  // The bound blocks run over the columns in [begin, end) with that bound
+  const std::vector<Int>& lb = lb_cols;
+  const std::vector<Int>& ub = ub_cols;
+  const Int* lb_first = std::lower_bound(lb.data(), lb.data() + lb.size(), begin);
+  const Int* lb_last = std::lower_bound(lb_first, lb.data() + lb.size(), end);
+  const Int* ub_first = std::lower_bound(ub.data(), ub.data() + ub.size(), begin);
+  const Int* ub_last = std::lower_bound(ub_first, ub.data() + ub.size(), end);
+
+  // Second block
+  for (const Int* p = lb_first; p < lb_last; ++p) {
+    const Int i = *p;
+    const double tau = tau_const * (1.0 * inf_norm_delta + std::abs(res.r2[i]));
+    updateOmega(tau, w1, w2,
+                // numerator
+                std::abs(ires.r2[i]),
+                // denominators
+                std::abs(delta.x[i]) + std::abs(delta.xl[i]),
+                std::abs(res.r2[i]), 2 * inf_norm_delta);
+  }
+
+  // Third block
+  for (const Int* p = ub_first; p < ub_last; ++p) {
+    const Int i = *p;
+    const double tau = tau_const * (1.0 * inf_norm_delta + std::abs(res.r3[i]));
+    updateOmega(tau, w1, w2,
+                // numerator
+                std::abs(ires.r3[i]),
+                // denominators
+                std::abs(delta.x[i]) + std::abs(delta.xu[i]),
+                std::abs(res.r3[i]), 2 * inf_norm_delta);
+  }
+
+  // Fourth block
+  for (Int i = begin; i < end; ++i) {
+    double reg_p = Rp ? Rp[i] : regul.primal;
+
+    const double tau =
+        tau_const *
+        (std::max(std::max(model.infNormCols(i), 1.0), std::abs(reg_p)) *
+             inf_norm_delta +
+         std::abs(res.r4[i]));
+
+    double denom1 = abs_prod_At[i - off];
+    // delta.zl (delta.zu) is zero where there is no lower (upper) bound
+    // (see Solver::recoverDirection), and adding +0 leaves denom1 unchanged
+    denom1 += std::abs(delta.zl[i]);
+    denom1 += std::abs(delta.zu[i]);
+    denom1 += std::abs(reg_p) * std::abs(delta.x[i]);
+
+    updateOmega(tau, w1, w2,
+                // numerator
+                std::abs(ires.r4[i]),
+                // denominators
+                denom1, std::abs(res.r4[i]),
+                (model.oneNormCols(i) + 2 + std::abs(reg_p)) * inf_norm_delta);
+  }
+
+  // Fifth block
+  for (const Int* p = lb_first; p < lb_last; ++p) {
+    const Int i = *p;
+    const double tau =
+        tau_const *
+        (std::max(std::abs(xl[i]), std::abs(zl[i])) * inf_norm_delta +
+         std::abs(res.r5[i]));
+
+    updateOmega(tau, w1, w2,
+                // numerator
+                std::abs(ires.r5[i]),
+                // denominators
+                std::abs(zl[i]) * std::abs(delta.xl[i]) +
+                    std::abs(xl[i]) * std::abs(delta.zl[i]),
+                std::abs(res.r5[i]),
+                (std::abs(zl[i]) + std::abs(xl[i])) * inf_norm_delta);
+  }
+
+  // Sixth block
+  for (const Int* p = ub_first; p < ub_last; ++p) {
+    const Int i = *p;
+    const double tau =
+        tau_const *
+        (std::max(std::abs(xu[i]), std::abs(zu[i])) * inf_norm_delta +
+         std::abs(res.r6[i]));
+
+    updateOmega(tau, w1, w2,
+                // numerator
+                std::abs(ires.r6[i]),
+                // denominators
+                std::abs(zu[i]) * std::abs(delta.xu[i]) +
+                    std::abs(xu[i]) * std::abs(delta.zu[i]),
+                std::abs(res.r6[i]),
+                (std::abs(zu[i]) + std::abs(xu[i])) * inf_norm_delta);
+  }
+  o1 = w1;
+  o2 = w2;
+}
+
 double Solver::computeOmega(const NewtonDir& delta, double stop_at) const {
   // Evaluate iterative refinement progress. Based on "Solving sparse linear
   // systems with sparse backward error", Arioli, Demmel, Duff.
@@ -176,8 +378,8 @@ double Solver::computeOmega(const NewtonDir& delta, double stop_at) const {
   }
   // the products are valid for one call only
   it_->abs_prod_dir = nullptr;
-  const std::vector<double>& abs_prod_A = it_->abs_prod_A;
-  const std::vector<double>& abs_prod_At = it_->abs_prod_At;
+  const double* abs_prod_A = it_->abs_prod_A.data();
+  const double* abs_prod_At = it_->abs_prod_At.data();
 
   double inf_norm_delta{};
   if (from_residuals && it_->dir_stats_valid) {
@@ -195,154 +397,24 @@ double Solver::computeOmega(const NewtonDir& delta, double stop_at) const {
   // rhs is in it_->res
   // residual of linear system is in it_->ires
 
-  // tau_i =
-  // tau_const * (inf_norm_rows(big 6x6 matrix)_i * inf_norm_delta + |rhs_i|)
-
-  const double tau_const = 1000.0 * (5 * n_ + m_) * 1e-16;
   double omega_1{}, omega_2{};
 
   assert(it_->Rd || m_ == 0);
-
-  // First block on rows [begin, end)
-  auto row_part = [&](Int begin, Int end, double& o1, double& o2) {
-    double w1 = o1, w2 = o2;
-    for (Int i = begin; i < end; ++i) {
-      const double tau =
-          tau_const * (std::max(model_.infNormRows(i), std::abs(it_->Rd[i])) *
-                           inf_norm_delta +
-                       std::abs(it_->res.r1[i]));
-      updateOmega(
-          tau, w1, w2,
-          // numerator
-          std::abs(it_->ires.r1[i]),
-          // denominators
-          abs_prod_A[i] + std::abs(it_->Rd[i]) * std::abs(delta.y[i]),
-          std::abs(it_->res.r1[i]),
-          (model_.oneNormRows(i) + std::abs(it_->Rd[i])) * inf_norm_delta);
-    }
-    o1 = w1;
-    o2 = w2;
-  };
-
-  // Blocks two to six on columns [begin, end)
-  auto col_part = [&](Int begin, Int end, double& o1, double& o2) {
-    double w1 = o1, w2 = o2;
-    // The bound blocks run over the columns in [begin, end) with that bound
-    const std::vector<Int>& lb = it_->lb_cols;
-    const std::vector<Int>& ub = it_->ub_cols;
-    const Int* lb_first =
-        std::lower_bound(lb.data(), lb.data() + lb.size(), begin);
-    const Int* lb_last =
-        std::lower_bound(lb_first, lb.data() + lb.size(), end);
-    const Int* ub_first =
-        std::lower_bound(ub.data(), ub.data() + ub.size(), begin);
-    const Int* ub_last =
-        std::lower_bound(ub_first, ub.data() + ub.size(), end);
-
-    // Second block
-    for (const Int* p = lb_first; p < lb_last; ++p) {
-      const Int i = *p;
-      const double tau =
-          tau_const * (1.0 * inf_norm_delta + std::abs(it_->res.r2[i]));
-      updateOmega(tau, w1, w2,
-                  // numerator
-                  std::abs(it_->ires.r2[i]),
-                  // denominators
-                  std::abs(delta.x[i]) + std::abs(delta.xl[i]),
-                  std::abs(it_->res.r2[i]), 2 * inf_norm_delta);
-    }
-
-    // Third block
-    for (const Int* p = ub_first; p < ub_last; ++p) {
-      const Int i = *p;
-      const double tau =
-          tau_const * (1.0 * inf_norm_delta + std::abs(it_->res.r3[i]));
-      updateOmega(tau, w1, w2,
-                  // numerator
-                  std::abs(it_->ires.r3[i]),
-                  // denominators
-                  std::abs(delta.x[i]) + std::abs(delta.xu[i]),
-                  std::abs(it_->res.r3[i]), 2 * inf_norm_delta);
-    }
-
-    // Fourth block
-    for (Int i = begin; i < end; ++i) {
-      double reg_p = it_->Rp ? it_->Rp[i] : regul_.primal;
-
-      const double tau =
-          tau_const *
-          (std::max(std::max(model_.infNormCols(i), 1.0), std::abs(reg_p)) *
-               inf_norm_delta +
-           std::abs(it_->res.r4[i]));
-
-      double denom1 = abs_prod_At[i];
-      // delta.zl (delta.zu) is zero where there is no lower (upper) bound
-      // (see Solver::recoverDirection), and adding +0 leaves denom1 unchanged
-      denom1 += std::abs(delta.zl[i]);
-      denom1 += std::abs(delta.zu[i]);
-      denom1 += std::abs(reg_p) * std::abs(delta.x[i]);
-
-      updateOmega(tau, w1, w2,
-                  // numerator
-                  std::abs(it_->ires.r4[i]),
-                  // denominators
-                  denom1, std::abs(it_->res.r4[i]),
-                  (model_.oneNormCols(i) + 2 + std::abs(reg_p)) * inf_norm_delta);
-    }
-
-    // Fifth block
-    for (const Int* p = lb_first; p < lb_last; ++p) {
-      const Int i = *p;
-      const double tau =
-          tau_const * (std::max(std::abs(it_->xl[i]), std::abs(it_->zl[i])) *
-                           inf_norm_delta +
-                       std::abs(it_->res.r5[i]));
-
-      updateOmega(
-          tau, w1, w2,
-          // numerator
-          std::abs(it_->ires.r5[i]),
-          // denominators
-          std::abs(it_->zl[i]) * std::abs(delta.xl[i]) +
-              std::abs(it_->xl[i]) * std::abs(delta.zl[i]),
-          std::abs(it_->res.r5[i]),
-          (std::abs(it_->zl[i]) + std::abs(it_->xl[i])) * inf_norm_delta);
-    }
-
-    // Sixth block
-    for (const Int* p = ub_first; p < ub_last; ++p) {
-      const Int i = *p;
-      const double tau =
-          tau_const * (std::max(std::abs(it_->xu[i]), std::abs(it_->zu[i])) *
-                           inf_norm_delta +
-                       std::abs(it_->res.r6[i]));
-
-      updateOmega(
-          tau, w1, w2,
-          // numerator
-          std::abs(it_->ires.r6[i]),
-          // denominators
-          std::abs(it_->zu[i]) * std::abs(delta.xu[i]) +
-              std::abs(it_->xu[i]) * std::abs(delta.zu[i]),
-          std::abs(it_->res.r6[i]),
-          (std::abs(it_->zu[i]) + std::abs(it_->xu[i])) * inf_norm_delta);
-    }
-    o1 = w1;
-    o2 = w2;
-  };
 
   if (!it_->parallelRefine()) {
     // Same blocks as the parallel path, in order. omega_1 and omega_2 only
     // grow and floating point addition is monotone, so a partial sum
     // omega_1 + omega_2 >= stop_at proves that the full one is >= stop_at.
     for (Int begin = 0; begin < m_; begin += kParallelRefineBlock) {
-      row_part(begin, std::min(m_, begin + kParallelRefineBlock), omega_1,
-               omega_2);
+      it_->omegaRows(delta, inf_norm_delta, begin,
+                     std::min(m_, begin + kParallelRefineBlock), abs_prod_A, 0,
+                     omega_1, omega_2);
       if (omega_1 + omega_2 >= stop_at) return omega_1 + omega_2;
     }
     for (Int begin = 0; begin < n_; begin += kParallelRefineBlock) {
-      col_part(begin, std::min(n_, begin + kParallelRefineBlock), omega_1,
-               omega_2);
+      it_->omegaCols(delta, inf_norm_delta, begin,
+                     std::min(n_, begin + kParallelRefineBlock), abs_prod_At,
+                     0, omega_1, omega_2);
       if (omega_1 + omega_2 >= stop_at) return omega_1 + omega_2;
     }
   } else {
@@ -358,12 +430,14 @@ double Solver::computeOmega(const NewtonDir& delta, double stop_at) const {
           for (Int block = start; block < end; ++block) {
             if (block < col_blocks) {
               const Int begin = block * kParallelRefineBlock;
-              col_part(begin, std::min(n_, begin + kParallelRefineBlock),
-                       part_1[block], part_2[block]);
+              it_->omegaCols(delta, inf_norm_delta, begin,
+                             std::min(n_, begin + kParallelRefineBlock),
+                             abs_prod_At, 0, part_1[block], part_2[block]);
             } else {
               const Int begin = (block - col_blocks) * kParallelRefineBlock;
-              row_part(begin, std::min(m_, begin + kParallelRefineBlock),
-                       part_1[block], part_2[block]);
+              it_->omegaRows(delta, inf_norm_delta, begin,
+                             std::min(m_, begin + kParallelRefineBlock),
+                             abs_prod_A, 0, part_1[block], part_2[block]);
             }
           }
         },
@@ -375,6 +449,83 @@ double Solver::computeOmega(const NewtonDir& delta, double stop_at) const {
   }
 
   return omega_1 + omega_2;
+}
+
+// Fused residuals6x6Parallel + computeOmega: each block computes its
+// residuals and its part of the backward error in chunks small enough to stay
+// in cache, so the vectors are streamed once, and the products |A|*|dx|,
+// |A^T|*|dy| live in a chunk buffer. Same entries with the same expressions
+// as the two passes; the backward error is a maximum over the entries, so the
+// order of the chunks and blocks does not matter.
+double Iterate::residualsOmegaParallel(const NewtonDir& d,
+                                       double inf_norm_delta) {
+  const Int m = model.m();
+  const Int n = model.n();
+  assert(Rd || m == 0);
+  assert(!model.qp());
+
+  buildRowCopy();
+
+  const Int chunk = kResidualOmegaChunk;
+  const Int col_blocks = (n + kParallelRefineBlock - 1) / kParallelRefineBlock;
+  const Int row_blocks = (m + kParallelRefineBlock - 1) / kParallelRefineBlock;
+  omega_blk_.assign(2 * (col_blocks + row_blocks), 0.0);
+
+  highs::parallel::for_each(
+      0, col_blocks + row_blocks,
+      [&](Int start, Int stop) {
+        double abs_buf[kResidualOmegaChunk];
+        for (Int block = start; block < stop; ++block) {
+          double o1 = 0.0, o2 = 0.0;
+          if (block < col_blocks) {
+            const Int begin = block * kParallelRefineBlock;
+            const Int end = std::min(n, begin + kParallelRefineBlock);
+            for (Int s = begin; s < end; s += chunk) {
+              const Int e = std::min(end, s + chunk);
+              residualCols(d, s, e, abs_buf, s);
+              omegaCols(d, inf_norm_delta, s, e, abs_buf, s, o1, o2);
+            }
+          } else {
+            const Int begin = (block - col_blocks) * kParallelRefineBlock;
+            const Int end = std::min(m, begin + kParallelRefineBlock);
+            for (Int s = begin; s < end; s += chunk) {
+              const Int e = std::min(end, s + chunk);
+              residualRows(d, s, e, abs_buf, s);
+              omegaRows(d, inf_norm_delta, s, e, abs_buf, s, o1, o2);
+            }
+          }
+          omega_blk_[2 * block] = o1;
+          omega_blk_[2 * block + 1] = o2;
+        }
+      },
+      1);
+
+  // the products were not stored
+  abs_prod_dir = nullptr;
+
+  double omega_1{}, omega_2{};
+  for (Int block = 0; block < col_blocks + row_blocks; ++block) {
+    omega_1 = std::max(omega_1, omega_blk_[2 * block]);
+    omega_2 = std::max(omega_2, omega_blk_[2 * block + 1]);
+  }
+  return omega_1 + omega_2;
+}
+
+void Iterate::preNormSlots(Int blocks) {
+  pre_dir = nullptr;
+  pre_blk_norm_.assign(blocks, 0.0);
+  pre_blk_finite_.assign(blocks, 1);
+}
+
+void Iterate::preNormReduce(const NewtonDir* d) {
+  // maxima and conjunction: the order of the slots does not matter
+  pre_norm = 0.0;
+  pre_finite = true;
+  for (size_t b = 0; b < pre_blk_norm_.size(); ++b) {
+    pre_norm = std::max(pre_norm, pre_blk_norm_[b]);
+    pre_finite = pre_finite && pre_blk_finite_[b];
+  }
+  pre_dir = d;
 }
 
 }  // namespace hipo
