@@ -136,6 +136,18 @@ public:
     void TableauRow(Int jb, IndexedVector& btran, IndexedVector& row,
                     bool ignore_fixed = false);
 
+    // Tableau row product as in TableauRow (ignore_fixed = false) for a BTRAN
+    // solution computed by SolveForUpdate(jb, btran), restricted to the
+    // columns j with colmask[j] != 0. The other entries of row are zero and
+    // not in its pattern; the masked entries and their order in the pattern
+    // are the same as in TableauRow. @wlist must hold every nonbasic j with
+    // colmask[j] != 0 (it may hold others and duplicates); it is used, and
+    // then sorted and deduplicated in place, when the dense product is
+    // chosen. The choice between the sparse and dense product is made as in
+    // TableauRow.
+    void TableauRowMasked(const IndexedVector& btran, IndexedVector& row,
+                          const char* colmask, std::vector<Int>& wlist);
+
     // Exchanges basic variable jb with nonbasic variable jn if the update to
     // the factorization is stable. In detail, the following steps are done:
     //
@@ -305,13 +317,20 @@ private:
     // Tableau row product split over the HiGHS scheduler. Every entry is
     // computed by exactly the same operations in the same order as the serial
     // code, so the row (values and pattern order) is bitwise identical.
+    void TableauRowProduct(const IndexedVector& btran, IndexedVector& row,
+                           bool ignore_fixed, const char* colmask,
+                           std::vector<Int>* wlist);
     void TableauRowSparseSerial(const IndexedVector& btran,
-                                IndexedVector& row, bool ignore_fixed);
+                                IndexedVector& row, bool ignore_fixed,
+                                const char* colmask);
     void TableauRowDenseProduct(const IndexedVector& btran, IndexedVector& row,
                                 bool ignore_fixed, Int nthreads);
     void TableauRowSparseParallel(const IndexedVector& btran,
                                   IndexedVector& row, bool ignore_fixed,
-                                  Int nthreads);
+                                  Int nthreads, const char* colmask);
+    void TableauRowDenseMasked(const IndexedVector& btran, IndexedVector& row,
+                               const char* colmask,
+                               std::vector<Int>& wlist, Int nthreads);
     std::vector<std::vector<Int>> par_row_k_; // per chunk: first-touch btran index
     std::vector<std::vector<Int>> par_row_j_; // per chunk: column index
     std::vector<Int> par_row_start_;           // pattern offsets per btran index

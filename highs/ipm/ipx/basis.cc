@@ -227,10 +227,23 @@ void Basis::SolveForUpdate(Int j) {
 
 void Basis::TableauRow(Int jb, IndexedVector& btran, IndexedVector& row,
                        bool ignore_fixed) {
-    const Int m = model_.rows();
-    const Int n = model_.cols();
     assert(IsBasic(jb));
     SolveForUpdate(jb, btran);
+    TableauRowProduct(btran, row, ignore_fixed, nullptr, nullptr);
+}
+
+void Basis::TableauRowMasked(const IndexedVector& btran, IndexedVector& row,
+                             const char* colmask,
+                             std::vector<Int>& wlist) {
+    assert(colmask);
+    TableauRowProduct(btran, row, false, colmask, &wlist);
+}
+
+void Basis::TableauRowProduct(const IndexedVector& btran, IndexedVector& row,
+                              bool ignore_fixed, const char* colmask,
+                              std::vector<Int>* wlist) {
+    const Int m = model_.rows();
+    const Int n = model_.cols();
 
     // Estimate if tableau row is sparse.
     bool is_sparse = btran.sparse();
@@ -252,10 +265,19 @@ void Basis::TableauRow(Int jb, IndexedVector& btran, IndexedVector& row,
     const Int nthreads = highs::parallel::num_threads();
 
     if (is_sparse) {
-        if (nthreads > 1 && nz_estimate >= kParRowMinSparse)
-            TableauRowSparseParallel(btran, row, ignore_fixed, nthreads);
-        else
-            TableauRowSparseSerial(btran, row, ignore_fixed);
+        if (nthreads > 1 && nz_estimate >= kParRowMinSparse) {
+            TableauRowSparseParallel(btran, row, ignore_fixed, nthreads,
+                                     colmask);
+        } else {
+            TableauRowSparseSerial(btran, row, ignore_fixed, colmask);
+        }
+    } else if (colmask) {
+        // Product over the watched columns only. Each entry is computed as in
+        // TableauRowDenseProduct and the pattern lists them in ascending
+        // order, the order in which the dense loops visit them.
+        const bool par = nthreads > 1 &&
+            (Int)wlist->size() >= kParRowMinDense;
+        TableauRowDenseMasked(btran, row, colmask, *wlist, par ? nthreads : 1);
     } else {
         const bool par = nthreads > 1 && n+m >= kParRowMinDense;
         TableauRowDenseProduct(btran, row, ignore_fixed, par ? nthreads : 1);
@@ -263,15 +285,17 @@ void Basis::TableauRow(Int jb, IndexedVector& btran, IndexedVector& row,
     }
 }
 
-void Basis::TableauRowSparseSerial(const IndexedVector& btran,
-                                   IndexedVector& row, bool ignore_fixed) {
-    // sparse vector * sparse matrix: accesses A rowwise
-    const SparseMatrix& AIt = model_.AIt();
+namespace {
+// Sparse tableau row product (sparse btran * AIt). With kMask, columns with
+// colmask[j] == 0 are skipped: they get no entry, and every other entry is
+// computed by the same operations in the same order as without the mask.
+template <bool kMask>
+Int SparseRowProduct(const SparseMatrix& AIt, const IndexedVector& btran,
+                     Int* map2basis, bool ignore_fixed, const char* colmask,
+                     double* rowx, Int* row_pattern) {
     const Int* Ati = AIt.rowidx();
     const double* Atx = AIt.values();
     const Int* bi = btran.pattern();
-    row.set_to_zero();
-    Int* row_pattern = row.pattern();
     Int nz = 0;
     for (Int k = 0; k < btran.nnz(); k++) {
         Int i = bi[k];
@@ -280,23 +304,40 @@ void Basis::TableauRowSparseSerial(const IndexedVector& btran,
         Int end = AIt.end(i);
         for (Int p = begin; p < end; p++) {
             Int j = Ati[p];
-            if (map2basis_[j] == -1 || (map2basis_[j] == -2 && !ignore_fixed))
+            if (kMask && !colmask[j])
+                continue;
+            if (map2basis[j] == -1 || (map2basis[j] == -2 && !ignore_fixed))
             {
-                map2basis_[j] -= 2; // mark column
+                map2basis[j] -= 2; // mark column
                 row_pattern[nz++] = j;
             }
-            if (map2basis_[j] < -2) // marked column
-                row[j] += temp * Atx[p];
+            if (map2basis[j] < -2) // marked column
+                rowx[j] += temp * Atx[p];
         }
     }
     for (Int k = 0; k < nz; k++) // reset marked
-        map2basis_[row_pattern[k]] += 2;
+        map2basis[row_pattern[k]] += 2;
+    return nz;
+}
+}  // namespace
+
+void Basis::TableauRowSparseSerial(const IndexedVector& btran,
+                                   IndexedVector& row, bool ignore_fixed,
+                                   const char* colmask) {
+    // sparse vector * sparse matrix: accesses A rowwise
+    const SparseMatrix& AIt = model_.AIt();
+    row.set_to_zero();
+    Int nz = colmask ?
+        SparseRowProduct<true>(AIt, btran, map2basis_.data(), ignore_fixed,
+                               colmask, row.elements(), row.pattern()) :
+        SparseRowProduct<false>(AIt, btran, map2basis_.data(), ignore_fixed,
+                                nullptr, row.elements(), row.pattern());
     row.set_nnz(nz);
 }
 
 void Basis::TableauRowSparseParallel(const IndexedVector& btran,
                                      IndexedVector& row, bool ignore_fixed,
-                                     Int nthreads) {
+                                     Int nthreads, const char* colmask) {
     // The columns are split into nthreads contiguous ranges. Each task runs
     // the serial loop over all btran entries in the same order, restricted to
     // its column range (the rows of AIt are sorted by column index), so every
@@ -339,6 +380,8 @@ void Basis::TableauRowSparseParallel(const IndexedVector& btran,
                 Int j = Ati[p];
                 if (j >= jhi)
                     break;
+                if (colmask && !colmask[j])
+                    continue;
                 if (map2basis[j] == -1 || (map2basis[j] == -2 && !ignore_fixed))
                 {
                     map2basis[j] -= 2; // mark column
@@ -408,6 +451,56 @@ void Basis::TableauRowDenseProduct(const IndexedVector& btran,
         product(b0 * kParRowDenseBlock,
                 std::min<Int>(n+m, b1 * kParRowDenseBlock));
     });
+}
+
+void Basis::TableauRowDenseMasked(const IndexedVector& btran,
+                                  IndexedVector& row, const char* colmask,
+                                  std::vector<Int>& wlist,
+                                  Int nthreads) {
+    // dense vector * sparse matrix over the columns in wlist with
+    // colmask[j] != 0 that are nonbasic (NONBASIC_FIXED included, as in
+    // TableauRowDenseProduct with ignore_fixed = false), in ascending order.
+    // wlist is a sorted prefix plus appended entries: sort and merge the
+    // tail, then drop duplicates.
+    auto sorted_end = std::is_sorted_until(wlist.begin(), wlist.end());
+    if (sorted_end != wlist.end()) {
+        std::sort(sorted_end, wlist.end());
+        std::inplace_merge(wlist.begin(), sorted_end, wlist.end());
+    }
+    wlist.erase(std::unique(wlist.begin(), wlist.end()), wlist.end());
+    const SparseMatrix& AI = model_.AI();
+    const Int* Ai = AI.rowidx();
+    const double* Ax = AI.values();
+    const Int* map2basis = map2basis_.data();
+    row.set_to_zero();
+    double* rowx = row.elements();
+    Int* row_pattern = row.pattern();
+    Int nz = 0;
+    for (Int j : wlist) {
+        if (colmask[j] && map2basis[j] < 0)
+            row_pattern[nz++] = j;
+    }
+    auto product = [&](Int kbegin, Int kend) {
+        for (Int k = kbegin; k < kend; k++) {
+            const Int j = row_pattern[k];
+            double result = 0.0;
+            Int begin = AI.begin(j);
+            Int end = AI.end(j);
+            for (Int p = begin; p < end; p++)
+                result += Ax[p] * btran[Ai[p]];
+            rowx[j] = result;
+        }
+    };
+    if (nthreads <= 1) {
+        product(0, nz);
+    } else {
+        const Int nblocks = (nz + kParRowDenseBlock-1) / kParRowDenseBlock;
+        highs::parallel::for_each(0, nblocks, [&](HighsInt b0, HighsInt b1) {
+            product(b0 * kParRowDenseBlock,
+                    std::min<Int>(nz, b1 * kParRowDenseBlock));
+        });
+    }
+    row.set_nnz(nz);
 }
 
 Int Basis::ExchangeIfStable(Int jb, Int jn, double tableau_entry, int sys,
