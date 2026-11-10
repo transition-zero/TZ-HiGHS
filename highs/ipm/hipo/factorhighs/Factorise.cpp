@@ -276,6 +276,14 @@ void Factorise::processSupernode(Int sn, CliqueStack* st, Int subtree_root) {
       // wait for first child to finish, before starting the parent (if there
       // is a first child)
       if (first_child_[sn] != -1) tg.sync();
+
+      // Wait for the other children as well, before the frontal matrix of sn
+      // takes scratch space: a child that runs inline in a sync would
+      // otherwise stack its own scratch frontal on top of the one of sn, all
+      // the way down the tree. The children are still assembled in the same
+      // order.
+      for (Int i = 1; i < num_children; ++i) tg.sync();
+      children_done = true;
     }
   }
 
