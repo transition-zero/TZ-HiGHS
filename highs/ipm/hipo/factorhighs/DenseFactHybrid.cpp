@@ -36,6 +36,10 @@ Int denseFactFH(char format, Int n, Int k, double* A, double* B,
 
   const Int nb = options.nb;
 
+  // small front: no BLAS calls (default except on Apple, TinyKernels.h)
+  const bool scalar = smallFrontScalarEnabled() && k <= smallScalarMaxK() &&
+                      n < smallScalarMaxN();
+
   // number of blocks of columns
   const Int n_blocks = (k - 1) / nb + 1;
 
@@ -117,7 +121,7 @@ Int denseFactFH(char format, Int n, Int k, double* A, double* B,
     double* pivot_2x2_current = &pivot_2x2[j * nb];
     Int info = denseFactK('U', jb, D, jb, pivot_sign_current.data(), thresh,
                           regul_current, swaps_current, pivot_2x2_current, data,
-                          options);
+                          options, scalar);
     if (info != 0) return info;
 
     // unswap regularisation, to keep it with original ordering
@@ -132,12 +136,22 @@ Int denseFactFH(char format, Int n, Int k, double* A, double* B,
       double* const Rs = &R[(Int64)r0 * jb];
 
       // swap columns in R
-      if (options.pivoting) applySwaps(swaps_current, m, jb, Rs, data);
+      if (options.pivoting) {
+        if (scalar) {
+          for (Int i = 0; i < jb; ++i)
+            if (swaps_current[i] != i)
+              smallSwap(m, &Rs[i], jb, &Rs[swaps_current[i]], jb);
+        } else {
+          applySwaps(swaps_current, m, jb, Rs, data);
+        }
+      }
 
       // solve block R with D (unit diagonal: nothing to do if jb == 1)
       if (jb > 1) {
         if (jb <= kTinyMaxK && M <= kTinyTrsmCols)
           tinyTrsmLUTunit(jb, m, D, Rs);
+        else if (scalar)
+          smallTrsmLUTunit(jb, m, D, Rs);
         else
           callAndTime_dtrsm('L', 'U', 'T', 'U', jb, m, 1.0, D, jb, Rs, jb,
                             data);
@@ -176,10 +190,17 @@ Int denseFactFH(char format, Int n, Int k, double* A, double* B,
           for (Int i = 0; i < m; ++i) c1_temp[i] = c1[(Int64)i * jb];
 
           // solve col and col+1
-          callAndTime_dscal(m, i_d1, c1, jb, data);
-          callAndTime_daxpy(m, i_off, c2, jb, c1, jb, data);
-          callAndTime_dscal(m, i_d2, c2, jb, data);
-          callAndTime_daxpy(m, i_off, c1_temp.data(), 1, c2, jb, data);
+          if (scalar) {
+            smallScal(m, i_d1, c1, jb);
+            smallAxpy(m, i_off, c2, jb, c1, jb);
+            smallScal(m, i_d2, c2, jb);
+            smallAxpy(m, i_off, c1_temp.data(), 1, c2, jb);
+          } else {
+            callAndTime_dscal(m, i_d1, c1, jb, data);
+            callAndTime_daxpy(m, i_off, c2, jb, c1, jb, data);
+            callAndTime_dscal(m, i_d2, c2, jb, data);
+            callAndTime_daxpy(m, i_off, c1_temp.data(), 1, c2, jb, data);
+          }
         }
       }
     };
@@ -238,7 +259,9 @@ Int denseFactFH(char format, Int n, Int k, double* A, double* B,
         const double* Rjj = &R[offset];
 
         // perform gemm (potentially) in parallel
-        if (options.parallel_node)
+        if (scalar)
+          smallGemmTNminus(col_jj, row_jj, jb, P, Rjj, 1.0, Q, col_jj);
+        else if (options.parallel_node)
           dgemmParallel(P, Rjj, Q, col_jj, jb, row_jj, nb, 1.0, data);
         else
           callAndTime_dgemm('T', 'N', col_jj, row_jj, jb, -1.0, P, jb, Rjj, jb,
@@ -261,6 +284,8 @@ Int denseFactFH(char format, Int n, Int k, double* A, double* B,
 
         if (jb <= kTinyMaxK && (Int64)ncol * nrow <= kTinyGemmEntries)
           tinyGemmTNminus(ncol, nrow, jb, P, Rjj, 1.0, Q, ncol);
+        else if (scalar)
+          smallGemmTNminus(ncol, nrow, jb, P, Rjj, 1.0, Q, ncol);
         else if (options.parallel_node)
           dgemmParallel(P, Rjj, Q, ncol, jb, nrow, nb, 1.0, data);
         else
@@ -315,6 +340,8 @@ Int denseFactFH(char format, Int n, Int k, double* A, double* B,
             // perform gemm (potentially) in parallel
             if (jb <= kTinyMaxK && (Int64)ncol * nrow <= kTinyGemmEntries)
               tinyGemmTNminus(ncol, nrow, jb, P, Rjj, beta, Q, ncol);
+            else if (scalar)
+              smallGemmTNminus(ncol, nrow, jb, P, Rjj, beta, Q, ncol);
             else if (options.parallel_node)
               dgemmParallel(P, Rjj, Q, ncol, jb, nrow, nb, beta, data);
             else

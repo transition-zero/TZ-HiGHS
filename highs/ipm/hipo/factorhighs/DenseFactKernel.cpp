@@ -56,7 +56,7 @@ static void staticReg(double& pivot, Int sign, const FHoptions& options,
 static bool blockBunchKaufman(const Int j, Int n, double* A, Int lda,
                               Int* swaps, Int* sign, double thresh,
                               const FHoptions& options, double* totalreg,
-                              DataCollector& data) {
+                              DataCollector& data, bool scalar) {
   // Perform Bunch-Kaufman pivoting within a block of the supernode (see Schenk,
   // Gartner, ETNA 2006).
   // It works only for upper triangular A.
@@ -81,7 +81,7 @@ static bool blockBunchKaufman(const Int j, Int n, double* A, Int lda,
   assert(ind_max_diag >= j);
 
   // put column with max pivot as first column
-  swapCols('U', n, A, lda, j, ind_max_diag, swaps, sign, data);
+  swapCols('U', n, A, lda, j, ind_max_diag, swaps, sign, data, scalar);
 
   // Max in column j of diagonal block
   auto res = maxInCol(j, n, j, A, lda);
@@ -136,11 +136,11 @@ static bool blockBunchKaufman(const Int j, Int n, double* A, Int lda,
       // at position r, or at position j after the undo if r == ind_max_diag).
       Int r_orig = r;
       if (ind_max_diag != j) {
-        swapCols('U', n, A, lda, j, ind_max_diag, swaps, sign, data);
+        swapCols('U', n, A, lda, j, ind_max_diag, swaps, sign, data, scalar);
         swaps[j] = j;
         if (r == ind_max_diag) r_orig = j;
       }
-      swapCols('U', n, A, lda, j, r_orig, swaps, sign, data);
+      swapCols('U', n, A, lda, j, r_orig, swaps, sign, data, scalar);
 
       // the pivot is the column that was at r: regularise with its sign
       staticReg(A[j + lda * j], sign_r, options, totalreg[j]);
@@ -151,7 +151,7 @@ static bool blockBunchKaufman(const Int j, Int n, double* A, Int lda,
       // Use 2x2 pivot (j,r)
 
       // the column that was at r moves to j+1: regularise it with its sign
-      swapCols('U', n, A, lda, j + 1, r, swaps, sign, data);
+      swapCols('U', n, A, lda, j + 1, r, swaps, sign, data, scalar);
       flag_2x2 = true;
       staticReg(A[j + lda * j], sign_j, options, totalreg[j]);
       staticReg(A[j + 1 + lda * (j + 1)], sign_r, options, totalreg[j + 1]);
@@ -168,7 +168,7 @@ static bool blockBunchKaufman(const Int j, Int n, double* A, Int lda,
 
 Int denseFactK(char uplo, Int n, double* A, Int lda, Int* pivot_sign,
                double thresh, double* totalreg, Int* swaps, double* pivot_2x2,
-               DataCollector& data, const FHoptions& options) {
+               DataCollector& data, const FHoptions& options, bool scalar) {
   // ===========================================================================
   // Factorisation kernel
   // Matrix A is in format F
@@ -206,7 +206,7 @@ Int denseFactK(char uplo, Int n, double* A, Int lda, Int* pivot_sign,
 
       if (options.pivoting) {
         flag_2x2 = blockBunchKaufman(j, n, A, lda, swaps, pivot_sign, thresh,
-                                     options, totalreg, data);
+                                     options, totalreg, data, scalar);
       }
 
       // cannot do 2x2 pivoting on last column
@@ -250,7 +250,7 @@ Int denseFactK(char uplo, Int n, double* A, Int lda, Int* pivot_sign,
           }
 
           // update rest of the matrix
-          if (M <= kTinyGerSize)
+          if (M <= kTinyGerSize || scalar)
             tinyGerMinus(M, M, temp.data(), row_j, lda,
                          &A[j + 1 + (j + 1) * lda], lda);
           else
@@ -287,21 +287,33 @@ Int denseFactK(char uplo, Int n, double* A, Int lda, Int* pivot_sign,
           double* r1 = &A[j + (j + 2) * lda];
           double* r2 = &A[j + 1 + (j + 2) * lda];
 
-          // make a copy of first row
-          callAndTime_dcopy(M, r1, lda, temp.data(), 1, data);
+          if (scalar) {
+            // same operations as below, as plain loops
+            for (Int i = 0; i < M; ++i) {
+              temp[i] = r1[(Int64)i * lda];
+              temp2[i] = r2[(Int64)i * lda];
+            }
+            smallScal(M, i_d1, r1, lda);
+            smallAxpy(M, i_off, temp2.data(), 1, r1, lda);
+            smallScal(M, i_d2, r2, lda);
+            smallAxpy(M, i_off, temp.data(), 1, r2, lda);
+          } else {
+            // make a copy of first row
+            callAndTime_dcopy(M, r1, lda, temp.data(), 1, data);
 
-          // make a copy of second row
-          callAndTime_dcopy(M, r2, lda, temp2.data(), 1, data);
+            // make a copy of second row
+            callAndTime_dcopy(M, r2, lda, temp2.data(), 1, data);
 
-          // solve rows j,j+1
-          callAndTime_dscal(M, i_d1, r1, lda, data);
-          callAndTime_daxpy(M, i_off, temp2.data(), 1, r1, lda, data);
-          callAndTime_dscal(M, i_d2, r2, lda, data);
-          callAndTime_daxpy(M, i_off, temp.data(), 1, r2, lda, data);
+            // solve rows j,j+1
+            callAndTime_dscal(M, i_d1, r1, lda, data);
+            callAndTime_daxpy(M, i_off, temp2.data(), 1, r1, lda, data);
+            callAndTime_dscal(M, i_d2, r2, lda, data);
+            callAndTime_daxpy(M, i_off, temp.data(), 1, r2, lda, data);
+          }
 
           // update rest of the matrix
           double* const A22 = &A[j + 2 + (j + 2) * lda];
-          if (M <= kTinyGerSize) {
+          if (M <= kTinyGerSize || scalar) {
             tinyGerMinus(M, M, temp.data(), r1, lda, A22, lda);
             tinyGerMinus(M, M, temp2.data(), r2, lda, A22, lda);
           } else {

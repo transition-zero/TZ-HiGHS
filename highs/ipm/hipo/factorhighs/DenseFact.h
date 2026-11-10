@@ -33,7 +33,8 @@ namespace hipo {
 // dense factorisation kernel
 Int denseFactK(char uplo, Int n, double* A, Int lda, Int* pivot_sign,
                double thresh, double* totalreg, Int* swaps, double* pivot_2x2,
-               DataCollector& data, const FHoptions& options);
+               DataCollector& data, const FHoptions& options,
+               bool scalar = false);
 
 // dense partial factorisation, in "hybrid formats"
 Int denseFactFH(char format, Int n, Int k, double* A, double* B,

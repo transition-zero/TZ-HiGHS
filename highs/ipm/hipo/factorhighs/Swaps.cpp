@@ -2,6 +2,7 @@
 
 #include "CallAndTimeBlas.h"
 #include "DataCollector.h"
+#include "TinyKernels.h"
 
 namespace hipo {
 
@@ -22,7 +23,7 @@ void permuteWithSwaps(double* x, const Int* swaps, Int n, bool reverse) {
 }
 
 void swapCols(char uplo, Int n, double* A, Int lda, Int i, Int j, Int* swaps,
-              Int* sign, DataCollector& data) {
+              Int* sign, DataCollector& data, bool scalar) {
   // Exchange rows/cols i and j of symmetric matrix A
 
   // make sure that i < j
@@ -39,6 +40,12 @@ void swapCols(char uplo, Int n, double* A, Int lda, Int i, Int j, Int* swaps,
                       data);
     callAndTime_dswap(j - i - 1, &A[i + 1 + i * lda], 1, &A[j + (i + 1) * lda],
                       lda, data);
+  } else if (scalar) {
+    // same swaps as below, as plain loops (small fronts, see TinyKernels.h)
+    smallSwap(i, &A[i * lda], 1, &A[j * lda], 1);
+    smallSwap(n - j - 1, &A[i + (j + 1) * lda], lda, &A[j + (j + 1) * lda],
+              lda);
+    smallSwap(j - i - 1, &A[i + (i + 1) * lda], lda, &A[i + 1 + j * lda], 1);
   } else {
     callAndTime_dswap(i, &A[i * lda], 1, &A[j * lda], 1, data);
     callAndTime_dswap(n - j - 1, &A[i + (j + 1) * lda], lda,
