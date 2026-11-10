@@ -7,6 +7,47 @@
 
 #include "ipm/basiclu/lu_internal.h"
 
+/*
+ * Entries of a btran-for-update solution with magnitude <= this are
+ * neither propagated nor kept (HFactor's kHighsTiny rule). Solve only: the
+ * factorisation and the stored row eta are unchanged.
+ */
+#define LU_SOLVE_TINY 1e-14
+
+/*
+ * lu_solve_triangular's (pivot == NULL, end == NULL) branch, except that an
+ * entry with |x| <= tiny is set to zero before it is propagated.
+ */
+static lu_int lu_solve_lt_tiny(const lu_int nz_symb, const lu_int *pattern_symb,
+                               const lu_int *begin, const lu_int *index,
+                               const double *value, const double tiny,
+                               double *lhs, lu_int *pattern, lu_int *flops)
+{
+    lu_int i, ipivot, pos, n, nz = 0, flop_count = 0;
+    double x;
+    for (n = 0; n < nz_symb; n++)
+    {
+        ipivot = pattern_symb[n];
+        if (lhs[ipivot])
+        {
+            x = lhs[ipivot];
+            if (fabs(x) > tiny)
+            {
+                for (pos = begin[ipivot]; (i = index[pos]) >= 0; pos++)
+                {
+                    lhs[i] -= x * value[pos];
+                    flop_count++;
+                }
+                pattern[nz++] = ipivot;
+            }
+            else
+                lhs[ipivot] = 0.0;
+        }
+    }
+    *flops += flop_count;
+    return nz;
+}
+
 lu_int lu_solve_for_update(
     struct lu *this, const lu_int nrhs, const lu_int *irhs, const double *xrhs,
     lu_int *p_nlhs, lu_int *ilhs, double *xlhs, char trans)
@@ -45,6 +86,7 @@ lu_int lu_solve_for_update(
 
     const lu_int want_solution = p_nlhs && ilhs && xlhs;
     lu_int Lflops = 0, Uflops = 0, Rflops = 0;
+    const double tiny = droptol > LU_SOLVE_TINY ? droptol : LU_SOLVE_TINY;
 
     if (trans == 't' || trans == 'T')
     {
@@ -141,7 +183,7 @@ lu_int lu_solve_for_update(
         for (t = nforrest-1; t >= 0; t--)
         {
             ipivot = eta_row[t];
-            if (xlhs[ipivot])
+            if (fabs(xlhs[ipivot]) > tiny)
             {
                 x = xlhs[ipivot];
                 for (pos = Rbegin[t]; pos < Rbegin[t+1]; pos++)
@@ -158,6 +200,20 @@ lu_int lu_solve_for_update(
             }
         }
 
+        /*
+         * Negligible entries start no L' reach.
+         */
+        put = 0;
+        for (n = 0; n < nz; n++)
+        {
+            i = pattern[n];
+            if (fabs(xlhs[i]) > tiny)
+                pattern[put++] = i;
+            else
+                xlhs[i] = 0.0;
+        }
+        nz = put;
+
         if (nz <= nz_sparse)
         {
             /*
@@ -168,9 +224,8 @@ lu_int lu_solve_for_update(
             top = lu_solve_symbolic(m, Ltbegin, NULL, Lindex, nz, pattern,
                                     pattern_symb, pstack, marked, M);
             nz_symb = m-top;
-            nz = lu_solve_triangular(nz_symb, pattern_symb+top, Ltbegin, NULL,
-                                     Lindex, Lvalue, NULL, droptol, xlhs, ilhs,
-                                     &Lflops);
+            nz = lu_solve_lt_tiny(nz_symb, pattern_symb+top, Ltbegin, Lindex,
+                                  Lvalue, tiny, xlhs, ilhs, &Lflops);
             *p_nlhs = nz;
         }
         else
@@ -186,13 +241,15 @@ lu_int lu_solve_for_update(
                 if (xlhs[ipivot])
                 {
                     x = xlhs[ipivot];
-                    for (pos = Ltbegin_p[k]; (i = Lindex[pos]) >= 0; pos++)
+                    if (fabs(x) > tiny)
                     {
-                        xlhs[i] -= x * Lvalue[pos];
-                        Lflops++;
-                    }
-                    if (fabs(x) > droptol)
+                        for (pos = Ltbegin_p[k]; (i = Lindex[pos]) >= 0; pos++)
+                        {
+                            xlhs[i] -= x * Lvalue[pos];
+                            Lflops++;
+                        }
                         ilhs[nz++] = ipivot;
+                    }
                     else
                         xlhs[ipivot] = 0.0;
                 }
