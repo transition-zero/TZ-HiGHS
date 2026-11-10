@@ -1,6 +1,7 @@
 #include "HybridSolveHandler.h"
 
 #include <cmath>
+#include <cstring>
 
 #include "CallAndTimeBlas.h"
 #include "DataCollector.h"
@@ -27,13 +28,27 @@ namespace hipo {
 // HIPO_FMA_CLONES, std::fma is an instruction instead of a libm call on
 // x86-64 (the result of std::fma is exact either way: bit-identical).
 
+// The stored diagonal block of jb columns keeps the first r + 1 entries of
+// row r. Copy them into rows of jb entries (ld jb), as dtrsv reads them; the
+// entries after the diagonal of each row are not read (unit diagonal, other
+// triangle), so they are not written.
+static void unpackDiagBlock(const double* packed, Int jb, double* full) {
+  for (Int r = 0; r < jb; ++r) {
+    std::memcpy(full + (Int64)jb * r, packed, (r + 1) * sizeof(double));
+    packed += r + 1;
+  }
+}
+
+// In these functions L points to row jb of the supernode, the first row
+// below the diagonal block (rows of jb entries).
+
 // x[sn_rows[row]] -= L(row, :) * xs, for row in [row_begin, row_end).
 HIPO_FMA_CLONES
 static void solveForwardRows(Int jb, Int row_begin, Int row_end,
                              const double* L, const double* xs,
                              const Int* sn_rows, double* x) {
   for (Int row = row_begin; row < row_end; ++row) {
-    const double* Lrow = L + (Int64)jb * row;
+    const double* Lrow = L + (Int64)jb * (row - jb);
     double t = x[sn_rows[row]];
     for (Int col = 0; col < jb; ++col) t = std::fma(-Lrow[col], xs[col], t);
     x[sn_rows[row]] = t;
@@ -46,7 +61,7 @@ static void solveBackwardRows(Int jb, Int ldSn, const double* L,
                               const Int* sn_rows, const double* x,
                               double* acc) {
   for (Int row = ldSn - 1; row >= jb; --row) {
-    const double* Lrow = L + (Int64)row * jb;
+    const double* Lrow = L + (Int64)(row - jb) * jb;
     const double xr = x[sn_rows[row]];
     for (Int col = jb - 1; col >= 0; --col)
       acc[col] = std::fma(-Lrow[col], xr, acc[col]);
@@ -90,7 +105,7 @@ HIPO_ALWAYS_INLINE void forwardRowsJB(const double* L, const double* xs,
 
   for (Int row = JB; row < ldSn; ++row) {
     const Int row_to_write = sn_rows[row];
-    const double* Lrow = L + (Int64)JB * row;
+    const double* Lrow = L + (Int64)JB * (row - JB);
     if (defer && row_to_write >= end_col_in_task) {
 #if HIPO_DEFERRED_DOT_FMA
       double v = 0.0;
@@ -143,7 +158,7 @@ HIPO_ALWAYS_INLINE void backwardRowsJB(const double* L, double* xs,
   for (int col = 0; col < JB; ++col) acc[col] = xs[col];
 
   for (Int row = ldSn - 1; row >= JB; --row) {
-    const double* Lrow = L + (Int64)row * JB;
+    const double* Lrow = L + (Int64)(row - JB) * JB;
     const double xr = x[sn_rows[row]];
     for (int col = JB - 1; col >= 0; --col)
       acc[col] = std::fma(-Lrow[col], xr, acc[col]);
@@ -192,15 +207,20 @@ HybridSolveHandler::HybridSolveHandler(
   const bool need_serial_work = !forward_in_parallel || !backward_in_parallel;
 
   // allocate workspace for gemv
+  const Int64 diag_scratch_size = (Int64)options_.nb * options_.nb;
   auto task_workspace = [&](const TreeSchedule& schedule,
                             std::vector<std::vector<double>>& workspace) {
     workspace.resize(schedule.count());
     for (Int task = 0; task < schedule.count(); ++task) {
       Int64 largest_front = 0;
+      bool full_blocks = false;
       for (Int sn : schedule.sn_per_task[task]) {
         largest_front = std::max(largest_front, S_.ptr(sn + 1) - S_.ptr(sn));
+        full_blocks |= S_.snStart(sn + 1) - S_.snStart(sn) >= options_.nb;
       }
-      workspace[task].resize(largest_front);
+      // the last nb * nb entries hold a diagonal block unpacked for dtrsv
+      workspace[task].resize(largest_front +
+                             (full_blocks ? diag_scratch_size : 0));
     }
   };
   if (forward_in_parallel)
@@ -211,7 +231,7 @@ HybridSolveHandler::HybridSolveHandler(
     task_workspace(S_.scheduleBackward(), parallel_gemv_workspace_bwd_);
   }
   if (need_serial_work) {
-    serial_gemv_workspace_.resize(S_.largestFront());
+    serial_gemv_workspace_.resize(S_.largestFront() + diag_scratch_size);
   }
 }
 
@@ -268,9 +288,11 @@ void HybridSolveHandler::processForwardSn(Int sn, double* x,
     }
 
     HIPO_CLOCK_START(2);
+    // diagonal block: row r keeps its first r + 1 entries
     for (Int row = 0; row < jb; ++row) {
       for (Int col = 0; col < row; ++col) {
-        x[x_start + row] -= sn_columns_[sn][col + jb * row] * x[x_start + col];
+        x[x_start + row] -=
+            sn_columns_[sn][col + row * (row + 1) / 2] * x[x_start + col];
       }
     }
 
@@ -279,7 +301,7 @@ void HybridSolveHandler::processForwardSn(Int sn, double* x,
     // same order. This is exactly what the in-place loop compiled to (it could
     // not be vectorised: the row index was an out-of-line call per entry), so
     // results are bit-identical, without the call and the store/reload of x.
-    const double* L = sn_columns_[sn];
+    const double* L = sn_columns_[sn] + jb * (jb + 1) / 2;
     const double* xs = &x[x_start];
     const Int* sn_rows = S_.rowsData() + start_row;
 
@@ -298,7 +320,7 @@ void HybridSolveHandler::processForwardSn(Int sn, double* x,
           task_vals_[task].push_back(0.0);
           for (Int col = 0; col < jb; ++col)
             task_vals_[task].back() +=
-                sn_columns_[sn][col + jb * row] * x[x_start + col];
+                L[col + (Int64)jb * (row - jb)] * x[x_start + col];
         } else {
           solveForwardRows(jb, row, row + 1, L, xs, sn_rows, x);
         }
@@ -314,13 +336,16 @@ void HybridSolveHandler::processForwardSn(Int sn, double* x,
     }
 
   } else {
+    // diagonal blocks are unpacked into the end of work
+    double* diag_block = work.data() + work.size() - (Int64)nb * nb;
+
     // go through blocks of columns for this supernode
     for (Int j = 0; j < n_blocks; ++j) {
       // number of columns in the block
       const Int jb = std::min(nb, sn_size - nb * j);
 
-      // number of entries in diagonal part
-      const Int diag_entries = jb * jb;
+      // number of entries in diagonal part (lower triangle)
+      const Int diag_entries = jb * (jb + 1) / 2;
 
       // index to access vector x
       const Int x_start = sn_start + nb * j;
@@ -340,8 +365,9 @@ void HybridSolveHandler::processForwardSn(Int sn, double* x,
       }
 
       HIPO_CLOCK_START(2);
-      callAndTime_dtrsv('U', 'T', 'U', jb, &sn_columns_[sn][SnCol_ind], jb,
-                        &x[x_start], 1, data_);
+      unpackDiagBlock(&sn_columns_[sn][SnCol_ind], jb, diag_block);
+      callAndTime_dtrsv('U', 'T', 'U', jb, diag_block, jb, &x[x_start], 1,
+                        data_);
 
       SnCol_ind += diag_entries;
 
@@ -514,7 +540,7 @@ void HybridSolveHandler::processBackwardSn(Int sn, double* x,
     // what the in-place loop compiled to (it could not be vectorised: the row
     // index was an out-of-line call per entry), so results are bit-identical.
     // The rows read are never among the columns written.
-    const double* L = sn_columns_[sn];
+    const double* L = sn_columns_[sn] + jb * (jb + 1) / 2;
     const Int* sn_rows = S_.rowsData() + start_row;
     if (jb <= kMaxSpecialisedSolveCols) {
       backwardRowsSmall(jb, L, &x[x_start], sn_rows, ldSn, x);
@@ -529,7 +555,8 @@ void HybridSolveHandler::processBackwardSn(Int sn, double* x,
 
     for (Int row = jb - 1; row >= 0; --row) {
       for (Int col = row - 1; col >= 0; --col) {
-        x[x_start + col] -= sn_columns_[sn][col + row * jb] * x[x_start + row];
+        x[x_start + col] -=
+            sn_columns_[sn][col + row * (row + 1) / 2] * x[x_start + row];
       }
     }
     HIPO_CLOCK_STOP(2, data_, kTimeSolveSolve_dense);
@@ -542,13 +569,16 @@ void HybridSolveHandler::processBackwardSn(Int sn, double* x,
     }
 
   } else {
+    // diagonal blocks are unpacked into the end of work
+    double* diag_block = work.data() + work.size() - (Int64)nb * nb;
+
     // go through blocks of columns for this supernode in reverse order
     for (Int j = n_blocks - 1; j >= 0; --j) {
       // number of columns in the block
       const Int jb = std::min(nb, sn_size - nb * j);
 
-      // number of entries in diagonal part
-      const Int diag_entries = jb * jb;
+      // number of entries in diagonal part (lower triangle)
+      const Int diag_entries = jb * (jb + 1) / 2;
 
       // index to access vector x
       const Int x_start = sn_start + nb * j;
@@ -585,8 +615,9 @@ void HybridSolveHandler::processBackwardSn(Int sn, double* x,
 
       HIPO_CLOCK_START(2);
       SnCol_ind -= diag_entries;
-      callAndTime_dtrsv('U', 'N', 'U', jb, &sn_columns_[sn][SnCol_ind], jb,
-                        &x[x_start], 1, data_);
+      unpackDiagBlock(&sn_columns_[sn][SnCol_ind], jb, diag_block);
+      callAndTime_dtrsv('U', 'N', 'U', jb, diag_block, jb, &x[x_start], 1,
+                        data_);
       HIPO_CLOCK_STOP(2, data_, kTimeSolveSolve_dense);
 
       if (any_swaps_in_block && options_.pivoting) {
@@ -689,16 +720,16 @@ void HybridSolveHandler::processDiagSn(Int sn, double* x) const {
       if (current_2x2[col] == 0.0) {
         // 1x1 pivots
         step = 1;
-        const double inv_d = sn_columns_[sn][diag_start + col + jb * col];
+        const double inv_d = sn_columns_[sn][diag_start + col + col * (col + 1) / 2];
         x[sn_start + nb * j + col] *= inv_d;
       } else {
         // 2x2 pivots
         step = 2;
 
         // inverse of 2x2 pivot
-        const double i_d1 = sn_columns_[sn][diag_start + col + jb * col];
+        const double i_d1 = sn_columns_[sn][diag_start + col + col * (col + 1) / 2];
         const double i_d2 =
-            sn_columns_[sn][diag_start + col + 1 + jb * (col + 1)];
+            sn_columns_[sn][diag_start + col + 1 + (col + 1) * (col + 2) / 2];
         const double i_off = current_2x2[col];
 
         double x1 = x[sn_start + nb * j + col];
@@ -718,8 +749,9 @@ void HybridSolveHandler::processDiagSn(Int sn, double* x) const {
       HIPO_CLOCK_STOP(2, data_, kTimeSolveSolve_swap);
     }
 
-    // move diag_start forward by number of diagonal entries in block
-    diag_start += jb * jb;
+    // move diag_start forward by number of diagonal entries in block (lower
+    // triangle)
+    diag_start += jb * (jb + 1) / 2;
 
     // move diag_start forward by number of sub-diagonal entries in block
     diag_start += (ldSn - nb * j - jb) * jb;
@@ -780,7 +812,7 @@ void HybridSolveHandler::inertia(Int& pos, Int& neg, Int& zero,
         if (current_2x2[col] == 0.0) {
           // 1x1 pivots
           step = 1;
-          const double inv_d = sn_columns_[sn][diag_start + col + jb * col];
+          const double inv_d = sn_columns_[sn][diag_start + col + col * (col + 1) / 2];
           const double pivot = 1.0 / inv_d;
 
           if (pivot > tol)
@@ -795,9 +827,9 @@ void HybridSolveHandler::inertia(Int& pos, Int& neg, Int& zero,
           step = 2;
 
           // inverse of 2x2 pivot
-          const double i_d1 = sn_columns_[sn][diag_start + col + jb * col];
+          const double i_d1 = sn_columns_[sn][diag_start + col + col * (col + 1) / 2];
           const double i_d2 =
-              sn_columns_[sn][diag_start + col + 1 + jb * (col + 1)];
+              sn_columns_[sn][diag_start + col + 1 + (col + 1) * (col + 2) / 2];
           const double i_off = current_2x2[col];
 
           // determinant and trace of inverse
@@ -833,8 +865,10 @@ void HybridSolveHandler::inertia(Int& pos, Int& neg, Int& zero,
         }
       }
 
-      // move diag_start forward by number of diagonal entries in block
-      diag_start += jb * jb;
+      // move diag_start forward by number of diagonal entries in block (lower
+      // triangle) (lower
+    // triangle)
+      diag_start += jb * (jb + 1) / 2;
 
       // move diag_start forward by number of sub-diagonal entries in block
       diag_start += (ldSn - nb * j - jb) * jb;

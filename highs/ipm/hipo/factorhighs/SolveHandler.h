@@ -35,6 +35,55 @@ class SnColumns {
   double* operator[](Int sn) { return data_.get() + start_[sn]; }
   const double* operator[](Int sn) const { return data_.get() + start_[sn]; }
   Int64 size(Int sn) const { return start_[sn + 1] - start_[sn]; }
+
+  // Scratch space for the full frontal matrices of the factorisation (the
+  // stored columns keep only the lower triangle of the diagonal blocks). One
+  // stack per thread: a thread runs other tasks only while it waits inside a
+  // task, and those finish first, so the scratch of a thread is used in LIFO
+  // order. The memory is kept for later factorisations.
+  void initScratch(Int num_threads) {
+    if ((Int)scratch_.size() < num_threads) scratch_.resize(num_threads);
+  }
+  double* pushScratch(Int thread, Int64 size) {
+    return scratch_[thread].push(size);
+  }
+  void popScratch(Int thread, Int64 size) { scratch_[thread].pop(size); }
+
+ private:
+  class ScratchStack {
+    struct Chunk {
+      std::unique_ptr<double[]> data{};
+      Int64 cap = 0;
+      Int64 used = 0;
+    };
+    std::vector<Chunk> chunks_{};
+    Int top_ = 0;
+
+   public:
+    double* push(Int64 size) {
+      if (chunks_.empty()) chunks_.resize(1);
+      if (chunks_[top_].used > 0 &&
+          chunks_[top_].cap - chunks_[top_].used < size) {
+        ++top_;
+        if ((Int)chunks_.size() <= top_) chunks_.resize(top_ + 1);
+      }
+      Chunk& c = chunks_[top_];
+      if (c.cap - c.used < size) {
+        // c is empty here: replace it with a larger chunk
+        c.data.reset();
+        c.data.reset(new double[size]);
+        c.cap = size;
+      }
+      double* p = c.data.get() + c.used;
+      c.used += size;
+      return p;
+    }
+    void pop(Int64 size) {
+      chunks_[top_].used -= size;
+      if (chunks_[top_].used == 0 && top_ > 0) --top_;
+    }
+  };
+  std::vector<ScratchStack> scratch_{};
 };
 
 // Interface class to handle different formats of dense matrices during the

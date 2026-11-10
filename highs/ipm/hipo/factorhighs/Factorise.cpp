@@ -304,9 +304,36 @@ void Factorise::processSupernode(Int sn, CliqueStack* st, Int subtree_root) {
       logger_->printInfo("Reallocation of CliqueStack\n");
   }
 
+  // The frontal matrix is factorised in full in scratch space of this thread,
+  // then the stored columns keep only the lower triangle of its diagonal
+  // blocks. A supernode of one column has nothing to drop: it is factorised
+  // in place.
+  const Int ldf = (Int)(S_.ptr(sn + 1) - S_.ptr(sn));
+  const bool use_scratch = sn_size > 1;
+  struct ScratchFrontal {
+    SnColumns& cols;
+    Int thread = 0;
+    Int64 size = 0;
+    double* ptr = nullptr;
+    explicit ScratchFrontal(SnColumns& c) : cols(c) {}
+    ~ScratchFrontal() {
+      if (ptr) cols.popScratch(thread, size);
+    }
+  } scratch(sn_columns_);
+  if (use_scratch) {
+    if (FH_opt_.parallel_tree || FH_opt_.parallel_subtrees)
+      scratch.thread = highs::parallel::thread_num();
+    scratch.size =
+        HybridHybridFormatHandler::frontalSize(ldf, sn_size, FH_opt_.nb) +
+        extra_space_frontal;
+    scratch.ptr = sn_columns_.pushScratch(scratch.thread, scratch.size);
+  }
+
   // initialise the format handler
   // this also allocates space for the frontal matrix and schur complement
-  HybridHybridFormatHandler FH_obj(S_, sn, data_, sn_columns_[sn], clique_ptr,
+  HybridHybridFormatHandler FH_obj(S_, sn, data_,
+                                   use_scratch ? scratch.ptr : sn_columns_[sn],
+                                   clique_ptr,
                                    FH_opt_, total_reg_.data(),
                                    swaps_.data() + sn_begin,
                                    pivot_2x2_.data() + sn_begin,
@@ -437,6 +464,10 @@ void Factorise::processSupernode(Int sn, CliqueStack* st, Int subtree_root) {
   // terminate the format handler
   FH->terminate(schur_contribution_[sn]);
 
+  if (use_scratch)
+    HybridHybridFormatHandler::packFrontal(scratch.ptr, sn_columns_[sn], ldf,
+                                           sn_size, FH_opt_.nb);
+
   if (clique_on_stack) st->pushWork(sn);
 
   TSAN_ANNOTATE_HAPPENS_BEFORE(&schur_contribution_[sn]);
@@ -551,9 +582,13 @@ bool Factorise::run(Numeric& num) {
       const Int ldf = (Int)(S_.ptr(sn + 1) - S_.ptr(sn));
       start[sn + 1] =
           start[sn] +
-          HybridHybridFormatHandler::frontalSize(ldf, sn_size, FH_opt_.nb);
+          HybridHybridFormatHandler::packedSize(ldf, sn_size, FH_opt_.nb);
     }
     sn_columns_.setLayout(std::move(start), extra_space_frontal);
+    // supernodes run as tasks on any thread only with the tree (or its
+    // subtrees) in parallel; otherwise they all run on this thread
+    const bool sn_tasks = FH_opt_.parallel_tree || FH_opt_.parallel_subtrees;
+    sn_columns_.initScratch(sn_tasks ? highs::parallel::num_threads() : 1);
   }
 
   // parity of the depth of each supernode (parents come after children)

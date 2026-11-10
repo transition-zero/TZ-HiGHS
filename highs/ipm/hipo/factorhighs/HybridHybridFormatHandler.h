@@ -35,6 +35,14 @@ class HybridHybridFormatHandler final : public FormatHandler {
   // columns and ldf rows, stored in blocks of nb columns
   static Int64 frontalSize(Int ldf, Int sn_size, Int nb);
 
+  // number of entries of the stored columns of the supernode: the frontal
+  // matrix without the strictly upper triangle of each diagonal block
+  static Int64 packedSize(Int ldf, Int sn_size, Int nb);
+
+  // copy the factorised frontal matrix into its packed storage
+  static void packFrontal(const double* frontal, double* packed, Int ldf,
+                          Int sn_size, Int nb);
+
   HybridHybridFormatHandler(const Symbolic& S, Int sn, DataCollector& data,
                             double* frontal, double* clique_ptr,
                             const FHoptions& FH_opt, double* total_reg,

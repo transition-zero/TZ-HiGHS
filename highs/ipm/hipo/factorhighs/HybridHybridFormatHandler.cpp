@@ -40,10 +40,41 @@ Int64 HybridHybridFormatHandler::frontalSize(Int ldf, Int sn_size, Int nb) {
   return last_diag_start + (Int64)(ldf - j * nb) * last_jb;
 }
 
+Int64 HybridHybridFormatHandler::packedSize(Int ldf, Int sn_size, Int nb) {
+  // as frontalSize, without the strictly upper triangle of the jb x jb
+  // diagonal block of each block of columns
+  const Int n_blocks = (sn_size - 1) / nb + 1;
+  const Int last_jb = sn_size - (n_blocks - 1) * nb;
+  const Int64 upper = (Int64)(n_blocks - 1) * nb * (nb - 1) / 2 +
+                      (Int64)last_jb * (last_jb - 1) / 2;
+  return frontalSize(ldf, sn_size, nb) - upper;
+}
+
+void HybridHybridFormatHandler::packFrontal(const double* frontal,
+                                            double* packed, Int ldf,
+                                            Int sn_size, Int nb) {
+  // Block j of the frontal stores ldb = ldf - j * nb rows of jb entries. In
+  // the packed copy, row r < jb of the diagonal block keeps its first r + 1
+  // entries; the rows below the diagonal block are copied as they are.
+  const Int n_blocks = (sn_size - 1) / nb + 1;
+  for (Int j = 0; j < n_blocks; ++j) {
+    const Int jb = std::min(nb, sn_size - nb * j);
+    const Int ldb = ldf - nb * j;
+    for (Int r = 0; r < jb; ++r) {
+      std::memcpy(packed, frontal + (Int64)jb * r, (r + 1) * sizeof(double));
+      packed += r + 1;
+    }
+    const Int64 rect = (Int64)(ldb - jb) * jb;
+    std::memcpy(packed, frontal + (Int64)jb * jb, rect * sizeof(double));
+    packed += rect;
+    frontal += (Int64)ldb * jb;
+  }
+}
+
 void HybridHybridFormatHandler::initFrontal() {
-  // frontal_ points into the factor storage (SnColumns), allocated by
-  // Factorise; here it is only initialised. The storage keeps
-  // extra_space_frontal entries after the last supernode.
+  // frontal_ points to the full frontal matrix (scratch space, or the factor
+  // storage for a supernode of one column), with extra_space_frontal entries
+  // after it; here it is only initialised.
   const Int64 frontal_size = frontalSize(ldf_, sn_size_, nb_);
   std::memset(frontal_, 0, frontal_size * sizeof(double));
 }
