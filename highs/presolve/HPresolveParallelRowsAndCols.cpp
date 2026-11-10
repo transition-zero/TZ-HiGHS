@@ -518,6 +518,7 @@ HPresolve::Result HPresolve::detectParallelRowsAndCols(
               model->integrality_[col] == HighsVarType::kInteger;
           if (rowsizeIntReduction)
             model->integrality_[col] = HighsVarType::kContinuous;
+          invalidateStuffingCol(col);
 
           markChangedCol(col);
 

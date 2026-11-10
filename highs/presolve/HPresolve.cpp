@@ -178,6 +178,9 @@ bool HPresolve::okSetupPresolveDataStructures() {
     if (!okReserve(changedColIndices, model->num_col_)) return false;
     if (!okReserve(liftingOpportunities, model->num_row_)) return false;
     if (!okResize(singleEquationChecked, model->num_row_)) return false;
+    stuffingRowClean.clear();
+    numStuffingRowClean = 0;
+    if (!okResize(stuffingRowClean, model->num_row_)) return false;
     return true;
   };
 
@@ -570,6 +573,9 @@ void HPresolve::link(HighsInt pos) {
     ++rowsizeSingleton[Arow[pos]];
   else if (colsize[Acol[pos]] == 2)
     --rowsizeSingleton[Arow[Anext[pos]]];
+
+  invalidateStuffingRow(Arow[pos]);
+  if (colsize[Acol[pos]] == 2) invalidateStuffingRow(Arow[Anext[pos]]);
 }
 
 void HPresolve::unlink(HighsInt pos) {
@@ -607,6 +613,9 @@ void HPresolve::unlink(HighsInt pos) {
   else if (colsize[Acol[pos]] == 1)
     ++rowsizeSingleton[Arow[colhead[Acol[pos]]]];
 
+  invalidateStuffingRow(Arow[pos]);
+  if (colsize[Acol[pos]] == 1) invalidateStuffingRow(Arow[colhead[Acol[pos]]]);
+
   if (!rowDeleted[Arow[pos]]) {
     if (rowsize[Arow[pos]] == 1)
       singletonRows.push_back(Arow[pos]);
@@ -629,6 +638,7 @@ void HPresolve::markChangedRow(HighsInt row) {
     changedRowFlag[row] = true;
   }
   resetSingleEquationChecked(row);
+  invalidateStuffingRow(row);
 }
 
 void HPresolve::markChangedCol(HighsInt col) {
@@ -647,6 +657,19 @@ bool HPresolve::resetSingleEquationChecked(HighsInt row) {
     --numSingleEquationChecked;
   }
   return numSingleEquationChecked > 0;
+}
+
+void HPresolve::invalidateStuffingCol(HighsInt col) {
+  if (numStuffingRowClean == 0) return;
+  for (const auto& nz : getColumnVector(col)) {
+    invalidateStuffingRow(nz.index());
+    if (numStuffingRowClean == 0) break;
+  }
+}
+
+void HPresolve::invalidateAllStuffingRows() {
+  std::fill(stuffingRowClean.begin(), stuffingRowClean.end(), HighsBool{0});
+  numStuffingRowClean = 0;
 }
 
 double HPresolve::getMaxAbsColVal(HighsInt col) const {
@@ -1046,8 +1069,12 @@ HighsInt HPresolve::findNonzero(HighsInt row, HighsInt col) {
   auto get_row_left = [&](HighsInt pos) -> HighsInt& { return ARleft[pos]; };
   auto get_row_right = [&](HighsInt pos) -> HighsInt& { return ARright[pos]; };
   auto get_row_key = [&](HighsInt pos) { return Acol[pos]; };
+  const HighsInt oldRoot = rowroot[row];
   rowroot[row] =
       highs_splay(col, rowroot[row], get_row_left, get_row_right, get_row_key);
+  // splaying reorders the row tree and so the order in which stuffing visits
+  // the row
+  if (rowroot[row] != oldRoot) invalidateStuffingRow(row);
 
   if (Acol[rowroot[row]] == col) return rowroot[row];
 
@@ -1203,6 +1230,8 @@ void HPresolve::shrinkProblem(HighsPostsolveStack& postsolve_stack) {
   if (have_row_names) model->row_names_.resize(model->num_row_);
   changedRowFlag.resize(model->num_row_);
   singleEquationChecked.resize(model->num_row_);
+  stuffingRowClean.resize(model->num_row_);
+  invalidateAllStuffingRows();
 
   numDeletedRows = 0;
   postsolve_stack.compressIndexMaps(newRowIndex, newColIndex);
@@ -1380,6 +1409,7 @@ bool HPresolve::addToMatrix(
   if (!okResize(rowDeleted, model->num_row_, uint8_t{0})) return false;
   if (!okResize(singleEquationChecked, model->num_row_, uint8_t{0}))
     return false;
+  if (!okResize(stuffingRowClean, model->num_row_, uint8_t{0})) return false;
 
   // initialise row names
   if (!okResize(model->row_names_, model->num_row_, std::string{}))
@@ -1460,6 +1490,7 @@ void HPresolve::markRowDeleted(HighsInt row) {
   rowDeleted[row] = true;
   ++numDeletedRows;
   resetSingleEquationChecked(row);
+  invalidateStuffingRow(row);
 }
 
 void HPresolve::markColDeleted(HighsInt col) {
@@ -1469,6 +1500,7 @@ void HPresolve::markColDeleted(HighsInt col) {
   // prevents col from being added to change vector
   changedColFlag[col] = true;
   colDeleted[col] = true;
+  invalidateStuffingCol(col);
   ++numDeletedCols;
   if (col == model->fme_obj_col_) model->fme_obj_col_ = -1;
   if (mipsolver != nullptr && mipsolver->mipdata_->cliquesExtracted) {
@@ -2007,6 +2039,9 @@ HPresolve::Result HPresolve::transformColumn(
 
   postsolve_stack.linearTransform(col, scale, constant);
 
+  // bounds, cost and coefficients of the column and sides of its rows change
+  invalidateStuffingCol(col);
+
   // new variable x' has the following bounds:
   // scale > 0 --> (lb - constant) / scale <= x' <= (ub - constant) / scale
   // scale < 0 --> (ub - constant) / scale <= x' <= (lb - constant) / scale
@@ -2097,6 +2132,7 @@ void HPresolve::scaleRow(HighsInt row, double scale, bool integral) {
 }
 
 void HPresolve::scaleStoredRow(HighsInt row, double scale, bool integral) {
+  invalidateStuffingRow(row);
   model->row_upper_[row] *= scale;
   model->row_lower_[row] *= scale;
   implRowDualLower[row] /= scale;
@@ -4558,6 +4594,9 @@ void HPresolve::moveCutsToPool(HighsPostsolveStack& postsolve_stack) {
   model->row_lower_.resize(model->num_row_);
   model->row_upper_.resize(model->num_row_);
   model->row_names_.resize(model->num_row_);
+  if (stuffingRowClean.size() > static_cast<size_t>(model->num_row_))
+    stuffingRowClean.resize(model->num_row_);
+  invalidateAllStuffingRows();
 
   for (size_t i = 0; i < Avalue.size(); ++i) {
     if (Avalue[i] == 0) continue;
@@ -4729,6 +4768,7 @@ HPresolve::Result HPresolve::substitute(HighsInt substcol, HighsInt staycol,
   if (model->integrality_[substcol] == HighsVarType::kInteger &&
       model->integrality_[staycol] == HighsVarType::kImplicitInteger) {
     model->integrality_[staycol] = HighsVarType::kInteger;
+    invalidateStuffingCol(staycol);
     for (const HighsSliceNonzero& nonzero : getColumnVector(staycol)) {
       ++rowsizeInteger[nonzero.index()];
       --rowsizeImplInt[nonzero.index()];
@@ -4765,6 +4805,7 @@ HPresolve::Result HPresolve::substitute(HighsInt substcol, HighsInt staycol,
     assert(std::isfinite(model->offset_));
 
     model->col_cost_[staycol] += scale * model->col_cost_[substcol];
+    invalidateStuffingCol(staycol);
 
     if (std::abs(model->col_cost_[staycol]) <= options->small_matrix_value)
       model->col_cost_[staycol] = 0.0;

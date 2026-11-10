@@ -231,6 +231,7 @@ void HPresolve::substitute(HighsInt row, HighsInt col, double rhs) {
       // model->col_cost_[Acol[rowiter]], double(objscale), Avalue[rowiter]);
       model->col_cost_[Acol[rowiter]] = static_cast<double>(
           model->col_cost_[Acol[rowiter]] + objscale * Avalue[rowiter]);
+      invalidateStuffingCol(Acol[rowiter]);
       if (std::abs(model->col_cost_[Acol[rowiter]]) <=
           options->small_matrix_value)
         model->col_cost_[Acol[rowiter]] = 0.0;

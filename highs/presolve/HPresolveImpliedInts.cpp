@@ -158,6 +158,7 @@ HPresolve::StatusResult HPresolve::convertImpliedInteger(HighsInt col,
 
   // convert to implied integer
   model->integrality_[col] = HighsVarType::kImplicitInteger;
+  invalidateStuffingCol(col);
 
   if (row != -1) {
     // use row index supplied by caller (e.g. singleton)

@@ -474,6 +474,7 @@ HPresolve::Result HPresolve::fourierMotzkin(
 
     // zero out original costs and offset
     for (HighsInt j = 0; j < zCol; ++j) model->col_cost_[j] = 0.0;
+    invalidateAllStuffingRows();
     model->offset_ = 0.0;
 
     // add the constraint row to the matrix

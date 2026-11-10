@@ -238,9 +238,19 @@ HPresolve::Result HPresolve::singletonColStuffing(
   if (rowsize[row] <= 1 || rowsize[row] > maxStuffingRowSize || isRanged(row))
     return Result::kOk;
 
+  // stuffing is a no-op on a row whose inputs have not changed since the last
+  // call on it fixed no column
+  if (stuffingRowClean[row]) return Result::kOk;
+
   // check row
   HPRESOLVE_CHECKED_CALL(checkRow(row, model->row_upper_[row], HighsInt{1}));
   HPRESOLVE_CHECKED_CALL(checkRow(row, model->row_lower_[row], HighsInt{-1}));
+
+  if (numFixedCols == 0) {
+    // nothing changed: the row stays clean until one of its inputs changes
+    stuffingRowClean[row] = true;
+    ++numStuffingRowClean;
+  }
 
   if (numFixedCols > 0)
     highsLogDev(options->log_options, HighsLogType::kDetailed,

@@ -130,6 +130,13 @@ class HPresolve {
   // rows
   std::vector<HighsBool> singleEquationChecked;
 
+  // flags marking rows on which singleton column stuffing last ran without
+  // fixing any column and whose stuffing inputs (row entries and bounds, and
+  // the bounds, cost, integrality and singleton status of the row's columns)
+  // have not changed since; stuffing on such a row is a no-op
+  std::vector<HighsBool> stuffingRowClean;
+  HighsInt numStuffingRowClean = 0;
+
   std::vector<uint16_t> numProbes;
 
   int64_t probingContingent;
@@ -199,6 +206,17 @@ class HPresolve {
   void markChangedCol(HighsInt col);
 
   bool resetSingleEquationChecked(HighsInt row);
+
+  void invalidateStuffingRow(HighsInt row) {
+    if (numStuffingRowClean > 0 && stuffingRowClean[row]) {
+      stuffingRowClean[row] = false;
+      --numStuffingRowClean;
+    }
+  }
+
+  void invalidateStuffingCol(HighsInt col);
+
+  void invalidateAllStuffingRows();
 
   double getMaxAbsColVal(HighsInt col) const;
 
