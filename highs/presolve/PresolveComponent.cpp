@@ -32,3 +32,8 @@ HighsPresolveStatus PresolveComponent::run() {
 }
 
 void PresolveComponent::clear() { data_.clear(); }
+
+void PresolveComponent::shrinkToFit() {
+  data_.reduced_lp_.shrinkToFit();
+  data_.postSolveStack.shrinkToFit();
+}

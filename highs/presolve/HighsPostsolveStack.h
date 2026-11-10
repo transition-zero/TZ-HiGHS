@@ -1326,6 +1326,20 @@ class HighsPostsolveStack {
   }
 
   size_t numReductions() const { return reductions.size(); }
+
+  /// release the spare capacity left by the push-back growth of the stack
+  void shrinkToFit() {
+    reductionValues.shrinkToFit();
+    reductions.shrink_to_fit();
+    origColIndex.shrink_to_fit();
+    origRowIndex.shrink_to_fit();
+    origRowType.shrink_to_fit();
+    linearlyTransformable.shrink_to_fit();
+    rowValues.clear();
+    rowValues.shrink_to_fit();
+    colValues.clear();
+    colValues.shrink_to_fit();
+  }
 };
 
 }  // namespace presolve

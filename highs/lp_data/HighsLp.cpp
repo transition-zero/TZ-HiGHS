@@ -166,6 +166,21 @@ void HighsLp::exactResize() {
   if ((int)this->integrality_.size()) this->integrality_.resize(this->num_col_);
 }
 
+void HighsLp::shrinkToFit() {
+  this->col_cost_.shrink_to_fit();
+  this->col_lower_.shrink_to_fit();
+  this->col_upper_.shrink_to_fit();
+  this->row_lower_.shrink_to_fit();
+  this->row_upper_.shrink_to_fit();
+  this->a_matrix_.start_.shrink_to_fit();
+  this->a_matrix_.p_end_.shrink_to_fit();
+  this->a_matrix_.index_.shrink_to_fit();
+  this->a_matrix_.value_.shrink_to_fit();
+  this->col_names_.shrink_to_fit();
+  this->row_names_.shrink_to_fit();
+  this->integrality_.shrink_to_fit();
+}
+
 bool HighsLp::okNames() const {
   if (this->col_names_.size() != static_cast<size_t>(this->num_col_))
     return false;

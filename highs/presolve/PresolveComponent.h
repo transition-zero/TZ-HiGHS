@@ -72,6 +72,10 @@ class PresolveComponent : public HighsComponent {
 
   HighsPresolveStatus run();
 
+  // Release the capacity that the reduced LP inherited from the original
+  // LP, and the spare capacity of the postsolve stack
+  void shrinkToFit();
+
   HighsLp& getReducedProblem() { return data_.reduced_lp_; }
   HighsPresolveLog& getPresolveLog() { return data_.presolve_log_; }
 

@@ -92,6 +92,7 @@ class HighsLp {
   void unapplyScale();
   void moveBackLpAndUnapplyScaling(HighsLp& lp);
   void exactResize();
+  void shrinkToFit();
   bool okNames() const;
   void addColNames(const std::string& name, const HighsInt num_new_col = 1);
   void addRowNames(const std::string& name, const HighsInt num_new_row = 1);

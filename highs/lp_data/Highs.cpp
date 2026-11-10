@@ -4071,6 +4071,11 @@ HighsPresolveStatus Highs::runPresolve(const bool force_lp_presolve,
     //    presolve_.data_.presolve_log_ =
   } else {
     // Use presolve for LP
+    //
+    // The original LP is kept for postsolve: release any spare
+    // capacity left by how it was built (e.g. a file reader's
+    // push_back growth) before presolve copies it
+    original_lp.shrinkToFit();
     presolve_.init(original_lp, timer_);
     presolve_.options_ = &options_;
     if (options_.time_limit > 0 && options_.time_limit < kHighsInf) {
@@ -4124,6 +4129,10 @@ HighsPresolveStatus Highs::runPresolve(const bool force_lp_presolve,
   }
   // Presolve creates integrality vector for an LP, so clear it
   if (!model_.isMip()) presolve_.data_.reduced_lp_.integrality_.clear();
+  // The reduced LP is a copy of the original LP cut down by presolve,
+  // so its vectors keep the original capacity: release it, and the
+  // spare capacity of the postsolve stack, before the LP is solved
+  presolve_.shrinkToFit();
 
   return presolve_return_status;
 }

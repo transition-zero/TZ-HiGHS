@@ -78,6 +78,8 @@ class HighsDataStack {
   void setPosition(size_t position_) { this->position = position_; }
 
   size_t getCurrentDataSize() const { return data.size(); }
+
+  void shrinkToFit() { data.shrink_to_fit(); }
 };
 
 #endif
