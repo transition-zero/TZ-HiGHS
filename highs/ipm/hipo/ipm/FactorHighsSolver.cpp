@@ -227,7 +227,8 @@ Int FactorHighsSolver::factorAS(const std::vector<double>& scaling) {
 
   Clock clock;
   if (FH_.factorise(kkt_.S, kkt_.n(), kkt_.nz(), kkt_.rowsAS.data(),
-                    kkt_.ptrAS.data(), kkt_.valAS.data()))
+                    kkt_.ptrAS.data(), kkt_.valAS.data(),
+                    kkt_.AS_pattern_id))
     return kErrorFactorise;
   info_.times[kFactoriseTime] += clock.stop();
   info_.factor_number++;
@@ -251,7 +252,8 @@ Int FactorHighsSolver::factorNE(const std::vector<double>& scaling) {
 
   Clock clock;
   if (FH_.factorise(kkt_.S, kkt_.n(), kkt_.nz(), kkt_.rowsNE.data(),
-                    kkt_.ptrNE.data(), kkt_.valNE.data()))
+                    kkt_.ptrNE.data(), kkt_.valNE.data(),
+                    kkt_.NE_pattern_id))
     return kErrorFactorise;
   info_.times[kFactoriseTime] += clock.stop();
   info_.factor_number++;

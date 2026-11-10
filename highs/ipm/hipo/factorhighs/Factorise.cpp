@@ -19,15 +19,24 @@ namespace hipo {
 // the same permute-and-sort code gives the map.
 static void buildPermutedMatrix(PermutedMatrix& pm, const Symbolic& S, Int n,
                                 Int nz_in, const Int* rowsM, const Int* ptrM,
-                                bool one_indexing) {
+                                bool one_indexing, Int64 pattern_id) {
+  pm.valid = false;
   pm.S = &S;
   pm.one_indexing = one_indexing;
-  pm.in_ptr.assign(ptrM, ptrM + n + 1);
-  pm.in_rows.assign(rowsM, rowsM + nz_in);
+  pm.n = n;
+  pm.nz_in = nz_in;
+  pm.pattern_id = pattern_id;
+  if (pattern_id == 0) {
+    pm.in_ptr.assign(ptrM, ptrM + n + 1);
+    pm.in_rows.assign(rowsM, rowsM + nz_in);
+  } else {
+    std::vector<Int>().swap(pm.in_ptr);
+    std::vector<Int>().swap(pm.in_rows);
+  }
   pm.in_iperm = S.iperm();
 
-  std::vector<Int> ptr = pm.in_ptr;
-  std::vector<Int> rows = pm.in_rows;
+  std::vector<Int> ptr(ptrM, ptrM + n + 1);
+  std::vector<Int> rows(rowsM, rowsM + nz_in);
 
   // adjust data if one-based indexing is used
   if (one_indexing) {
@@ -49,9 +58,12 @@ static void buildPermutedMatrix(PermutedMatrix& pm, const Symbolic& S, Int n,
   std::vector<double> temp_val(nz);
   transpose(ptr, rows, idx, temp_ptr, temp_rows, temp_val);
   pm.ptr.assign(n + 1, 0);
-  pm.rows.assign(nz, 0);
+  std::vector<Int> pm_rows(nz);
   idx.assign(nz, 0.0);
-  transpose(temp_ptr, temp_rows, temp_val, pm.ptr, pm.rows, idx);
+  transpose(temp_ptr, temp_rows, temp_val, pm.ptr, pm_rows, idx);
+  freeVector(temp_ptr);
+  freeVector(temp_rows);
+  freeVector(temp_val);
 
   pm.src.assign(nz, 0);
   for (Int p = 0; p < nz; ++p) pm.src[p] = static_cast<Int>(idx[p]);
@@ -60,28 +72,30 @@ static void buildPermutedMatrix(PermutedMatrix& pm, const Symbolic& S, Int n,
   pm.tptr.assign(n + 1, 0);
   for (Int col = 0; col < n; ++col)
     for (Int el = pm.ptr[col]; el < pm.ptr[col + 1]; ++el)
-      if (pm.rows[el] != col) ++pm.tptr[pm.rows[el] + 1];
+      if (pm_rows[el] != col) ++pm.tptr[pm_rows[el] + 1];
   for (Int i = 0; i < n; ++i) pm.tptr[i + 1] += pm.tptr[i];
   pm.tsrc.assign(pm.tptr[n], 0);
   std::vector<Int> next(pm.tptr.begin(), pm.tptr.end() - 1);
   for (Int col = 0; col < n; ++col)
     for (Int el = pm.ptr[col]; el < pm.ptr[col + 1]; ++el)
-      if (pm.rows[el] != col) pm.tsrc[next[pm.rows[el]]++] = pm.src[el];
+      if (pm_rows[el] != col) pm.tsrc[next[pm_rows[el]]++] = pm.src[el];
 
-  pm.val.assign(nz, 0.0);
-  pm.one_norm_cols.assign(n, 0.0);
   pm.valid = true;
 }
 
 static bool permutedMatrixMatches(const PermutedMatrix& pm, const Symbolic& S,
                                   Int n, Int nz_in, const Int* rowsM,
                                   const Int* ptrM, bool one_indexing,
-                                  bool parallel) {
+                                  Int64 pattern_id, bool parallel) {
   if (!(pm.valid && pm.S == &S && pm.one_indexing == one_indexing &&
-        static_cast<Int>(pm.in_ptr.size()) == n + 1 &&
-        static_cast<Int>(pm.in_rows.size()) == nz_in &&
-        std::equal(pm.in_ptr.begin(), pm.in_ptr.end(), ptrM) &&
+        pm.n == n && pm.nz_in == nz_in && pm.pattern_id == pattern_id &&
         pm.in_iperm == S.iperm()))
+    return false;
+  // A pattern identified by id is the same pattern as long as the id is.
+  if (pattern_id != 0) return true;
+  if (!(static_cast<Int>(pm.in_ptr.size()) == n + 1 &&
+        static_cast<Int>(pm.in_rows.size()) == nz_in &&
+        std::equal(pm.in_ptr.begin(), pm.in_ptr.end(), ptrM)))
     return false;
   std::atomic<bool> equal{true};
   parallelBlocks(parallel, nz_in, [&](Int64 begin, Int64 end) {
@@ -97,11 +111,11 @@ Factorise::Factorise(const Symbolic& S, Int n, Int nz, const Int* rowsM,
                      const FHoptions& FH_opt, const Logger* logger,
                      DataCollector& data,
                      SnColumns& sn_columns,
-                     CliqueStack* stack, PermutedMatrix& pm)
+                     CliqueStack* stack, PermutedMatrix& pm,
+                     Int64 pattern_id)
     : pm_{pm},
-      rowsM_{pm.rows},
       ptrM_{pm.ptr},
-      valM_{pm.val},
+      valM_{valM},
       S_{S},
       first_child_{S.firstChild()},
       next_child_{S.nextChild()},
@@ -133,46 +147,53 @@ Factorise::Factorise(const Symbolic& S, Int n, Int nz, const Int* rowsM,
   // identical to the serial loops.
   const bool parallel = FH_opt_.parallel_tree || FH_opt_.parallel_subtrees;
 
-  // The permuted matrix has fixed pattern. Build it the first time, then only
-  // gather the new values.
+  // The permuted matrix has fixed pattern. Build it the first time; its values
+  // are read from the input through src.
   if (!permutedMatrixMatches(pm_, S_, n, nz, rowsM, ptrM, FH_opt_.one_indexing,
-                             parallel))
-    buildPermutedMatrix(pm_, S_, n, nz, rowsM, ptrM, FH_opt_.one_indexing);
+                             pattern_id, parallel))
+    buildPermutedMatrix(pm_, S_, n, nz, rowsM, ptrM, FH_opt_.one_indexing,
+                        pattern_id);
 
   nzM_ = ptrM_.back();
 
-  // In one pass over the columns: gather the new values of column col, the
-  // largest and smallest diagonal entry in absolute value and the one norm of
-  // column col of M. The one norm sums the strictly lower entries of row col
-  // (in increasing order of column, read from the input), then the entries of
-  // column col (in their order), as the column-wise accumulation would.
-  std::vector<double>& val = pm_.val;
-  std::vector<double>& one_norm_cols = pm_.one_norm_cols;
+  // In one pass over the columns: the largest and smallest diagonal entry in
+  // absolute value and the one norm of column col of M. The one norm sums the
+  // strictly lower entries of row col (in increasing order of column, read
+  // from the input), then the entries of column col (in their order), as the
+  // column-wise accumulation would. Only the largest column norm is kept: it
+  // is taken as std::max_element over all columns would (the first column, or
+  // the first strictly larger one after it).
   const Int n_blocks =
       std::max((Int)1, (Int)((n_ + kParallelBlockSize - 1) / kParallelBlockSize));
   std::vector<double> block_max(n_blocks, 0.0);
   std::vector<double> block_min(n_blocks, kHighsInf);
+  std::vector<double> block_norm(n_blocks, -kHighsInf);
   parallelBlocks(parallel, n_, [&](Int64 begin, Int64 end) {
     const Int64 block = begin / kParallelBlockSize;
     double max_diag = 0.0;
     double min_diag = kHighsInf;
+    double max_norm = -kHighsInf;
+    bool first_col = begin == 0;
     for (Int col = begin; col < end; ++col) {
       double norm = 0.0;
       for (Int p = pm_.tptr[col]; p < pm_.tptr[col + 1]; ++p)
         norm += std::abs(valM[pm_.tsrc[p]]);
-      for (Int el = ptrM_[col]; el < ptrM_[col + 1]; ++el) {
-        const double v = valM[pm_.src[el]];
-        val[el] = v;
-        norm += std::abs(v);
+      for (Int el = ptrM_[col]; el < ptrM_[col + 1]; ++el)
+        norm += std::abs(valM[pm_.src[el]]);
+      if (first_col) {
+        max_norm = norm;
+        first_col = false;
+      } else if (max_norm < norm) {
+        max_norm = norm;
       }
-      one_norm_cols[col] = norm;
 
-      const double diag = std::abs(val[ptrM_[col]]);
+      const double diag = std::abs(valM[pm_.src[ptrM_[col]]]);
       max_diag = std::max(max_diag, diag);
       min_diag = std::min(min_diag, diag);
     }
     block_max[block] = max_diag;
     block_min[block] = min_diag;
+    block_norm[block] = max_norm;
   });
   max_diag_ = 0.0;
   min_diag_ = kHighsInf;
@@ -180,7 +201,9 @@ Factorise::Factorise(const Symbolic& S, Int n, Int nz, const Int* rowsM,
     max_diag_ = std::max(max_diag_, block_max[block]);
     min_diag_ = std::min(min_diag_, block_min[block]);
   }
-  M_norm1_ = *std::max_element(one_norm_cols.begin(), one_norm_cols.end());
+  M_norm1_ = n_ > 0 ? block_norm[0] : 0.0;
+  for (Int block = 1; block < n_blocks; ++block)
+    if (M_norm1_ < block_norm[block]) M_norm1_ = block_norm[block];
 
   data_.setNorms(M_norm1_, max_diag_);
 }
@@ -306,7 +329,7 @@ void Factorise::processSupernode(Int sn, CliqueStack* st, Int subtree_root) {
       // relative row index in the frontal matrix
       const Int i = S_.relindCols(el);
 
-      FH->assembleFrontal(i, j, valM_[el]);
+      FH->assembleFrontal(i, j, valM_[pm_.src[el]]);
     }
   }
   HIPO_CLOCK_STOP(2, data_, kTimeFactoriseAssembleOriginal);

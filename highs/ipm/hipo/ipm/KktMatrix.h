@@ -26,6 +26,12 @@ struct KktMatrix {
   std::vector<Int> rowsAS;
   std::vector<double> valAS;
 
+  // Unique ids of the AS and NE patterns (ptr and rows), renewed whenever a
+  // pattern is (re)built or freed; 0 if there is none. FactorHighs recognises
+  // the pattern by its id instead of comparing it with a copy.
+  Int64 AS_pattern_id = 0;
+  Int64 NE_pattern_id = 0;
+
   Symbolic S;
 
   // The IPM runs on AS while NE analyse still runs (speculative start, see

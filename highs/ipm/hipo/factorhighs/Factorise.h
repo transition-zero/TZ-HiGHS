@@ -15,20 +15,26 @@ namespace hipo {
 // Permuted, column-sorted lower triangular copy of the matrix to factorise.
 // The pattern and the map from input nonzeros to permuted positions are
 // computed once and reused by all factorisations of the same matrix pattern.
+//
+// The values are not stored: valM[src[p]] is the value in position p, read
+// from the input when it is needed. The row indices are not stored either:
+// Symbolic::relindCols gives the relative row index of every position.
 struct PermutedMatrix {
   // identification of the input the cache was built for
   const Symbolic* S{};
   bool one_indexing{false};
+  Int n{-1};
+  Int nz_in{-1};
+  // Nonzero if the caller identifies the input pattern by a unique id (see
+  // FHsolver::factorise); then the copy of the input pattern is not kept.
+  Int64 pattern_id{0};
   std::vector<Int> in_ptr{};
   std::vector<Int> in_rows{};
   std::vector<Int> in_iperm{};
 
   std::vector<Int> ptr{};
-  std::vector<Int> rows{};
   // src[p] is the input nonzero stored in position p of the permuted matrix
   std::vector<Int> src{};
-  std::vector<double> val{};
-  std::vector<double> one_norm_cols{};
   // strictly lower entries by row: input nonzeros tsrc[tptr[i]..tptr[i+1]) are
   // the entries in row i, in increasing order of column
   std::vector<Int> tptr{};
@@ -40,9 +46,10 @@ class Factorise {
  public:
   // matrix to factorise
   PermutedMatrix& pm_;
-  const std::vector<Int>& rowsM_;
   const std::vector<Int>& ptrM_;
-  const std::vector<double>& valM_;
+  // values of the input matrix: position p of the permuted matrix holds
+  // valM_[pm_.src[p]]
+  const double* valM_;
   Int n_{};
   Int nzM_{};
 
@@ -126,7 +133,7 @@ class Factorise {
   Factorise(const Symbolic& S, Int n, Int nz, const Int* rowsM, const Int* ptrM,
             const double* valM, const FHoptions& FH_opt, const Logger* logger,
             DataCollector& data, SnColumns& sn_columns,
-            CliqueStack* stack, PermutedMatrix& pm);
+            CliqueStack* stack, PermutedMatrix& pm, Int64 pattern_id = 0);
 
   bool run(Numeric& num);
 };

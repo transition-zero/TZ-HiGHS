@@ -35,9 +35,10 @@ Int FHsolver::analyse(Symbolic& S, Int n, Int nz, const Int* rows,
 }
 
 Int FHsolver::factorise(const Symbolic& S, Int n, Int nz, const Int* rows,
-                        const Int* ptr, const double* vals) {
+                        const Int* ptr, const double* vals,
+                        Int64 pattern_id) {
   Factorise fact_obj(S, n, nz, rows, ptr, vals, options_, logger_, data_,
-                     sn_columns_, &serial_stack_, perm_matrix_);
+                     sn_columns_, &serial_stack_, perm_matrix_, pattern_id);
   return fact_obj.run(N_);
 }
 

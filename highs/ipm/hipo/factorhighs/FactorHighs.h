@@ -118,8 +118,12 @@ class FHsolver {
 
   // Perform factorise phase of matrix given by rows, ptr, vals, and store
   // numerical factorisation in object N. See ReturnValues.h for errors.
+  // pattern_id: if nonzero, a unique id of the pattern given by rows and ptr,
+  // which the caller changes whenever the pattern may change. The pattern is
+  // then recognised by its id, without keeping a copy of it. If zero, the
+  // pattern is compared with a copy of the previous one.
   Int factorise(const Symbolic& S, Int n, Int nz, const Int* rows,
-                const Int* ptr, const double* vals);
+                const Int* ptr, const double* vals, Int64 pattern_id = 0);
 
   // Perform solve phase with rhs given by x, which is overwritten with the
   // solution. Multiple rhs are supported by doing the solves in parallel.

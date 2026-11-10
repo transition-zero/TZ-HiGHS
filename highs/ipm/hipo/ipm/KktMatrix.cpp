@@ -7,6 +7,12 @@
 
 namespace hipo {
 
+// Source of unique pattern ids, shared by all KktMatrix objects.
+static Int64 newPatternId() {
+  static std::atomic<Int64> next_id{0};
+  return next_id.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
 KktMatrix::KktMatrix(const Model& m, const Regularisation& r, Info& i,
                      const Logger& l, const Options& o)
     : model{m}, regul{r}, info{i}, logger{l}, options{o} {}
@@ -15,6 +21,7 @@ Int KktMatrix::buildASstructure() {
   // Build lower triangular structure of the augmented system.
   // Build values of AS that will not change during the iterations.
   Clock clock;
+  AS_pattern_id = newPatternId();
 
   const HighsSparseMatrix& A = model.A();
   const HighsHessian& Q = model.Q();
@@ -99,6 +106,7 @@ Int KktMatrix::buildNEstructure() {
   // vector of corresponding indices.
   // NB: A must have sorted columns for this to work
   Clock clock;
+  NE_pattern_id = newPatternId();
 
   const HighsSparseMatrix& A = model.A();
   const Int n = A.num_col_;
@@ -335,6 +343,7 @@ void KktMatrix::freeASmemory() {
   freeVector(rowsAS);
   freeVector(valAS);
   AS_ready = false;
+  AS_pattern_id = newPatternId();
 }
 
 void KktMatrix::freeNEmemory() {
@@ -346,6 +355,7 @@ void KktMatrix::freeNEmemory() {
   freeVector(idxA_rw);
   freeVector(corr_A);
   NE_ready = false;
+  NE_pattern_id = newPatternId();
 }
 
 Int KktMatrix::n() const {
