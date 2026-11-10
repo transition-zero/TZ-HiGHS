@@ -1,6 +1,8 @@
 #ifndef FACTOR_HIGHS_H
 #define FACTOR_HIGHS_H
 
+#include <functional>
+
 #include "CliqueStack.h"
 #include "DataCollector.h"
 #include "FactorHighsOptions.h"
@@ -108,8 +110,11 @@ class FHsolver {
   // Perform analyse phase of matrix with sparsity pattern given by rows and
   // ptr, and store symbolic factorisation in object S.
   // See ReturnValues.h for errors.
+  // flops_cut / flops_lb: see Analyse::run (kRetPruned).
   Int analyse(Symbolic& S, Int n, Int nz, const Int* rows, const Int* ptr,
-              const Int* signs, const Int* perm);
+              const Int* signs, const Int* perm,
+              const std::function<double()>& flops_cut = {},
+              double* flops_lb = nullptr);
 
   // Perform factorise phase of matrix given by rows, ptr, vals, and store
   // numerical factorisation in object N. See ReturnValues.h for errors.

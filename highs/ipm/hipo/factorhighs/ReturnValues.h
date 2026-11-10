@@ -11,7 +11,8 @@ enum RetValue {
   kRetOrderingError,
   kRetIntOverflow,
   kRetInvalidPointer,
-  kRetGeneric
+  kRetGeneric,
+  kRetPruned
 };
 
 }

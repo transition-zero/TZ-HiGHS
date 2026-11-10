@@ -26,6 +26,7 @@
 #include "Status.h"
 #include "ipm/hipo/auxiliary/Auxiliary.h"
 #include "ipm/hipo/auxiliary/Logger.h"
+#include "ipm/hipo/factorhighs/ReturnValues.h"
 #include "parallel/HighsParallel.h"
 #include "util/stringutil.h"
 
@@ -896,6 +897,18 @@ Int FactorHighsSolver::chooseOrdering(const std::vector<Int>& rows,
   // time since the start of chooseOrdering, for the log
   Clock choose_clock;
 
+  // Pruning (M6): the symbolic of an ordering stops as soon as its flops
+  // lower bound (column counts, Analyse::run) shows that finish() cannot choose
+  // it, so its analyse memory and thread are released early. ref_flops holds
+  // the flops of finished standard orderings, which finish() never drops: an
+  // ordering above kOrderingFlopsThresh x one of them is outside the tie band
+  // and not the best, and a border ordering is not clearly cheaper. Screened
+  // AMD must also be above kAmdRecheckRatio x, so that finish() would not run
+  // it again. The choice is the one made with every symbolic complete.
+  std::vector<double> ref_flops(k, kHighsInf), flops_lb(k, 0.0);
+  std::vector<HighsBool> pruned(k, false);
+  std::mutex prune_mutex;
+
   auto run_ordering_and_analyse = [&](Int i) {
     Int amd_status = 0;
     logger_.printInfo("Running %s for %s\n", orderings_to_try[i].c_str(),
@@ -991,9 +1004,37 @@ Int FactorHighsSolver::chooseOrdering(const std::vector<Int>& rows,
       return;
     }
 
-    failure[i] =
+    const bool screened_amd =
+        orderings_to_try[i] == kHipoAmdString && amd_low_rows > 0;
+    const double cut_ratio = screened_amd
+                                 ? std::max(kOrderingFlopsThresh,
+                                            kAmdRecheckRatio)
+                                 : kOrderingFlopsThresh;
+    auto flops_cut = [&, i, cut_ratio]() {
+      std::lock_guard<std::mutex> lk(prune_mutex);
+      double ref = kHighsInf;
+      for (Int j = 0; j < k; ++j)
+        if (j != i) ref = std::min(ref, ref_flops[j]);
+      // margin against rounding in the sums of squares
+      return ref < kHighsInf ? cut_ratio * ref * (1.0 + 1e-9) : kHighsInf;
+    };
+    const Int symb_status =
         FH_.analyse(symbolics[i], ptr.size() - 1, rows.size(), rows.data(),
-                    ptr.data(), signs.data(), permutations[i].data());
+                    ptr.data(), signs.data(), permutations[i].data(),
+                    flops_cut, &flops_lb[i]);
+    pruned[i] = symb_status == kRetPruned;
+    failure[i] = symb_status != kRetOk;
+    if (!failure[i] && !screened_amd &&
+        orderings_to_try[i] != kMetisBorderString) {
+      std::lock_guard<std::mutex> lk(prune_mutex);
+      ref_flops[i] = symbolics[i].flops();
+    }
+    if (pruned[i])
+      logger_.printInfo(
+          "Symbolic %s for %s stopped: flops lower bound %.2e, %.2f x the "
+          "best finished ordering\n",
+          orderings_to_try[i].c_str(), nla.c_str(), flops_lb[i],
+          flops_lb[i] / (flops_cut() / cut_ratio / (1.0 + 1e-9)));
 
     // Let chooseNla know the size of the first AS factor available.
     if (nla == "AS" && !failure[i]) {
@@ -1002,7 +1043,7 @@ Int FactorHighsSolver::chooseOrdering(const std::vector<Int>& rows,
                                            std::memory_order_acq_rel);
     }
 
-    if (failure[i] && logger_.debug(2)) {
+    if (failure[i] && !pruned[i] && logger_.debug(2)) {
       logger_.print("Failed symbolic:");
       symbolics[i].print(logger_, true);
     }
@@ -1026,7 +1067,8 @@ Int FactorHighsSolver::chooseOrdering(const std::vector<Int>& rows,
       Int ia = -1;
       for (Int i = 0; i < k; ++i)
         if (orderings_to_try[i] == kHipoAmdString) ia = i;
-      if (ia >= 0) {
+      // a pruned AMD is above kAmdRecheckRatio x the best other (see above)
+      if (ia >= 0 && !pruned[ia]) {
         double best_other = kHighsInf;
         for (Int j = 0; j < k; ++j) {
           if (j != ia && !failure[j])

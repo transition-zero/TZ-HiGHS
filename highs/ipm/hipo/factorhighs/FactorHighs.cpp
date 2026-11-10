@@ -27,9 +27,11 @@ void FHsolver::setRegularisation(double reg_p, double reg_d) {
 }
 
 Int FHsolver::analyse(Symbolic& S, Int n, Int nz, const Int* rows,
-                      const Int* ptr, const Int* signs, const Int* perm) {
+                      const Int* ptr, const Int* signs, const Int* perm,
+                      const std::function<double()>& flops_cut,
+                      double* flops_lb) {
   Analyse an_obj(n, nz, rows, ptr, signs, options_, logger_, data_, perm);
-  return an_obj.run(S);
+  return an_obj.run(S, flops_cut, flops_lb);
 }
 
 Int FHsolver::factorise(const Symbolic& S, Int n, Int nz, const Int* rows,

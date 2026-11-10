@@ -2,6 +2,7 @@
 #define FACTORHIGHS_ANALYSE_H
 
 #include <algorithm>
+#include <functional>
 #include <vector>
 
 #include "DataCollector.h"
@@ -131,8 +132,13 @@ class Analyse {
           const FHoptions& FH_opt, const Logger* logger, DataCollector& data,
           const Int* perm);
 
-  // Run analyse phase and save the result in Symbolic object S
-  Int run(Symbolic& S);
+  // Run analyse phase and save the result in Symbolic object S.
+  // If flops_cut is given, it is called once the column counts are known:
+  // if the flops of the factor without supernode amalgamation (a lower bound
+  // on S.flops(), which only adds artificial nonzeros) exceed the value it
+  // returns, analyse stops with kRetPruned and that bound in *flops_lb.
+  Int run(Symbolic& S, const std::function<double()>& flops_cut = {},
+          double* flops_lb = nullptr);
 };
 
 }  // namespace hipo

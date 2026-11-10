@@ -1381,7 +1381,8 @@ void Analyse::computeTreeScheduleSolve(double relative_thresh,
   }
 }
 
-Int Analyse::run(Symbolic& S) {
+Int Analyse::run(Symbolic& S, const std::function<double()>& flops_cut,
+                 double* flops_lb) {
   // Perform analyse phase and store the result into the symbolic object S.
   // After Run returns, the Analyse object is not valid.
 
@@ -1399,6 +1400,13 @@ Int Analyse::run(Symbolic& S) {
   HIPO_CLOCK_START(2);
   colCount();
   HIPO_CLOCK_STOP(2, data_, kTimeAnalyseCount);
+
+  // Each column of a relaxed supernode holds at least its own column count,
+  // so the final flops (dense_ops_) are at least dense_ops_norelax_.
+  if (flops_cut && dense_ops_norelax_ > flops_cut()) {
+    if (flops_lb) *flops_lb = dense_ops_norelax_;
+    return kRetPruned;
+  }
 
   HIPO_CLOCK_START(2);
   fundamentalSupernodes();
