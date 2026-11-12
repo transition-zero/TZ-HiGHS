@@ -10,8 +10,8 @@ improvement upstream. This fork makes them available to practitioners in the
 meantime for testing and makes it possible for us to include them into our
 open-source GUI Conductor.
 
-- **Based on:** HiGHS 1.15.1, upstream `latest` at
-  [`a7a2225cd1`](https://github.com/ERGO-Code/HiGHS/commit/a7a2225cd162c4fe79ef13c498b88d8eb8d4bfb5) (9 November 2026)
+- **Based on:** HiGHS 1.16.0, upstream release
+  [`v1.16.0`](https://github.com/ERGO-Code/HiGHS/commit/f3f113d230429a8c0014b12ab0dd1a3847e58c55) (11 November 2026)
 - **Changes:** one commit per speedup, listed in [FORK.md](FORK.md)
 - **Same API:** a drop-in replacement for `highspy`; results should match HiGHS within tolerances
 
@@ -22,16 +22,17 @@ Wheels for Linux, macOS and Windows are attached to each
 They are not published on PyPI.
 
 ```bash
-pip uninstall highspy
-pip install tz-highspy --find-links https://github.com/transition-zero/TZ-HiGHS/releases/expanded_assets/<tag>
+pip uninstall highspy highspy-extras
+pip install "tz-highspy[extras]" --find-links https://github.com/transition-zero/TZ-HiGHS/releases/expanded_assets/v1.0.0
 ```
 
-`tz-highspy` installs as `import highspy`, so linopy, PyPSA and other tools pick it
-up unchanged. Do not install it alongside upstream `highspy`. To go back:
+The `[extras]` part installs `tz-highspy-extras`, which HiPO needs. `tz-highspy`
+installs as `import highspy`, so linopy, PyPSA and other tools pick it up
+unchanged. Do not install it alongside upstream `highspy`. To go back:
 
 ```bash
-pip uninstall tz-highspy
-pip install highspy
+pip uninstall tz-highspy tz-highspy-extras
+pip install "highspy[extras]"
 ```
 
 ### Build from source
@@ -83,9 +84,10 @@ Per-patch detail, measured gains and tests are in [FORK.md](FORK.md).
 ## Benchmarks
 
 With HiPO (8 threads; 4 for the Mittelmann LPs), against HiGHS 1.15.1 (shifted geometric mean of wall time;
-a model that does not solve counts at the time limit):
+a model that does not solve counts at the time limit of 2 hours, or 5000 s for the
+Mittelmann LPs):
 
-| Model set | Speed-up | Solved (2 hr limit): TZ-HiGHS / HiGHS |
+| Model set | Speed-up | Solved: TZ-HiGHS / HiGHS |
 |---|---|---|
 | 12 [Open Energy Benchmark](https://openenergybenchmark.org) LPs (8 frameworks) | **11.0x** | 11 / 6 |
 | 4 TransitionZero power-system models | **8.5x** | 4 / 2 |
@@ -98,7 +100,7 @@ Some notable models:
 | pypsa-de-elec-10-1h | no solution in 2 hr | 70 s |
 | pypsa-eur-elec-50-24h | 287 s | 20 s |
 | pypsa-eur-elec-100-12h | 29 min | 2.4 min |
-| [TZ APG PyPSA (capacity expansion on)](https://www.transitionzero.org/products/tz-asean-power-grid-model) | no solution in 2 hr | 9.0 min |
+| [TZ APG PyPSA (capacity expansion on)](https://www.transitionzero.org/products/tz-asean-power-grid-model) (apg-2030-tz-mod) | no solution in 2 hr | 9.0 min |
 
 Not everything is faster. On the Mittelmann set, three problems are slower (qap15
 takes 2.1x as long, Primal2_1000 1.3x, nug08-3rd 1.1x) and two that HiGHS solves
@@ -127,7 +129,9 @@ itself, its documentation and how to cite it.
 
 > Why is it so fast?
 
-* **Cheaper iterations (3-4x).** Iteration counts are similar; each one is faster. The gain
+* **Cheaper iterations.** Iteration counts are similar; each one is faster: about 2.6x
+  per iteration on the Mittelmann problems both solvers solve, and about 5x on the energy
+  models. The gain
   is mostly in HiPO's linear algebra: parallel factorisation, fast kernels for the tiny
   fronts in PyPSA-style models, faster solves and refinement, and a cost-based choice
   between augmented system and normal equations. Most changes are bit-identical.
@@ -153,4 +157,6 @@ Duff) for fill-reducing orderings. Benchmark problems come from
 
 The energy models we use come from [Open Energy Benchmark](https://openenergybenchmark.org), an open benchmark of LP and MILP solvers on energy-planning models. It is built by [Open Energy Transition](https://openenergytransition.org) with funding from Breakthrough Energy, and its code is at [open-energy-transition/solver-benchmark](https://github.com/open-energy-transition/solver-benchmark).
 
-TZ-HiGHS was built by Joe O'Connor, Head of AI at TransitionZero.
+TZ-HiGHS was built by Joe O'Connor, Head of AI at TransitionZero, using an AI research
+harness: agents proposed and tested changes, and every change kept is one reviewable
+commit with its tests and measurements in [FORK.md](FORK.md).

@@ -154,7 +154,14 @@ printf 'solver = hipo\nrandom_seed = 0\nthreads = 8\ntime_limit = 7200\n' > hipo
 highs --options_file hipo.opt model.mps.gz
 ```
 
-Run the same command with HiGHS 1.15.1 and TZ-HiGHS, on the same machine, one solve at a time. Results on other hardware, thread counts or BLAS libraries will differ.
+For the Mittelmann problems, use the HiPO paper protocol:
+
+```bash
+printf 'solver = hipo\npresolve = on\nrun_crossover = off\nprimal_feasibility_tolerance = 1e-8\ndual_feasibility_tolerance = 1e-8\nipm_optimality_tolerance = 1e-8\nrandom_seed = 0\nthreads = 4\ntime_limit = 5000\n' > mittelmann.opt
+highs --options_file mittelmann.opt problem.mps.gz
+```
+
+Run the same commands with HiGHS 1.15.1 and TZ-HiGHS, on the same machine, one solve at a time. Results on other hardware, thread counts or BLAS libraries will differ.
 
 ## Credit
 
