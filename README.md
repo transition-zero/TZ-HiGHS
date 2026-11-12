@@ -1,291 +1,156 @@
-# HiGHS - Linear optimization software
+# TZ-HiGHS
 
-<!-- ![Build Status](https://github.com/ERGO-Code/HiGHS/actions/workflows/build.yml/badge.svg) -->
+An independent fork of [HiGHS](https://github.com/ERGO-Code/HiGHS) with speedups
+for large linear programs, developed at [TransitionZero](https://www.transitionzero.org)
+on energy system models. It is not an official HiGHS release
+and is not endorsed by the HiGHS team.
 
-[![Build Status][fast_build_svg]][fast_build_link]
-[![Build Status][linux_build_svg]][linux_build_link]
-[![Build Status][macos_build_svg]][macos_build_link]
-[![Build Status][windows_build_svg]][windows_build_link]
-\
-[![Conan Center](https://img.shields.io/conan/v/highs)](https://conan.io/center/recipes/highs)
-\
-[![PyPi](https://img.shields.io/pypi/v/highspy.svg)](https://pypi.python.org/pypi/highspy)
-[![PyPi](https://img.shields.io/pypi/dm/highspy.svg)](https://pypi.python.org/pypi/highspy)
-\
-[![NuGet version](https://img.shields.io/nuget/v/Highs.Native.svg)](https://www.nuget.org/packages/Highs.Native)
-[![NuGet download](https://img.shields.io/nuget/dt/Highs.Native.svg)](https://www.nuget.org/packages/Highs.Native)
+We are sharing all our changes with the HiGHS team and aim to offer every general
+improvement upstream. This fork makes them available to practitioners in the
+meantime for testing and makes it possible for us to include them into our
+open-source GUI Conductor.
 
-[fast_build_svg]: https://github.com/ERGO-Code/HiGHS/actions/workflows/build-fast.yml/badge.svg
-[fast_build_link]: https://github.com/ERGO-Code/HiGHS/actions/workflows/build-fast.yml
-[linux_build_svg]: https://github.com/ERGO-Code/HiGHS/actions/workflows/build-linux.yml/badge.svg
-[linux_build_link]: https://github.com/ERGO-Code/HiGHS/actions/workflows/build-linux.yml
-[macos_build_svg]: https://github.com/ERGO-Code/HiGHS/actions/workflows/build-macos.yml/badge.svg
-[macos_build_link]: https://github.com/ERGO-Code/HiGHS/actions/workflows/build-macos.yml
-[windows_build_svg]: https://github.com/ERGO-Code/HiGHS/actions/workflows/build-windows.yml/badge.svg
-[windows_build_link]: https://github.com/ERGO-Code/HiGHS/actions/workflows/build-windows.yml
+- **Based on:** HiGHS 1.15.1, upstream `latest` at
+  [`a7a2225cd1`](https://github.com/ERGO-Code/HiGHS/commit/a7a2225cd162c4fe79ef13c498b88d8eb8d4bfb5) (9 November 2026)
+- **Changes:** one commit per speedup, listed in [FORK.md](FORK.md)
+- **Same API:** a drop-in replacement for `highspy`; results should match HiGHS within tolerances
 
-- [About HiGHS](#about-highs)
-- [Documentation](#documentation)
-- [Installation](#installation)
-  - [Build from source using CMake](#build-from-source-using-cmake)
-  - [Build with Meson*](#build-with-meson)
-  - [Build with Nix*](#build-with-nix)
-  - [Precompiled binaries](#precompiled-binaries)
-- [Running HiGHS](#running-highs)
-- [Interfaces](#interfaces)
-  - [Python](#python)
-  - [C](#c)
-  - [CSharp](#csharp)
-  - [Fortran](#fortran)
-- [Reference](#reference)
+## Install
 
-<a id="about-highs"></a>
+Wheels for Linux, macOS and Windows are attached to each
+[GitHub Release](https://github.com/transition-zero/TZ-HiGHS/releases).
+They are not published on PyPI.
 
-## About HiGHS
-
-HiGHS is a high performance serial and parallel solver for large scale sparse
-linear optimization problems of the form
-
-$$ \min \quad \dfrac{1}{2}x^TQx + c^Tx \qquad \textrm{s.t.}~ \quad L \leq Ax \leq U; \quad l \leq x \leq u $$
-
-where $Q$ must be positive semi-definite and, if $Q$ is zero, there may be a requirement that some of the variables take integer values. Thus HiGHS can solve linear programming (LP) problems, convex quadratic programming (QP) problems, and mixed integer programming (MIP) problems. It is mainly written in C++, but also has some C. It has been developed and tested on various Linux, MacOS and Windows installations. No third-party dependencies are required.
-
-HiGHS has primal and dual revised simplex solvers, originally written by Qi Huangfu and further developed by Julian Hall. It also has an interior point solver for LP written by Lukas Schork, an active set solver for QP written by Michael Feldmeier, and a MIP solver written by Leona Gottwald. Other features have been added by Julian Hall and Ivet Galabova, who manages the software engineering of HiGHS and interfaces to C, C#, FORTRAN, Julia and Python.
-
-Find out more about HiGHS at https://www.highs.dev.
-
-Although HiGHS is freely available under the MIT license, we would be pleased to learn about users' experience and give advice via email sent to highsopt@gmail.com.
-
-<a id="documentation"></a>
-
-## Documentation
-
-Documentation is available at https://ergo-code.github.io/HiGHS/.
-
-<a id="installation"></a>
-
-## Installation
-
-<a id="build-from-source-using-cmake"></a>
-
-### Build from source using CMake
-
-HiGHS uses CMake as build system, and requires at least version 3.15. To generate build files in a new subdirectory called 'build', run:
-
-```shell
-    cmake -S . -B build
-    cmake --build build
-```
-This installs the executable `bin/highs` and the library `lib/highs`.
-
-To test whether the compilation was successful, change into the build directory and run
-
-```shell
-    ctest
-```
-More details on building with CMake can be found in `HiGHS/cmake/README.md`.
-
-<a id="build-with-meson"></a>
-
-#### Build with Meson
-
-As an alternative, HiGHS can be installed using the `meson` build interface:
-``` sh
-meson setup bbdir -Dwith_tests=True
-meson test -C bbdir
-```
-_The meson build files are provided by the community and are not officially supported by the HiGHS development team._ **If you use this method and encounter issues, please consider contributing fixes or updates by checking the [HiGHS Contribution Guide](https://github.com/ERGO-Code/HiGHS/blob/master/CONTRIBUTING.md).**
-
-<a id="build-with-nix"></a>
-
-#### Build with Nix
-
-There is a nix flake that provides the `highs` binary:
-
-```shell
-nix run .
+```bash
+pip uninstall highspy
+pip install tz-highspy --find-links https://github.com/transition-zero/TZ-HiGHS/releases/expanded_assets/<tag>
 ```
 
-You can even run [without installing
-anything](https://determinate.systems/posts/nix-run/), supposing you have
-installed [nix](https://nixos.org/download.html):
+`tz-highspy` installs as `import highspy`, so linopy, PyPSA and other tools pick it
+up unchanged. Do not install it alongside upstream `highspy`. To go back:
 
-```shell
-nix run github:ERGO-Code/HiGHS
+```bash
+pip uninstall tz-highspy
+pip install highspy
 ```
 
-The nix flake also provides the python package:
+### Build from source
 
-```shell
-nix build .#highspy
-tree result/
-```
+You need a C++ compiler, CMake 3.15 or later and Python 3.9 or later. The Python
+build compiles HiPO and OpenBLAS, so it takes several minutes.
 
-And a devShell for testing it:
-
-```shell
-nix develop .#highspy
-python
->>> import highspy
->>> highspy.Highs()
-```
-
-_The nix build files are provided by the community and are not officially supported by the HiGHS development team._
-
-<a id="precompiled-binaries"></a>
-
-### Precompiled binaries
-
-Precompiled static binaries are available at https://github.com/ERGO-Code/HiGHS/releases.
-
-Additionally, there is one package containing shared libraries for Windows x64.
-
-The `*-mit` binary packages contain HiGHS and are MIT-licenced.
-The `*-apache` binary packages contain HiGHS with HiPO and are Apache-licenced, due to the licensing of the dependencies of HiPO. For more information, see [THIRD_PARTY_NOTICES.md](https://github.com/ERGO-Code/HiGHS/blob/master/THIRD_PARTY_NOTICES.md).
-
-If you have any questions or requests for more platforms and binaries, please get in touch with us at hello@highs.dev.
-
-<a id="running-highs"></a>
-
-## Running HiGHS
-
-HiGHS can read MPS files and (CPLEX) LP files, and the following command
-solves the model in `ml.mps`
-
-```shell
-    highs ml.mps
-```
-#### Command line options
-
-When HiGHS is run from the command line, some fundamental option values may be
-specified directly. Many more may be specified via a file. Formally, the usage
-is:
-
-```shell
-$ bin/highs --help
-usage:
-      ./bin/highs [options] [file]
-
-options:
-      --model_file file          File of model to solve.
-      --options_file file        File containing HiGHS options.
-      --read_solution_file file  File of solution to read.
-      --read_basis_file text     File of initial basis to read.
-      --write_model_file text    File for writing out model.
-      --solution_file text       File for writing out solution.
-      --write_basis_file text    File for writing out final basis.
-      --presolve text            Set presolve option to:
-                                   "choose" * default
-                                   "on"
-                                   "off"
-      --solver text              Set solver option to:
-                                   "choose" * default
-                                   "simplex"
-                                   "ipm"
-      --parallel text            Set parallel option to:
-                                   "choose" * default
-                                   "on"
-                                   "off"
-      --threads int              Set maximum number of threads to use:
-                                 0: automatic * default
-      --run_crossover text       Set run_crossover option to:
-                                   "choose"
-                                   "on" * default
-                                   "off"
-      --time_limit float         Run time limit (seconds - double).
-      --random_seed int          Seed to initialize random number
-                                 generation.
-      --ranging text             Compute cost, bound, RHS and basic
-                                 solution ranging:
-                                   "on"
-                                   "off" * default
-  -v, --version                  Print version.
-  -h, --help                     Print help.
-
-```
-For a full list of options, see the [options page](https://ergo-code.github.io/HiGHS/stable/options/definitions/) of the documentation website.
-
-<a id="interfaces"></a>
-
-## Interfaces
-
-There are HiGHS interfaces for C, C#, FORTRAN, and Python in `HiGHS/highs/interfaces`, with example driver files in `HiGHS/examples/`. More on language and modelling interfaces can be found at https://ergo-code.github.io/HiGHS/stable/interfaces/other/.
-
-We are happy to give a reasonable level of support via email sent to highsopt@gmail.com.
-
-<a id="python"></a>
-
-### Python
-
-The python package `highspy` is a thin wrapper around HiGHS and is available on [PyPi](https://pypi.org/project/highspy/). It can be easily installed via `pip` by running
-
-```shell
-$ pip install highspy
-```
-
-Alternatively, `highspy` can be built from source.  Download the HiGHS source code and run
-
-```shell
+```bash
+git clone https://github.com/transition-zero/TZ-HiGHS.git
+cd TZ-HiGHS
 pip install .
 ```
-from the root directory.
 
-The python package `highspy` depends on the `numpy` package and `numpy` will be installed as well, if it is not already present.
+For the C++ library and the `highs` executable, build with CMake and `-DHIPO=ON`
+as described in the [HiGHS documentation](https://ergo-code.github.io/HiGHS/).
 
-The installation can be tested using the small example `HiGHS/examples/call_highs_from_python_highspy.py`.
+## Using it
 
-The [Google Colab Example Notebook](https://colab.research.google.com/drive/1JmHF53OYfU-0Sp9bzLw-D2TQyRABSjHb?usp=sharing) also demonstrates how to call `highspy`.
+Most of the gains are in the interior point solver HiPO and in crossover:
 
-To use HiPO in Python, the additional `highspy-extras` is required. It contains the HiPO dependencies and is Apache 2.0 licensed. It can be installed with
+```python
+import highspy
 
-```shell
-$ pip install highspy[extras]
+h = highspy.Highs()
+h.readModel("model.mps")
+h.setOptionValue("solver", "hipo")
+h.run()
 ```
 
-For more details, see https://ergo-code.github.io/HiGHS/ at Interfaces -> Python -> HiPO in Python.
+TZ-HiGHS adds one advanced option:
 
-<a id="c"></a>
+| Option | Default | Effect |
+|---|---|---|
+| `hipo_scaling_implied_bounds` | `true` | Scale a column whose bound range implied by the rows is below 1e3 times the feasibility tolerance like a column with narrow explicit bounds |
 
-### C
-The C API is in `HiGHS/highs/interfaces/highs_c_api.h`. It is included in the default build. For more details, check out the documentation website https://ergo-code.github.io/HiGHS/.
+## What's different from HiGHS
 
-<a id="csharp"></a>
+| Area | Change |
+|---|---|
+| HiPO factorisation | Parallel tree and up-looking factorisation, faster dense kernels for fronts, faster triangular solves |
+| HiPO algorithm | Augmented system or normal equations chosen by estimated cost, regularisation, stagnation handling, dual polish, an exit certificate at optimal exits |
+| IPX and crossover | Handoff from HiPO's iterate, parallel tableau row products, screened dual pushes, sparser basiclu updates |
+| Presolve and postsolve | Parallel, bit-identical detection of parallel rows and columns; correctness fixes |
+| METIS | Block-parallel coarsening, bit-identical |
+| Simplex | Cheaper clean-up after crossover |
 
-### CSharp
+Per-patch detail, measured gains and tests are in [FORK.md](FORK.md).
 
-The nuget package Highs.Native is on https://www.nuget.org, at https://www.nuget.org/packages/Highs.Native/.
+## Benchmarks
 
-It can be added to your C# project with `dotnet`
+With HiPO (8 threads; 4 for the Mittelmann LPs), against HiGHS 1.15.1 (shifted geometric mean of wall time;
+a model that does not solve counts at the time limit):
 
-```shell
-dotnet add package Highs.Native --version 1.16.0
-```
+| Model set | Speed-up | Solved (2 hr limit): TZ-HiGHS / HiGHS |
+|---|---|---|
+| 12 [Open Energy Benchmark](https://openenergybenchmark.org) LPs (8 frameworks) | **11.0x** | 11 / 6 |
+| 4 TransitionZero power-system models | **8.5x** | 4 / 2 |
+| 47 Mittelmann LPs (HiPO paper protocol) | **2.6x** | 37 / 33 |
 
-The nuget package contains runtime libraries for
+Some notable models:
 
-* `win-x64`
-* `win-x86`
-* `linux-x64`
-* `linux-arm64`
-* `macos-x64`
-* `macos-arm64`
+| Model | HiGHS 1.15.1 | TZ-HiGHS |
+|---|---|---|
+| pypsa-de-elec-10-1h | no solution in 2 hr | 70 s |
+| pypsa-eur-elec-50-24h | 287 s | 20 s |
+| pypsa-eur-elec-100-12h | 29 min | 2.4 min |
+| [TZ APG PyPSA (capacity expansion on)](https://www.transitionzero.org/products/tz-asean-power-grid-model) | no solution in 2 hr | 9.0 min |
 
-Details for building locally can be found in `nuget/README.md`.
+Not everything is faster. On the Mittelmann set, three problems are slower (qap15
+takes 2.1x as long, Primal2_1000 1.3x, nug08-3rd 1.1x) and two that HiGHS solves
+are no longer solved (dlr2, psched3-3). These numbers are from the
+fork's development branch; the release series runs at about the same speed and
+will be re-measured on the release tag. Method, every model and the caveats are in
+[BENCHMARKS.md](BENCHMARKS.md).
 
-<a id="fortran"></a>
+## Reporting issues
 
-### Fortran
+Please reproduce with upstream HiGHS first. If upstream has the same problem,
+report it to [HiGHS](https://github.com/ERGO-Code/HiGHS/issues). If only TZ-HiGHS
+does, [open an issue here](https://github.com/transition-zero/TZ-HiGHS/issues)
+with the model (or a public equivalent) and the solver log.
 
-The Fortran API is in `HiGHS/highs/interfaces/highs_fortran_api.f90`. It is *not* included in the default build. For more details, check out the documentation website https://ergo-code.github.io/HiGHS/.
+## Licence
 
+MIT, as HiGHS. See [LICENSE.txt](LICENSE.txt) and
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
-<a id="reference"></a>
+HiGHS is developed by the [HiGHS team](https://highs.dev). TZ-HiGHS adds only
+the patches listed in [FORK.md](FORK.md); see the upstream repository for HiGHS
+itself, its documentation and how to cite it.
 
-## Reference
+## FAQs
 
-If you use HiGHS in an academic context, please acknowledge this and cite the following article.
+> Why is it so fast?
 
-Parallelizing the dual revised simplex method
-Q. Huangfu and J. A. J. Hall
-Mathematical Programming Computation, 10 (1), 119-142, 2018.
-DOI: [10.1007/s12532-017-0130-5](https://link.springer.com/article/10.1007/s12532-017-0130-5)
+* **Cheaper iterations (3-4x).** Iteration counts are similar; each one is faster. The gain
+  is mostly in HiPO's linear algebra: parallel factorisation, fast kernels for the tiny
+  fronts in PyPSA-style models, faster solves and refinement, and a cost-based choice
+  between augmented system and normal equations. Most changes are bit-identical.
+* **Fewer stalls.** The largest per-model gains come from robustness. On some energy
+  models the interior point method can stall before crossover (see Open Energy Benchmark's
+  [HiPO study](https://openenergybenchmark.org/blog/hipo_study)). TZ-HiGHS detects
+  stagnation early, recovers, and hands its best point to crossover, so some timeouts
+  become solves: pypsa-de-elec-10-1h goes from no solution in 2 hours to 70 s.
+
+## Credit
+
+TZ-HiGHS is a small set of patches on top of [HiGHS](https://highs.dev), and all of it rests on
+their work. HiGHS was created at the University of Edinburgh by Julian Hall, Ivet Galabova, Qi Huangfu,
+Leona Gottwald and Michael Feldmeier, with many contributors. Most of our changes
+are in HiPO, the HiGHS interior point solver by Filippo Zanetti and Jacek Gondzio, and in
+IPX and basiclu by Lukas Schork. Thank you for building them and releasing them as open
+source.
+
+We also build on [METIS](https://github.com/KarypisLab/METIS) (George Karypis, University of
+Minnesota), which our fork parallelises, and on AMD (Patrick Amestoy, Timothy Davis and Iain
+Duff) for fill-reducing orderings. Benchmark problems come from
+[Hans Mittelmann's LP benchmarks](https://plato.asu.edu/bench.html).
+
+The energy models we use come from [Open Energy Benchmark](https://openenergybenchmark.org), an open benchmark of LP and MILP solvers on energy-planning models. It is built by [Open Energy Transition](https://openenergytransition.org) with funding from Breakthrough Energy, and its code is at [open-energy-transition/solver-benchmark](https://github.com/open-energy-transition/solver-benchmark).
+
+TZ-HiGHS was built by Joe O'Connor, Head of AI at TransitionZero.

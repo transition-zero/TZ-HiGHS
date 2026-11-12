@@ -1,0 +1,17 @@
+TZ-HiGHS
+Copyright (c) 2026 TransitionZero
+
+TZ-HiGHS is an independent fork of HiGHS (https://github.com/ERGO-Code/HiGHS),
+maintained by TransitionZero. It is not an official HiGHS release and is not
+endorsed by the HiGHS team or the University of Edinburgh.
+
+HiGHS is Copyright (c) 2026 HiGHS and is distributed under the MIT License; see
+LICENSE.txt. TransitionZero's changes are distributed under the same licence.
+Each change is listed, with what it does and how it was tested, in FORK.md.
+
+Code in extern/ was developed by third parties and keeps its own licences
+(including METIS under Apache 2.0, which this fork modifies to parallelise
+coarsening, and AMD under BSD-3); see THIRD_PARTY_NOTICES.md.
+
+"HiGHS" is used in this project's name only to describe what it is derived
+from.

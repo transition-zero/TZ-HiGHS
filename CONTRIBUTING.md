@@ -1,31 +1,53 @@
-# How to contribute to HiGHS
+# Contributing to TZ-HiGHS
 
-Welcome! This document explains some of the ways you can contribute to HiGHS.
+TZ-HiGHS is an independent fork of [HiGHS](https://github.com/ERGO-Code/HiGHS),
+kept as upstream HiGHS plus a series of patches listed in [FORK.md](FORK.md).
+This file covers the fork only. For HiGHS itself, see the
+[HiGHS contributing guide](https://github.com/ERGO-Code/HiGHS/blob/master/CONTRIBUTING.md).
 
 ## Code of Conduct
 
-This project and everyone participating in it is governed by the [HiGHS Code of Conduct](https://github.com/ERGO-Code/HiGHS/blob/master/CODE_OF_CONDUCT.md). By participating, you are expected to uphold this code.
+Everyone taking part in this project is expected to follow the
+[Code of Conduct](CODE_OF_CONDUCT.md).
 
-## Contribute code to HiGHS
+## Where to report a problem
 
-HiGHS is open source for distribution rather than contribution. This applies particularly to the core C++ code of the solvers. However, there is definitely scope for external contribution to interfaces and documentation. If you want to contribute in this way, please open an issue before making a pull request, since pull requests to the HiGHS solvers will not normally be accepted.
+Please reproduce the problem with upstream HiGHS first.
 
-Please note that any pull requests to HiGHS must be made to the `latest` branch, so that full testing can take place before updating `master`. This ensures that `master` is always good to be downloaded by users. As a consequence, any changes should be developed as a branch of `latest` to reduce the chance of merge conflicts.
+- **Upstream has it too:** it is a HiGHS problem. Report it to
+  [HiGHS](https://github.com/ERGO-Code/HiGHS/issues), not here.
+- **Only TZ-HiGHS has it:** [open an issue here](https://github.com/transition-zero/TZ-HiGHS/issues).
 
-Note that, under the terms of the MIT license, by contributing to HiGHS you assign away your rights to the content of your contribution.
+Please do not report TZ-HiGHS problems to the HiGHS team.
 
-## AI generated contributions
+A useful issue includes:
 
-Whilst AI may be valuable for generating and communicating suggestions for code and build system developments, AI-generated pull requests (other than the most trivial) require review resources that we don't have and therefore will not be accepted. If the suggestions are good, they will be implemented by HiGHS developers without the use of AI.
+- the TZ-HiGHS version (`highspy.Highs().version()` or the first line of the log)
+- the model, or a public model that shows the same problem
+- the full solver log and the options you set
+- your platform, Python version and thread count
+- for wrong answers, the objective or status from upstream HiGHS on the same model
 
-## Contact the HiGHS team
+## Pull requests
 
-Contact [Julian](https://github.com/jajhall) (General issues and solvers), [Ivet](https://github.com/galabovaa) (Build and interfaces).
+Please open an issue before a pull request, so we can agree the change first.
 
-## Improve the documentation
+The fork is rebased onto upstream HiGHS regularly, with one commit per change.
+So that a change can be carried through rebases and offered upstream:
 
-The top level [documentation](https://ergo-code.github.io/HiGHS/) is created using [Documenter](https://documenter.juliadocs.org/stable/), with the files held on the [HiGHS repository](https://github.com/ERGO-Code/HiGHS/tree/master/docs). If your change is small (like fixing typos, or one or two sentence corrections), the easiest way to do this is to fork the repository, create a branch from `latest`, and then create a pull request. (See *Contribute code to HiGHS* for more on this.) If your change is larger, or touches multiple files, please raise an issue describing what you want to do.
+- keep each pull request to one change, with a message that says what it does
+- add or update tests in `check/`
+- for a performance change, give before and after wall times on public models,
+  with hardware and thread counts, and say whether results are bit-identical
+- put behaviour tuned for particular model types behind an option that keeps the
+  upstream default
+- follow the existing style (`clang-format`, as in upstream HiGHS)
 
-## Raise an issue
+Changes that would help HiGHS in general are better made upstream. We may port a
+general fix here and suggest it to HiGHS as well.
 
-You can raise an [issue](https://github.com/ERGO-Code/HiGHS/issues) with HiGHS in the normal way via [GitHub](https://docs.github.com/en/issues/tracking-your-work-with-issues/creating-an-issue).
+## Licence
+
+TZ-HiGHS is under the MIT licence, like HiGHS. By contributing, you agree that
+your contribution is licensed under the same terms. See [LICENSE.txt](LICENSE.txt)
+and [NOTICE](NOTICE).
