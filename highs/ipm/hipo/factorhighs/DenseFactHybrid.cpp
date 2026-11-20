@@ -52,14 +52,27 @@ Int denseFactFH(char format, Int n, Int k, double* A, double* B,
   const Int diag_size = nb * nb;
   const Int full_size = nb * nb;
 
+  // Can this call fork (and so, while waiting, run other denseFactFH calls on
+  // this thread)? Static upper bounds of the three fork sites below: the row
+  // chunks of solve_rows (M >= 2 * kNodeParallelRows), the parallel block
+  // updates (jb * M * M >= kNodeParallelMinOps) and dgemmParallel (rows >=
+  // kBlockParallelThreshold * nb), with jb <= min(nb, k) and M < n. A call that
+  // cannot fork uses thread-local scratch; one that can uses local buffers.
+  const Int jb_max = std::min(nb, k);
+  const bool may_fork =
+      options.parallel_node &&
+      (n - jb_max >= 2 * kNodeParallelRows ||
+       (double)jb_max * n * n >= kNodeParallelMinOps ||
+       (!scalar && n >= kBlockParallelThreshold * nb));
+
   // buffer for copy of block column
   // Fully written (dcopy) before being read, so it needs no initialisation.
-  // Reuse thread-local memory, unless node parallelism is used, in which case a
+  // Reuse thread-local memory, unless this call may fork, in which case a
   // thread may run other denseFactFH calls while waiting.
   const Int64 T_size = (Int64)n * std::min(nb, k);
   std::vector<double> T_local;
   thread_local std::vector<double> T_tl;
-  std::vector<double>& T_vec = options.parallel_node ? T_local : T_tl;
+  std::vector<double>& T_vec = may_fork ? T_local : T_tl;
   if ((Int64)T_vec.size() < T_size) T_vec.resize(T_size);
   double* const T = T_vec.data();
 
@@ -73,16 +86,22 @@ Int denseFactFH(char format, Int n, Int k, double* A, double* B,
   // (beta is 0 when it is written, so no initialisation is needed)
   std::vector<double> schur_buf_local;
   thread_local std::vector<double> schur_buf_tl;
-  std::vector<double>& schur_buf =
-      options.parallel_node ? schur_buf_local : schur_buf_tl;
+  std::vector<double>& schur_buf = may_fork ? schur_buf_local : schur_buf_tl;
   if (format == 'P' && (Int64)schur_buf.size() < (Int64)ns * nb)
     schur_buf.resize((Int64)ns * nb);
 
   // per block: compressed list of column swaps and per-column scaling of the
-  // 1x1 pivots (1.0 on 2x2 columns, solved separately). Local, as with node
-  // parallelism a waiting thread may run another denseFactFH.
-  std::vector<Int> swap_pairs(2 * std::min(nb, k));
-  std::vector<double> col_scale(std::min(nb, k));
+  // 1x1 pivots (1.0 on 2x2 columns, solved separately). Both are written
+  // before being read. Local if this call may fork, as a waiting thread may
+  // run another denseFactFH; thread-local otherwise.
+  std::vector<Int> swap_pairs_local;
+  std::vector<double> col_scale_local;
+  thread_local std::vector<Int> swap_pairs_tl;
+  thread_local std::vector<double> col_scale_tl;
+  std::vector<Int>& swap_pairs = may_fork ? swap_pairs_local : swap_pairs_tl;
+  std::vector<double>& col_scale = may_fork ? col_scale_local : col_scale_tl;
+  if ((Int)swap_pairs.size() < 2 * jb_max) swap_pairs.resize(2 * jb_max);
+  if ((Int)col_scale.size() < jb_max) col_scale.resize(jb_max);
 
   // ===========================================================================
   // LOOP OVER BLOCKS
