@@ -92,10 +92,18 @@ void lpNoBasisKktCheck(HighsModelStatus& model_status, HighsInfo& info,
                        const HighsLp& lp, const HighsSolution& solution,
                        const HighsOptions& options, const std::string& message);
 
-void lpKktCheck(HighsModelStatus& model_status, HighsInfo& info,
-                const HighsLp& lp, const HighsSolution& solution,
-                const HighsBasis& basis, const HighsOptions& options,
-                const std::string& message);
+// How lpKktCheck may relabel a model status of Unknown as Optimal:
+// kUpstream within max_allowed_tolerance_relative_violation times the
+// tolerances, kStrict only within the tolerances, kNone never (a HiPO
+// point its exit certificate rejected is relabelled only within the
+// tolerances, and only on the original LP)
+enum class UnknownRelabel { kUpstream = 0, kStrict, kNone };
+
+void lpKktCheck(
+    HighsModelStatus& model_status, HighsInfo& info, const HighsLp& lp,
+    const HighsSolution& solution, const HighsBasis& basis,
+    const HighsOptions& options, const std::string& message,
+    const UnknownRelabel unknown_relabel = UnknownRelabel::kUpstream);
 
 std::vector<double> getEffectiveCosts(const HighsLp& lp,
                                       const HighsOptions& options);

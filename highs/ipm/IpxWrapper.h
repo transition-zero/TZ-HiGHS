@@ -38,7 +38,8 @@ HighsStatus solveHipo(const HighsOptions& options, HighsTimer& timer,
                       HighsBasis& highs_basis, HighsSolution& highs_solution,
                       HighsModelStatus& model_status, HighsInfo& highs_info,
                       HighsCallback& callback,
-                      const std::vector<char>* col_implied_bound = nullptr);
+                      const std::vector<char>* col_implied_bound = nullptr,
+                      bool* exit_certificate_rejected = nullptr);
 
 HighsStatus reportHipoStatus(const HighsOptions& options,
                              const hipo::Int status, const hipo::Solver& hipo);

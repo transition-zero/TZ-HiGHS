@@ -81,6 +81,9 @@ class Solver {
   // (exitCertificate)
   bool exit_certified_{};
 
+  // the exit certificate has failed on a point of this solve (exitCertificate)
+  bool exit_cert_failed_{};
+
   // HiPO's starting point (iteration 0): IPX restarts from it when its IPM
   // makes no progress from HiPO's stalled iterate (refineWithIpx)
   std::vector<double> start_x_, start_xl_, start_xu_, start_y_, start_zl_,
@@ -185,6 +188,13 @@ class Solver {
   const Info& getInfo() const;
   void getOriginalDims(Int& num_row, Int& num_col) const;
   bool isQp() const { return model_.qp(); }
+  // The point returned with status no progress is HiPO's own (no IPX point
+  // replaced it) and the exit certificate rejected it: HiGHS then relabels
+  // its Unknown status as Optimal only within the tolerances
+  bool exitCertificateRejected() const {
+    return exit_cert_failed_ && !exit_certified_ && !info_.ipx_used &&
+           getStatus() == kStatusNoProgress;
+  }
 
   bool solved() const;
   bool stopped() const;

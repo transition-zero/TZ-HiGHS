@@ -155,6 +155,8 @@ HighsStatus solveLp(HighsLpSolverObject& solver_object,
           // returned by HiPO/IPX
           highsLogUser(options.log_options, HighsLogType::kWarning,
                        "IPM solution is imprecise, so clean up with simplex\n");
+          // simplex decides the point returned, not HiPO
+          solver_object.exit_certificate_rejected_ = false;
           const HighsInt simplex_strategy = options.simplex_strategy;
           options.simplex_strategy = crossoverCleanupSimplexStrategy(
               options, solver_object.lp_, solver_object.basis_,

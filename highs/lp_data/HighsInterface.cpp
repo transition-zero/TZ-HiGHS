@@ -2937,9 +2937,16 @@ void Highs::clearZeroHessian() {
   }
 }
 
-void Highs::callLpKktCheck(const HighsLp& lp, const std::string& message) {
+void Highs::callLpKktCheck(const HighsLp& lp, const std::string& message,
+                           const bool before_postsolve) {
+  // A HiPO point its exit certificate rejected is relabelled as Optimal
+  // only on the original LP, and only within the tolerances
+  const UnknownRelabel unknown_relabel =
+      !this->hipo_exit_certificate_rejected_ ? UnknownRelabel::kUpstream
+      : before_postsolve                     ? UnknownRelabel::kNone
+                                             : UnknownRelabel::kStrict;
   lpKktCheck(this->model_status_, this->info_, lp, this->solution_,
-             this->basis_, this->options_, message);
+             this->basis_, this->options_, message, unknown_relabel);
 }
 
 HighsStatus Highs::invertRequirementError(

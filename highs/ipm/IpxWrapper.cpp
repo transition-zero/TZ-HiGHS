@@ -418,7 +418,8 @@ HighsStatus solveLpHipo(HighsLpSolverObject& solver_object) {
                    solver_object.lp_, HighsHessian{}, solver_object.basis_,
                    solver_object.solution_, solver_object.model_status_,
                    solver_object.highs_info_, solver_object.callback_,
-                   solver_object.col_implied_bound_);
+                   solver_object.col_implied_bound_,
+                   &solver_object.exit_certificate_rejected_);
 }
 
 HighsStatus solveQpHipo(HighsQpSolverObject& solver_object) {
@@ -451,7 +452,8 @@ HighsStatus solveHipo(const HighsOptions& options, HighsTimer& timer,
                       HighsBasis& highs_basis, HighsSolution& highs_solution,
                       HighsModelStatus& model_status, HighsInfo& highs_info,
                       HighsCallback& callback,
-                      const std::vector<char>* col_implied_bound) {
+                      const std::vector<char>* col_implied_bound,
+                      bool* exit_certificate_rejected) {
   // Use HiPO
   //
   // Can return HighsModelStatus (HighsStatus) values:
@@ -483,6 +485,7 @@ HighsStatus solveHipo(const HighsOptions& options, HighsTimer& timer,
   highs_solution.dual_valid = false;
   // Indicate that no imprecise solution has (yet) been found
   resetModelStatusAndHighsInfo(model_status, highs_info);
+  if (exit_certificate_rejected) *exit_certificate_rejected = false;
 
   if (prepareOpenBLAS(options)) {
     model_status = HighsModelStatus::kSolveError;
@@ -588,6 +591,10 @@ HighsStatus solveHipo(const HighsOptions& options, HighsTimer& timer,
     } else if (solve_status == hipo::kStatusNoProgress) {
       reportHipoNoProgress(options, hipo_info);
       model_status = HighsModelStatus::kUnknown;
+      // HiPO's own point, rejected by its exit certificate: HiGHS's KKT
+      // check relabels it as Optimal only within the tolerances
+      if (exit_certificate_rejected)
+        *exit_certificate_rejected = hipo.exitCertificateRejected();
       return HighsStatus::kWarning;
     } else {
       assert(1 == 0);

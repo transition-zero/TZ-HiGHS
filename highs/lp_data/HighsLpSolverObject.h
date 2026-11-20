@@ -43,6 +43,9 @@ class HighsLpSolverObject {
   // For a presolved LP: per column, bit 1 (2) set if its lower (upper) bound
   // is finite here but infinite in the original LP (an implied bound)
   const std::vector<char>* col_implied_bound_ = nullptr;
+  // Set by HiPO: the Unknown point returned is HiPO's own and its exit
+  // certificate rejected it
+  bool exit_certificate_rejected_ = false;
   void setProfiling(HighsProfiling* profiling) {
     assert(profiling);
     profiling_ = profiling;

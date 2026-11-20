@@ -1664,6 +1664,10 @@ class Highs {
   HighsPresolveStatus model_presolve_status_ =
       HighsPresolveStatus::kNotPresolved;
   HighsModelStatus model_status_ = HighsModelStatus::kNotset;
+  // The LP solve returned a HiPO point with status Unknown that HiPO's exit
+  // certificate rejected: callLpKktCheck relabels it as Optimal only
+  // within the tolerances, on the original LP
+  bool hipo_exit_certificate_rejected_ = false;
 
   bool standard_form_valid_ = false;
   double standard_form_offset_;
@@ -1893,7 +1897,8 @@ class Highs {
   bool aFormatOk(const HighsInt num_nz, const HighsInt format);
   bool qFormatOk(const HighsInt num_nz, const HighsInt format);
   void clearZeroHessian();
-  void callLpKktCheck(const HighsLp& lp, const std::string& message = "");
+  void callLpKktCheck(const HighsLp& lp, const std::string& message = "",
+                      const bool before_postsolve = false);
   HighsStatus invertRequirementError(const std::string& method_name) const;
 
   HighsStatus handleInfCost();

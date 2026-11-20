@@ -141,6 +141,7 @@ void Solver::reset() {
   skip_ipm_handoff_ = false;
   stagnation_accepted_ = false;
   exit_certified_ = false;
+  exit_cert_failed_ = false;
   absorbed_rows_found_ = false;
   absorbed_large_residual_ = true;
   alpha_primal_ = 0.0;
@@ -2853,6 +2854,7 @@ bool Solver::exitCertificate(const char* where) {
     logger_.print("HiPO exit certificate (%s): %d columns dual infeasible "
                   "on bounds implied by presolve\n",
                   where, (int)num_implied_fail);
+  if (!ok) exit_cert_failed_ = true;
   return ok;
 }
 

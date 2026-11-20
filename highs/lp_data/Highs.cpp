@@ -1663,6 +1663,9 @@ HighsStatus Highs::calledOptimizeModel() {
     basis_.clear();
   }
 
+  // No LP solve of this run has returned a rejected HiPO point yet
+  hipo_exit_certificate_rejected_ = false;
+
   // Implied bounds of the presolved LP's columns, passed to its solve
   std::vector<char> col_implied_bound;
   const std::vector<char>* solve_col_implied_bound = nullptr;
@@ -2045,7 +2048,8 @@ HighsStatus Highs::calledOptimizeModel() {
       presolve_.data_.recovered_basis_ = basis_;
 
       if (model_presolve_status_ == HighsPresolveStatus::kReduced)
-        this->callLpKktCheck(presolve_.getReducedProblem(), "Before postsolve");
+        this->callLpKktCheck(presolve_.getReducedProblem(), "Before postsolve",
+                             true);
 
       this_postsolve_time = -timer_.read(timer_.postsolve_clock);
       timer_.start(timer_.postsolve_clock);
@@ -4425,6 +4429,8 @@ HighsStatus Highs::callSolveLp(HighsLp& lp, const std::string& message,
   return_status = solveLp(solver_object, message);
   // Extract the model status
   model_status_ = solver_object.model_status_;
+  hipo_exit_certificate_rejected_ = solver_object.exit_certificate_rejected_ &&
+                                    model_status_ == HighsModelStatus::kUnknown;
 
   return return_status;
 }

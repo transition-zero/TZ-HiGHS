@@ -1165,7 +1165,8 @@ void lpNoBasisKktCheck(HighsModelStatus& model_status, HighsInfo& info,
 void lpKktCheck(HighsModelStatus& model_status, HighsInfo& info,
                 const HighsLp& lp, const HighsSolution& solution,
                 const HighsBasis& basis, const HighsOptions& options,
-                const std::string& message) {
+                const std::string& message,
+                const UnknownRelabel unknown_relabel) {
   if (!solution.value_valid) return;
   const bool has_dual_values = solution.dual_valid;
   const HighsLogOptions& log_options = options.log_options;
@@ -1439,12 +1440,26 @@ void lpKktCheck(HighsModelStatus& model_status, HighsInfo& info,
                    "tolerances is no more than %8.3g\n",
                    max_tolerance_relative_violation);
     }
-  } else if (model_status == HighsModelStatus::kUnknown &&
-             max_tolerance_relative_violation <=
-                 max_allowed_tolerance_relative_violation) {
-    model_status = HighsModelStatus::kOptimal;
-    highsLogUser(log_options, HighsLogType::kWarning,
-                 "Model status changed from \"Unknown\" to \"Optimal\"\n");
+  } else if (model_status == HighsModelStatus::kUnknown) {
+    // Fork divergence from upstream HiGHS: unknown_relabel
+    const double max_relabel_violation =
+        unknown_relabel == UnknownRelabel::kStrict
+            ? 1.0
+            : max_allowed_tolerance_relative_violation;
+    if (unknown_relabel != UnknownRelabel::kNone &&
+        max_tolerance_relative_violation <= max_relabel_violation) {
+      model_status = HighsModelStatus::kOptimal;
+      highsLogUser(log_options, HighsLogType::kWarning,
+                   "Model status changed from \"Unknown\" to \"Optimal\"\n");
+    } else if (unknown_relabel == UnknownRelabel::kStrict &&
+               max_tolerance_relative_violation <=
+                   max_allowed_tolerance_relative_violation) {
+      highsLogUser(log_options, HighsLogType::kWarning,
+                   "Model status stays \"Unknown\": the solver's exit "
+                   "certificate rejected the point and the relative violation "
+                   "of tolerances is %8.3g > 1\n",
+                   max_tolerance_relative_violation);
+    }
   }
   return;
 }
