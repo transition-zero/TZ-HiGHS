@@ -71,6 +71,23 @@ class UpLookingSolver : public LinearSolver {
   // spins with a pause before a waiting top row yields its thread
   static constexpr Int kSpinPause = 256;
 
+  // Parallel triangular solves on the same schedule (built when par_).
+  // Forward: each row gathers x[r] -= L(r,i) * x[i] over i ascending (the
+  // same operations, in the same order, as the serial column scatter), rows
+  // run on the etree DAG: leaf tasks (subtree tasks, then childless top rows)
+  // in parallel, a top row run by the last of its children to finish.
+  // Backward: column dot products, top rows serially in descending order,
+  // then the subtree tasks in parallel.
+  std::vector<Int> rcol_;          // columns of row r of L, ascending, from
+  std::vector<double> valR_;       // patptr_[r]; valR_ = values (by factor)
+  std::vector<Int> pmap_;          // pat_ entry -> offset in its sorted row
+  std::vector<Int> solveleaf_;     // subtree roots, then childless top rows
+  std::vector<Int> nchild_;        // etree children of each top row
+  std::unique_ptr<std::atomic<Int>[]> pending_;  // children still running
+  std::vector<Int> grpptr_;        // groups of consecutive leaf tasks
+  void buildSolveIndex();
+  void solveParallel(double* x);
+
   void buildSchedule(const std::vector<double>& rowwork);
   template <int kMode>
   inline void factorRow(Int row, const double* val, double* x);

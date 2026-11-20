@@ -79,6 +79,7 @@ Int UpLookingSolver::setup() {
   std::vector<double> rowwork;
   computeRowPatterns(rowwork);
   buildSchedule(rowwork);
+  buildSolveIndex();
 
   // Columns c and c+1 share their off-diagonal rows when c+1 is the parent
   // of c and |L(:,c)| == |L(:,c+1)| + 1 (ptrL_ holds the column counts).
@@ -219,6 +220,81 @@ void UpLookingSolver::buildSchedule(const std::vector<double>& rowwork) {
   par_ = true;
 }
 
+void UpLookingSolver::buildSolveIndex() {
+  rcol_.clear();
+  pmap_.clear();
+  valR_.clear();
+  solveleaf_.clear();
+  nchild_.clear();
+  pending_.reset();
+  grpptr_.clear();
+  if (!par_) return;
+
+  // Row-major pattern of the off-diagonal entries of L: going through the
+  // columns in increasing order, the entries of each row come out sorted.
+  const Int64 nzr = patptr_[n_];
+  rcol_.resize(nzr);
+  {
+    std::vector<Int64> pos(patptr_.begin(), patptr_.end() - 1);
+    for (Int col = 0; col < n_; ++col)
+      for (Int64 el = ptrL_[col] + 1; el < ptrL_[col + 1]; ++el)
+        rcol_[pos[rowsL_[el]]++] = col;
+  }
+  // offset in the sorted row of each entry of pat_ (factorRow order)
+  pmap_.resize(nzr);
+  {
+    std::vector<Int> where(n_);
+    for (Int r = 0; r < n_; ++r) {
+      for (Int64 k = patptr_[r]; k < patptr_[r + 1]; ++k)
+        where[rcol_[k]] = static_cast<Int>(k - patptr_[r]);
+      for (Int64 k = patptr_[r]; k < patptr_[r + 1]; ++k)
+        pmap_[k] = where[pat_[k]];
+    }
+  }
+  valR_.assign(nzr, 0.0);
+
+  // Solve DAG: the parent of a subtree root or of a top row is a top row (or
+  // none). Leaf tasks: the subtree tasks, then the top rows without children.
+  nchild_.assign(n_, 0);
+  for (Int r = 0; r < n_; ++r)
+    if (parent_[r] >= 0) ++nchild_[parent_[r]];
+  const Int num_sub = static_cast<Int>(subptr_.size()) - 1;
+  solveleaf_.assign(leafroot_.begin(), leafroot_.end());
+  for (Int r : toprows_)
+    if (nchild_[r] == 0) solveleaf_.push_back(r);
+  pending_.reset(new std::atomic<Int>[n_]);
+
+  // Groups of consecutive leaf tasks with at least 1/(64 * threads) of the
+  // solve work each, so that many small subtrees do not each pay for a task.
+  const Int num_leaf = static_cast<Int>(solveleaf_.size());
+  auto rowSolveWork = [&](Int r) {
+    return static_cast<double>(patptr_[r + 1] - patptr_[r] + ptrL_[r + 1] -
+                               ptrL_[r] + 1);
+  };
+  std::vector<double> leafwork(num_leaf, 0.0);
+  double total = 0.0;
+  for (Int t = 0; t < num_leaf; ++t) {
+    if (t < num_sub) {
+      for (Int64 i = subptr_[t]; i < subptr_[t + 1]; ++i)
+        leafwork[t] += rowSolveWork(subrows_[i]);
+    } else {
+      leafwork[t] = rowSolveWork(solveleaf_[t]);
+    }
+    total += leafwork[t];
+  }
+  const double target =
+      total / (64.0 * static_cast<double>(highs::parallel::num_threads()));
+  grpptr_.push_back(0);
+  double acc = 0.0;
+  for (Int t = 0; t < num_leaf; ++t) {
+    acc += leafwork[t];
+    if (acc >= target || t == num_leaf - 1) {
+      grpptr_.push_back(t + 1);
+      acc = 0.0;
+    }
+  }
+}
+
 template <int kMode>
 inline Int64 UpLookingSolver::slot(Int col, Int row) const {
   // Position of the entry of row in column col (the serial next_[col]).
@@ -263,6 +339,9 @@ inline void UpLookingSolver::factorRow(Int row, const double* val,
   const Int64 pbegin = patptr_[row];
   const Int64 pend = patptr_[row + 1];
   const char* link = link_.data();
+  // row-major copy of the row for the parallel forward solve (if built)
+  double* valR = valR_.empty() ? nullptr : valR_.data() + pbegin;
+  const Int* pmap = pmap_.data();
   Int64 k = pbegin;
   while (k < pend) {
     const Int col = pat[k];
@@ -285,6 +364,7 @@ inline void UpLookingSolver::factorRow(Int row, const double* val,
 
       const double Dinv = valL_[ptrL_[col]];
       valL_[nx] = value * Dinv;
+      if (valR) valR[pmap[k]] = valL_[nx];
 
       d -= value * valL_[nx];
       next_[col].store(nx + 1, kStore);
@@ -315,6 +395,7 @@ inline void UpLookingSolver::factorRow(Int row, const double* val,
 
       const double Dinv = valL_[base];
       valL_[nx] = value * Dinv;
+      if (valR) valR[pmap[k + j]] = valL_[nx];
 
       d -= value * valL_[nx];
       next_[c].store(nx + 1, kStore);
@@ -430,7 +511,79 @@ void UpLookingSolver::factor(const std::vector<double>& val) {
       1);
 }
 
+void UpLookingSolver::solveParallel(double* x) {
+  const Int num_sub = static_cast<Int>(subptr_.size()) - 1;
+  const Int num_grp = static_cast<Int>(grpptr_.size()) - 1;
+  const Int64* patptr = patptr_.data();
+  const Int* rcol = rcol_.data();
+  const double* valR = valR_.data();
+  const Int64* ptrL = ptrL_.data();
+  const Int* rowsL = rowsL_.data();
+  const double* valL = valL_.data();
+
+  // forward solve, row r: the subtractions of the serial column scatter, in
+  // the same (increasing column) order
+  auto fwdRow = [=](Int r) {
+    double xr = x[r];
+    for (Int64 k = patptr[r]; k < patptr[r + 1]; ++k)
+      xr -= valR[k] * x[rcol[k]];
+    x[r] = xr;
+  };
+  // diagonal and backward solve, column i
+  auto bwdCol = [=](Int i) {
+    double xi = x[i] * valL[ptrL[i]];
+    for (Int64 el = ptrL[i] + 1; el < ptrL[i + 1]; ++el)
+      xi -= valL[el] * x[rowsL[el]];
+    x[i] = xi;
+  };
+
+  for (Int r : toprows_)
+    pending_[r].store(nchild_[r], std::memory_order_relaxed);
+
+  highs::parallel::for_each(
+      0, num_grp,
+      [&](Int gbegin, Int gend) {
+        for (Int t = grpptr_[gbegin]; t < grpptr_[gend]; ++t) {
+          if (t < num_sub) {
+            for (Int64 i = subptr_[t]; i < subptr_[t + 1]; ++i)
+              fwdRow(subrows_[i]);
+          } else {
+            fwdRow(solveleaf_[t]);
+          }
+          // the last child to finish runs the parent
+          Int p = parent_[solveleaf_[t]];
+          while (p >= 0 &&
+                 pending_[p].fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            fwdRow(p);
+            p = parent_[p];
+          }
+        }
+      },
+      1);
+
+  // Backward: a column needs only its etree ancestors. Top rows (their
+  // ancestors are top rows) go first, in decreasing order; then the subtree
+  // tasks are independent, each in decreasing order.
+  for (Int k = static_cast<Int>(toprows_.size()) - 1; k >= 0; --k)
+    bwdCol(toprows_[k]);
+
+  highs::parallel::for_each(
+      0, num_grp,
+      [&](Int gbegin, Int gend) {
+        const Int tend = std::min(grpptr_[gend], num_sub);
+        for (Int t = grpptr_[gbegin]; t < tend; ++t)
+          for (Int64 i = subptr_[t + 1] - 1; i >= subptr_[t]; --i)
+            bwdCol(subrows_[i]);
+      },
+      1);
+}
+
 void UpLookingSolver::solve(std::vector<double>& x) {
+  if (par_ && highs::parallel::num_threads() > 1) {
+    solveParallel(x.data());
+    return;
+  }
+
   // forward solve
   for (Int i = 0; i < n_; ++i) {
     for (Int el = ptrL_[i] + 1; el < ptrL_[i + 1]; ++el) {
@@ -496,26 +649,25 @@ Int UpLookingSolver::solveAS(const std::vector<double>& rhs_x,
                              std::vector<double>& lhs_y) {
   assert(valid_);
 
-  Int n = rhs_x.size();
+  const Int n = rhs_x.size();
+  const Int m = rhs_y.size();
+  const Int* iperm = kkt_.iperm().data();
 
+  // [rhs_x; rhs_y] permuted straight into the persistent buffer (the same
+  // values as copy + permuteVectorInverse), and back out after the solve
   Clock clock;
-  as_buffer_.resize(rhs_x.size() + rhs_y.size());
-  std::copy(rhs_x.begin(), rhs_x.end(), as_buffer_.begin());
-  std::copy(rhs_y.begin(), rhs_y.end(), as_buffer_.begin() + n);
-  info_.times[kInsertSplitTime] += clock.stop();
-
-  clock.start();
-  permuteVectorInverse(as_buffer_, kkt_.iperm());
+  as_buffer_.resize(n + m);
+  double* w = as_buffer_.data();
+  for (Int i = 0; i < n; ++i) w[iperm[i]] = rhs_x[i];
+  for (Int i = 0; i < m; ++i) w[iperm[n + i]] = rhs_y[i];
   solve(as_buffer_);
-  permuteVector(as_buffer_, kkt_.iperm());
+  lhs_x.resize(n);
+  lhs_y.resize(m);
+  for (Int i = 0; i < n; ++i) lhs_x[i] = w[iperm[i]];
+  for (Int i = 0; i < m; ++i) lhs_y[i] = w[iperm[n + i]];
   info_.times[kSolveTime] += clock.stop();
   info_.solve_number++;
   data_.back().num_solves++;
-
-  clock.start();
-  lhs_x.assign(as_buffer_.begin(), as_buffer_.begin() + n);
-  lhs_y.assign(as_buffer_.begin() + n, as_buffer_.end());
-  info_.times[kInsertSplitTime] += clock.stop();
 
   return kOk;
 }
@@ -523,11 +675,18 @@ Int UpLookingSolver::solveNE(const std::vector<double>& rhs,
                              std::vector<double>& lhs) {
   assert(valid_);
 
-  lhs = rhs;
+  const Int n = rhs.size();
+  const Int* iperm = kkt_.iperm().data();
+
+  // permuted straight into the persistent buffer and back (the same values as
+  // copy + permuteVectorInverse / permuteVector)
   Clock clock;
-  permuteVectorInverse(lhs, kkt_.iperm());
-  solve(lhs);
-  permuteVector(lhs, kkt_.iperm());
+  as_buffer_.resize(n);
+  double* w = as_buffer_.data();
+  for (Int i = 0; i < n; ++i) w[iperm[i]] = rhs[i];
+  solve(as_buffer_);
+  lhs.resize(n);
+  for (Int i = 0; i < n; ++i) lhs[i] = w[iperm[i]];
   info_.times[kSolveTime] += clock.stop();
   info_.solve_number++;
   data_.back().num_solves++;
