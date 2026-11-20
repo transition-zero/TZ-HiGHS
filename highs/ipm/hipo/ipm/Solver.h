@@ -105,6 +105,9 @@ class Solver {
   // whether every entry of the direction returned by the last refine is
   // finite, as found by residuals6x6 (1 yes, 0 no, -1 not known)
   int refine_dir_finite_ = -1;
+  // whether the last refine() took a correction step (gates building res7 of
+  // ires in the first residual pass of the next one)
+  bool refine_prev_refined_ = false;
   // set by refine around the solve of a correction (LP): recoverDirection
   // then writes *recover_sum_ = *recover_base_ + correction with its norm
   // (pre_dir = recover_sum_) instead of the bound entries of the correction
@@ -292,6 +295,17 @@ class Solver {
                         const std::vector<double>& dx,
                         const std::vector<double>* cor, double weight, bool lo,
                         Int* block = nullptr) const;
+
+  // stepToBoundary for num vectors v[k] (alpha[k], blocking index bl[k]);
+  // with parallelLarge() the parallel phase of all of them is one pass
+  struct StepVec {
+    const std::vector<double>* x;
+    const std::vector<double>* dx;
+    const std::vector<double>* cor;
+    bool lo;
+  };
+  void stepsToBoundaryMulti(Int num, const StepVec* v, double weight,
+                            double* alpha, Int* bl) const;
 
   // the serial running-alpha loop of stepToBoundary over [begin, end), from
   // alpha and bl

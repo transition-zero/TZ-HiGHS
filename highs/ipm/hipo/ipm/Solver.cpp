@@ -387,6 +387,7 @@ bool Solver::polishDual() {
       res.r3.assign(n_, 0.0);
       res.r5.assign(n_, 0.0);
       res.r6.assign(n_, 0.0);
+      it_->res7_pre_for = nullptr;
 
       it_->clearDir();
       solve6x6(it_->delta, it_->res);
@@ -938,8 +939,13 @@ void Solver::solve2x2(NewtonDir& delta, const Residuals& rhs) {
 
   std::vector<double>& theta_inv = it_->scaling;
 
+  // res7 as built by the pass that wrote rhs (same values), else here
   std::vector<double>& res7 = res7_;
-  it_->residual7(rhs, res7);
+  if (it_->res7_pre_for == &rhs && (Int)it_->res7_pre.size() == n_)
+    res7.swap(it_->res7_pre);
+  else
+    it_->residual7(rhs, res7);
+  it_->res7_pre_for = nullptr;
 
   it_->normal_eq = options_.nla == kHipoNormalEqString;
 
@@ -1234,14 +1240,26 @@ double Solver::stepToBoundary(const std::vector<double>& x,
   // If cor is valid, consider x + alpha * (dx + w * cor) instead.
   // Use lo=1 for xl and zl, lo=0 for xu and zu.
   // Return the blocking index in block.
+  const StepVec v{&x, &dx, cor, lo};
+  double alpha;
+  Int bl;
+  stepsToBoundaryMulti(1, &v, weight, &alpha, &bl);
+  if (block) *block = bl;
+  return alpha;
+}
 
-  double alpha = 1.0;
-  Int bl = -1;
+void Solver::stepsToBoundaryMulti(Int num, const StepVec* v, double weight,
+                                  double* alpha, Int* bl) const {
+  for (Int k = 0; k < num; ++k) {
+    alpha[k] = 1.0;
+    bl[k] = -1;
+  }
 
   if (!it_->parallelLarge()) {
-    stepToBoundaryRange(x, dx, cor, weight, lo, 0, n_, alpha, bl);
-    if (block) *block = bl;
-    return alpha;
+    for (Int k = 0; k < num; ++k)
+      stepToBoundaryRange(*v[k].x, *v[k].dx, v[k].cor, weight, v[k].lo, 0, n_,
+                          alpha[k], bl[k]);
+    return;
   }
 
   // Two phases, bitwise identical to the serial loop.
@@ -1256,66 +1274,81 @@ double Solver::stepToBoundary(const std::vector<double>& x,
   // long as g stays in [0, la] at every kept entry and block start, the
   // skipped entries do not fire and the result is that of the serial loop;
   // otherwise, fall back to the serial loop.
+  // Phase 1 of the num vectors runs in one parallel pass over the blocks
+  // (each vector has its own kept lists, alpha and replay).
   const double damp = 1.0 - 1e3 * std::numeric_limits<double>::epsilon();
   const Int blocks = (n_ + kParallelRefineBlock - 1) / kParallelRefineBlock;
-  if ((Int)step_kept_.size() < blocks) step_kept_.resize(blocks);
+  if ((Int)step_kept_.size() < num * blocks) step_kept_.resize(num * blocks);
   highs::parallel::for_each(
       0, blocks,
       [&](Int start, Int stop) {
         for (Int b = start; b < stop; ++b) {
-          std::vector<std::pair<Int, double>>& kept = step_kept_[b];
-          kept.clear();
           const Int begin = b * kParallelRefineBlock;
           const Int end = std::min(n_, begin + kParallelRefineBlock);
-          double la = 1.0;
-          auto entry = [&](Int i) {
-            double c = (cor ? (*cor)[i] * weight : 0.0);
-            if (x[i] + la * (dx[i] + c) < 0.0) {
-              la = -(x[i] * damp) / (dx[i] + c);
-              kept.emplace_back(i, la);
-            } else if (!(x[i] >= 0.0) || !std::isfinite(x[i]) ||
-                       !std::isfinite(dx[i] + c)) {
-              kept.emplace_back(i, la);
+          for (Int k = 0; k < num; ++k) {
+            std::vector<std::pair<Int, double>>& kept =
+                step_kept_[k * blocks + b];
+            kept.clear();
+            const std::vector<double>& x = *v[k].x;
+            const std::vector<double>& dx = *v[k].dx;
+            const std::vector<double>* cor = v[k].cor;
+            double la = 1.0;
+            auto entry = [&](Int i) {
+              double c = (cor ? (*cor)[i] * weight : 0.0);
+              if (x[i] + la * (dx[i] + c) < 0.0) {
+                la = -(x[i] * damp) / (dx[i] + c);
+                kept.emplace_back(i, la);
+              } else if (!(x[i] >= 0.0) || !std::isfinite(x[i]) ||
+                         !std::isfinite(dx[i] + c)) {
+                kept.emplace_back(i, la);
+              }
+            };
+            if (v[k].lo) {
+              for (Int i = begin; i < end; ++i)
+                if (model_.hasLb(i)) entry(i);
+            } else {
+              model_.forUbRuns(begin, end, [&](Int s0, Int s1) {
+                for (Int i = s0; i < s1; ++i) entry(i);
+              });
             }
-          };
-          if (lo) {
-            for (Int i = begin; i < end; ++i)
-              if (model_.hasLb(i)) entry(i);
-          } else {
-            model_.forUbRuns(begin, end, [&](Int s0, Int s1) {
-              for (Int i = s0; i < s1; ++i) entry(i);
-            });
           }
         }
       },
       it_->parvecGrain(blocks));
 
-  bool ok = true;
-  for (Int b = 0; b < blocks && ok; ++b) {
-    if (!(alpha >= 0.0 && alpha <= 1.0)) {
-      ok = false;
-      break;
-    }
-    for (const std::pair<Int, double>& e : step_kept_[b]) {
-      const Int i = e.first;
-      double c = (cor ? (*cor)[i] * weight : 0.0);
-      if (x[i] + alpha * (dx[i] + c) < 0.0) {
-        alpha = -(x[i] * damp) / (dx[i] + c);
-        bl = i;
-      }
-      if (!(alpha >= 0.0 && alpha <= e.second)) {
+  for (Int k = 0; k < num; ++k) {
+    const std::vector<double>& x = *v[k].x;
+    const std::vector<double>& dx = *v[k].dx;
+    const std::vector<double>* cor = v[k].cor;
+    double a = 1.0;
+    Int blk = -1;
+    bool ok = true;
+    for (Int b = 0; b < blocks && ok; ++b) {
+      if (!(a >= 0.0 && a <= 1.0)) {
         ok = false;
         break;
       }
+      for (const std::pair<Int, double>& e : step_kept_[k * blocks + b]) {
+        const Int i = e.first;
+        double c = (cor ? (*cor)[i] * weight : 0.0);
+        if (x[i] + a * (dx[i] + c) < 0.0) {
+          a = -(x[i] * damp) / (dx[i] + c);
+          blk = i;
+        }
+        if (!(a >= 0.0 && a <= e.second)) {
+          ok = false;
+          break;
+        }
+      }
     }
+    if (!ok) {
+      a = 1.0;
+      blk = -1;
+      stepToBoundaryRange(x, dx, cor, weight, v[k].lo, 0, n_, a, blk);
+    }
+    alpha[k] = a;
+    bl[k] = blk;
   }
-  if (!ok) {
-    alpha = 1.0;
-    bl = -1;
-    stepToBoundaryRange(x, dx, cor, weight, lo, 0, n_, alpha, bl);
-  }
-  if (block) *block = bl;
-  return alpha;
 }
 
 void Solver::stepToBoundaryRange(const std::vector<double>& x,
@@ -1348,15 +1381,15 @@ void Solver::stepsToBoundary(double& alpha_primal, double& alpha_dual,
   // compute primal and dual steps to boundary, given direction, corrector and
   // weight.
 
-  Int block;
-  double axl = stepToBoundary(it_->xl, delta.xl, cor ? &(cor->xl) : nullptr,
-                              weight, true);
-  double axu = stepToBoundary(it_->xu, delta.xu, cor ? &(cor->xu) : nullptr,
-                              weight, false);
-  double azl = stepToBoundary(it_->zl, delta.zl, cor ? &(cor->zl) : nullptr,
-                              weight, true);
-  double azu = stepToBoundary(it_->zu, delta.zu, cor ? &(cor->zu) : nullptr,
-                              weight, false);
+  const StepVec v[4] = {
+      {&it_->xl, &delta.xl, cor ? &(cor->xl) : nullptr, true},
+      {&it_->xu, &delta.xu, cor ? &(cor->xu) : nullptr, false},
+      {&it_->zl, &delta.zl, cor ? &(cor->zl) : nullptr, true},
+      {&it_->zu, &delta.zu, cor ? &(cor->zu) : nullptr, false}};
+  double a[4];
+  Int bl[4];
+  stepsToBoundaryMulti(4, v, weight, a, bl);
+  const double axl = a[0], axu = a[1], azl = a[2], azu = a[3];
 
   alpha_primal = std::min(axl, axu);
   alpha_primal = std::min(alpha_primal, 1.0);
@@ -1379,32 +1412,42 @@ void Solver::stepSizes() {
   const double gamma_a = 1.0 / (1.0 - gamma_f);
 
   // compute stepsizes and blocking components
-  Int block_xl, block_xu, block_zl, block_zu;
-  double alpha_xl = stepToBoundary(xl, dxl, nullptr, 0, true, &block_xl);
-  double alpha_xu = stepToBoundary(xu, dxu, nullptr, 0, false, &block_xu);
-  double alpha_zl = stepToBoundary(zl, dzl, nullptr, 0, true, &block_zl);
-  double alpha_zu = stepToBoundary(zu, dzu, nullptr, 0, false, &block_zu);
+  const StepVec v[4] = {{&xl, &dxl, nullptr, true},
+                        {&xu, &dxu, nullptr, false},
+                        {&zl, &dzl, nullptr, true},
+                        {&zu, &dzu, nullptr, false}};
+  double a[4];
+  Int bl[4];
+  stepsToBoundaryMulti(4, v, 0, a, bl);
+  const double alpha_xl = a[0], alpha_xu = a[1], alpha_zl = a[2],
+               alpha_zu = a[3];
+  const Int block_xl = bl[0], block_xu = bl[1], block_zl = bl[2],
+            block_zu = bl[3];
 
   double max_p = std::min(alpha_xl, alpha_xu);
   double max_d = std::min(alpha_zl, alpha_zu);
 
-  // compute mu with current stepsizes
+  // compute mu with current stepsizes (only read below when a step is
+  // shorter than 1). The sum is an ordered chain, kept serial so that its
+  // value does not change.
   double mu_full = 0.0;
-  Int num_finite = 0;
-  model_.forUbSegments(0, n_, [&](Int s0, Int s1, bool has_ub) {
-    for (Int i = s0; i < s1; ++i) {
-      if (model_.hasLb(i)) {
-        mu_full += (xl[i] + max_p * dxl[i]) * (zl[i] + max_d * dzl[i]);
-        ++num_finite;
+  if (max_p < 1.0 || max_d < 1.0) {
+    Int num_finite = 0;
+    model_.forUbSegments(0, n_, [&](Int s0, Int s1, bool has_ub) {
+      for (Int i = s0; i < s1; ++i) {
+        if (model_.hasLb(i)) {
+          mu_full += (xl[i] + max_p * dxl[i]) * (zl[i] + max_d * dzl[i]);
+          ++num_finite;
+        }
+        if (has_ub) {
+          mu_full += (xu[i] + max_p * dxu[i]) * (zu[i] + max_d * dzu[i]);
+          ++num_finite;
+        }
       }
-      if (has_ub) {
-        mu_full += (xu[i] + max_p * dxu[i]) * (zu[i] + max_d * dzu[i]);
-        ++num_finite;
-      }
-    }
-  });
-  mu_full /= num_finite;
-  mu_full /= gamma_a;
+    });
+    mu_full /= num_finite;
+    mu_full /= gamma_a;
+  }
 
   // compute new stepsizes based on Mehrotra heuristic
 
@@ -1725,6 +1768,9 @@ void Solver::residualsMcc(const double* alpha_known) {
   res.r4.resize(n_);
   res5.resize(n_);
   res6.resize(n_);
+  // res7 of res is built in the same blocks, while res5 / res6 are in cache
+  it_->res7_pre.resize(n_);
+  double* res7 = it_->res7_pre.data();
 
   // res1 to res4 are zero for the correctors (as after clearRes); res5 and
   // res6 start from zero in the loop below
@@ -1805,7 +1851,9 @@ void Solver::residualsMcc(const double* alpha_known) {
         }
       }
     });
+    it_->residual7Range(res, res7, begin, end);
   });
+  it_->res7_pre_for = &res;
 
   info_.times[kResidualsTime] += clock.stop();
 }

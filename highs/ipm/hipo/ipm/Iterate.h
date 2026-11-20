@@ -81,6 +81,16 @@ struct Iterate {
   // per block of residualsOmegaParallel: the two backward error maxima
   std::vector<double> omega_blk_;
 
+  // res7 of a right-hand side, built by the pass that wrote that right-hand
+  // side (residual56, Solver::residualsMcc, residualsOmegaParallel with
+  // build_res7) while its entries are in cache, with the expressions of
+  // residual7. Valid for *res7_pre_for only; the next Solver::solve2x2 uses it
+  // instead of calling residual7 and resets res7_pre_for. nullptr: not built.
+  std::vector<double> res7_pre;
+  const Residuals* res7_pre_for = nullptr;
+  // residualCols also builds res7_pre for ires (set by residualsOmegaParallel)
+  bool res7_fuse = false;
+
   // Columns with a finite lower/upper bound, in increasing order, built by the
   // first Solver::refine for Solver::computeOmega. Which bounds are finite does
   // not change during the iterations (Model::adjustFreeVars and resetBounds
@@ -262,6 +272,9 @@ struct Iterate {
   // the correspoding upper/lower bounds are finite)
   // ===================================================================================
   void residual7(const Residuals& r, std::vector<double>& res7) const;
+  // the entries [begin, end) of residual7, stored at res7[i]
+  void residual7Range(const Residuals& r, double* res7, Int begin,
+                      Int end) const;
 
   // ===================================================================================
   // Compute:
@@ -337,8 +350,11 @@ struct Iterate {
   // Without parallelRefine() the blocks run in turn on this thread, and the
   // pass may stop as soon as the backward error is >= stop_at (the value
   // returned then is only good for that test, and ires is incomplete).
+  // With build_res7, also builds res7_pre for ires (res7_pre_for = &ires
+  // when the pass completes).
   double residualsOmegaParallel(const NewtonDir& d, double inf_norm_delta,
-                                double stop_at = kHighsInf);
+                                double stop_at = kHighsInf,
+                                bool build_res7 = false);
 
   // The blocks of the backward error (Refine.cpp) on rows / columns
   // [begin, end); abs_A / abs_At hold |A|*|dx| / |A^T|*|dy| at index i - off.

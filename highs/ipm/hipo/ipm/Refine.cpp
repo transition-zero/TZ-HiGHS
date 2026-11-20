@@ -42,10 +42,16 @@ void Solver::refine(NewtonDir& delta, double tol, Int max_iter) {
   // fused residuals + backward error when the norm of delta is known (LP;
   // over the blocks in parallel with parallelRefine(), else in turn)
   const bool fused_ok = !model_.qp();
+  // res7 of ires is built by the fused residual pass when the correction
+  // solve that reads it is likely: after a direction that was refined, or
+  // when the factorisation is light
+  const bool res7_first =
+      max_iter > 0 && (refine_prev_refined_ || !it_->refine_factor_heavy);
   double omega{};
   if (fused_ok && it_->pre_dir == &delta) {
     clock.start();
-    omega = it_->residualsOmegaParallel(delta, it_->pre_norm);
+    omega = it_->residualsOmegaParallel(delta, it_->pre_norm, kHighsInf,
+                                        res7_first);
     info_.times[kRefinementResTime] += clock.stop();
     refine_dir_finite_ = it_->pre_finite ? 1 : 0;
   } else {
@@ -66,10 +72,12 @@ void Solver::refine(NewtonDir& delta, double tol, Int max_iter) {
   it_->pre_dir = nullptr;
 
   double old_omega{};
+  bool refined = false;
 
   for (Int iter = 0; iter < max_iter; ++iter) {
     if (omega < tol) break;
 
+    refined = true;
     // solve6x6 overwrites every entry of correction when it succeeds and
     // none when it fails; then correction is zero, as when it was cleared
     // before the solve. On the fused path its recoverDirection writes temp =
@@ -89,7 +97,8 @@ void Solver::refine(NewtonDir& delta, double tol, Int max_iter) {
     if (fused_ok && it_->pre_dir == &temp) {
       // the step is rejected as soon as omega(temp) >= old_omega is certain
       clock.start();
-      omega = it_->residualsOmegaParallel(temp, it_->pre_norm, old_omega);
+      omega = it_->residualsOmegaParallel(temp, it_->pre_norm, old_omega,
+                                          iter + 1 < max_iter);
       info_.times[kRefinementResTime] += clock.stop();
       temp_finite = it_->pre_finite ? 1 : 0;
       it_->pre_dir = nullptr;
@@ -145,7 +154,8 @@ void Solver::refine(NewtonDir& delta, double tol, Int max_iter) {
       it_->preNormReduce(&temp);
 
       clock.start();
-      omega = it_->residualsOmegaParallel(temp, it_->pre_norm, old_omega);
+      omega = it_->residualsOmegaParallel(temp, it_->pre_norm, old_omega,
+                                          iter + 1 < max_iter);
       info_.times[kRefinementResTime] += clock.stop();
       temp_finite = it_->pre_finite ? 1 : 0;
       it_->pre_dir = nullptr;
@@ -187,6 +197,10 @@ void Solver::refine(NewtonDir& delta, double tol, Int max_iter) {
       break;
     }
   }
+
+  // a built res7 of ires that no solve read is dropped
+  it_->res7_pre_for = nullptr;
+  refine_prev_refined_ = refined;
 
   // save worst residual seen in this ipm iteration
   it_->data.back().omega = std::max(it_->data.back().omega, omega);
@@ -475,13 +489,18 @@ double Solver::computeOmega(const NewtonDir& delta, double stop_at) const {
 // order of the chunks and blocks does not matter.
 double Iterate::residualsOmegaParallel(const NewtonDir& d,
                                        double inf_norm_delta,
-                                       double stop_at) {
+                                       double stop_at, bool build_res7) {
   const Int m = model.m();
   const Int n = model.n();
   assert(Rd || m == 0);
   assert(!model.qp());
 
   buildRowCopy();
+
+  // ires changes; with build_res7 the column chunks also build its res7
+  res7_pre_for = nullptr;
+  res7_fuse = build_res7;
+  if (build_res7) res7_pre.resize(n);
 
   const Int chunk = kResidualOmegaChunk;
   const Int col_blocks = (n + kParallelRefineBlock - 1) / kParallelRefineBlock;
@@ -512,8 +531,14 @@ double Iterate::residualsOmegaParallel(const NewtonDir& d,
           omegaRows(d, inf_norm_delta, s, e, abs_buf, s, o1, o2);
         }
       }
-      if (stop_at < kHighsInf && o1 + o2 >= stop_at) break;
+      if (stop_at < kHighsInf && o1 + o2 >= stop_at) {
+        // ires (and res7_pre) incomplete
+        res7_fuse = false;
+        break;
+      }
     }
+    if (res7_fuse) res7_pre_for = &ires;
+    res7_fuse = false;
     return o1 + o2;
   }
 
@@ -550,6 +575,8 @@ double Iterate::residualsOmegaParallel(const NewtonDir& d,
 
   // the products were not stored
   abs_prod_dir = nullptr;
+  if (res7_fuse) res7_pre_for = &ires;
+  res7_fuse = false;
 
   double omega_1{}, omega_2{};
   for (Int block = 0; block < col_blocks + row_blocks; ++block) {

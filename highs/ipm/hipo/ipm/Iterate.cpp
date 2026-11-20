@@ -286,6 +286,7 @@ void Iterate::dualInfeasUnscaled() {
 }
 
 void Iterate::residual1234() {
+  res7_pre_for = nullptr;
   Clock clock;
 
   // res1
@@ -324,6 +325,9 @@ void Iterate::residual1234() {
 void Iterate::residual56(double sigma) {
   Clock clock;
 
+  // res7 of res is built in the same blocks, while r5 / r6 are in cache
+  res7_pre.resize(model.n());
+  double* res7 = res7_pre.data();
   forBlocks(model.n(), [&](Int begin, Int end) {
     // res5
     for (Int i = begin; i < end; ++i) {
@@ -339,23 +343,30 @@ void Iterate::residual56(double sigma) {
       else
         for (Int i = s0; i < s1; ++i) res.r6[i] = 0.0;
     });
+    residual7Range(res, res7, begin, end);
   });
+  res7_pre_for = &res;
 
   info.times[kResidualsTime] += clock.stop();
 }
 
+void Iterate::residual7Range(const Residuals& r, double* res7, Int begin,
+                             Int end) const {
+  model.forUbSegments(begin, end, [&](Int s0, Int s1, bool has_ub) {
+    for (Int i = s0; i < s1; ++i) {
+      double v = r.r4[i];
+      if (model.hasLb(i)) v -= ((r.r5[i] + zl[i] * r.r2[i]) / xl[i]);
+      if (has_ub) v += ((r.r6[i] - zu[i] * r.r3[i]) / xu[i]);
+      res7[i] = v;
+    }
+  });
+}
+
 void Iterate::residual7(const Residuals& r, std::vector<double>& res7) const {
   res7.resize(model.n());
-  forBlocks(model.n(), [&](Int begin, Int end) {
-    model.forUbSegments(begin, end, [&](Int s0, Int s1, bool has_ub) {
-      for (Int i = s0; i < s1; ++i) {
-        double v = r.r4[i];
-        if (model.hasLb(i)) v -= ((r.r5[i] + zl[i] * r.r2[i]) / xl[i]);
-        if (has_ub) v += ((r.r6[i] - zu[i] * r.r3[i]) / xu[i]);
-        res7[i] = v;
-      }
-    });
-  });
+  double* p = res7.data();
+  forBlocks(model.n(),
+            [&](Int begin, Int end) { residual7Range(r, p, begin, end); });
 }
 void Iterate::residual8(const Residuals& r, const std::vector<double>& res7,
                         std::vector<double>& res8, std::vector<double>& temp) {
@@ -757,6 +768,7 @@ void Iterate::residualCols(const NewtonDir& d, Int begin, Int end,
     else
       for (Int i = s0; i < s1; ++i) ires.r6[i] = 0.0;
   });
+  if (res7_fuse) residual7Range(ires, res7_pre.data(), begin, end);
 }
 
 // Rows [begin, end) of residuals6x6Parallel: ires1 and |A|*|dx|, stored at
@@ -787,6 +799,7 @@ void Iterate::residualRows(const NewtonDir& d, Int begin, Int end,
 }
 
 void Iterate::residuals6x6Parallel(const NewtonDir& d) {
+  res7_pre_for = nullptr;
   // Same results as the serial code, bit for bit: each entry is computed with
   // the same expressions in the same order. ires1 and |A|*|dx| use a row-wise
   // copy of A, whose rows hold their entries in increasing column order, i.e.
@@ -873,6 +886,7 @@ void Iterate::residuals6x6Parallel(const NewtonDir& d) {
 }
 
 void Iterate::residuals6x6(const NewtonDir& d) {
+  res7_pre_for = nullptr;
   if (parallelRefine()) {
     residuals6x6Parallel(d);
     return;
@@ -1009,6 +1023,8 @@ void Iterate::makeStep(double alpha_primal, double alpha_dual) {
 }
 
 void Iterate::makeStepAndIndicators(double alpha_primal, double alpha_dual) {
+  // the residuals and the point change
+  res7_pre_for = nullptr;
   const HighsSparseMatrix& A = model.A();
   if (model.qp() || !A.isColwise()) {
     settleBest();
