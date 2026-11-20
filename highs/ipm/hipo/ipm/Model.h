@@ -55,6 +55,13 @@ class Model {
 
   std::vector<double> colscale_, rowscale_;
 
+  // objective scale (power of 2): the reformulated c, Q and offset are the
+  // original ones times obj_scale_, so its duals are the original ones times
+  // obj_scale_ (set only by the objective-scaled restart)
+  double obj_scale_ = 1.0;
+  // 99.9th percentile of |c_j| after column scaling (PreprocessScaling)
+  double obj_measure_ = 0.0;
+
   // feasibility tolerance of the solve, and whether the scaling uses
   // row-implied bounds (option hipo_scaling_implied_bounds)
   double feasibility_tol_{};
@@ -205,6 +212,10 @@ class Model {
   bool ready() const { return ready_; }
   bool scaled() const { return !colscale_.empty(); }
   double offset() const { return offset_; }
+  double objScale() const { return obj_scale_; }
+  double objMeasure() const { return obj_measure_; }
+  // multiply c, Q and the offset by s (a power of 2) and recompute the norms
+  void scaleObjective(double s);
   double oneNormRows(Int i) const { return one_norm_rows_[i]; }
   double oneNormCols(Int i) const { return one_norm_cols_[i]; }
   double infNormRows(Int i) const { return inf_norm_rows_[i]; }

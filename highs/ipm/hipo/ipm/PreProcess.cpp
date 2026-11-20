@@ -1,5 +1,9 @@
 #include "PreProcess.h"
 
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 
 #include "Iterate.h"
@@ -564,11 +568,48 @@ void PreprocessScaling::apply(Model& model) {
       }
     }
   }
+
+  scaleObjective(model);
+}
+
+void PreprocessScaling::scaleObjective(Model& model) {
+  // Measure of |c| after column scaling, for the objective-scaled restart
+  // after a failed solve (Solver::restartObjectiveScaled): the 99.9th
+  // percentile of the nonzero |c_j| over the columns with lower < upper (fixed
+  // columns are removed before this), so that a few penalty columns do not
+  // count. The objective itself is not scaled here.
+
+  const Int n = model.n_;
+  const std::vector<double>& c = model.c_;
+  std::vector<double> absc;
+  for (Int j = 0; j < n; ++j) {
+    if (!(model.lower_[j] < model.upper_[j])) continue;
+    const double a = std::abs(c[j]);
+    if (a > 0.0) absc.push_back(a);
+  }
+  double measure = 0.0;
+  if (!absc.empty()) {
+    const size_t k = std::min(absc.size() - 1,
+                              static_cast<size_t>(0.999 * absc.size()));
+    std::nth_element(absc.begin(), absc.begin() + k, absc.end());
+    measure = absc[k];
+  }
+  obj_measure = measure;
+  model.obj_measure_ = measure;
 }
 
 void PreprocessScaling::undo(PreprocessorPoint& point, const Model& model,
                              const Iterate& it) const {
   point.assertConsistency(n_post, m_post);
+  const double obj_scale = model.objScale();
+  if (obj_scale != 1.0) {
+    // duals of the objective-scaled problem are the original ones times s
+    for (Int i = 0; i < n_post; ++i) {
+      point.zl[i] /= obj_scale;
+      point.zu[i] /= obj_scale;
+    }
+    for (Int i = 0; i < m_post; ++i) point.y[i] /= obj_scale;
+  }
   if (model.scaled()) {
     const std::vector<double>& colscale = model.colscale_;
     const std::vector<double>& rowscale = model.rowscale_;
@@ -606,7 +647,10 @@ void PreprocessScaling::undo(PreprocessorPoint& point, const Model& model,
   point.assertConsistency(n_pre, m_pre);
 }
 
-void PreprocessScaling::print(std::stringstream& stream) const {}
+void PreprocessScaling::print(std::stringstream& stream) const {
+  if (obj_measure > 0.0)
+    stream << "Objective |c| measure " << obj_measure << "\n";
+}
 
 void PreprocessFormulation::apply(Model& model) {
   Int& n = model.n_;

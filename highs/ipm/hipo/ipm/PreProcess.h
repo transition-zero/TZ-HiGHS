@@ -72,7 +72,10 @@ struct PreprocessFixedVars : public PreprocessAction {
 
 struct PreprocessScaling : public PreprocessAction {
   bool scaled = false;
+  // measure of |c| for the objective-scaled restart (env HIPO_OBJ_SCALE)
+  double obj_measure = 0.0;
 
+  void scaleObjective(Model& model);
   void apply(Model& model) override;
   void undo(PreprocessorPoint& point, const Model& model,
             const Iterate& it) const override;

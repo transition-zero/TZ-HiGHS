@@ -179,6 +179,13 @@ void Solver::doSolve() {
   runIpm();
   if (errorOrInterrupt()) return;
 
+  if (objectiveScaledRestartWanted()) {
+    restartObjectiveScaled();
+    runIpm();
+    iter_ += iter_before_restart_;
+    if (errorOrInterrupt()) return;
+  }
+
   runIpx();
   if (errorOrInterrupt()) return;
 
@@ -2850,6 +2857,56 @@ bool Solver::settleNla() {
   const bool restart = fhs->resolveNla();
   if (!restart) nla_bounds_ = Model::BoundsState{};
   return restart;
+}
+
+bool Solver::objectiveScaledRestartWanted() const {
+  // After the unscaled solve failed into a hand-off to IPX's IPM (no
+  // progress, not a frozen near-optimal point), with costs far above the
+  // reference after column scaling (measure > 8 x 1e6), solve again from
+  // scratch with the objective scaled by 2^-k, in place of IPX's IPM, which
+  // diverges from such points. A solve that converges in
+  // HiPO, or hands off a frozen near-optimal point, never gets here.
+  const double measure = model_.objMeasure();
+  return !model_.qp() && statusNeedsRefinement() && refinementIsOn() &&
+         !skip_ipm_handoff_ && model_.objScale() == 1.0 &&
+         std::isfinite(measure) && measure > 8.0 * kObjScaleRef;
+}
+
+void Solver::restartObjectiveScaled() {
+  const double measure = model_.objMeasure();
+  const int k = static_cast<int>(std::ceil(std::log2(measure / kObjScaleRef)));
+  const double s = std::ldexp(1.0, -k);
+  const Int iter_before = iter_;
+  logger_.print(
+      "\nHiPO made no progress: restarting with the objective scaled by 2^%d "
+      "(|c| measure %.3g)\n",
+      -k, measure);
+
+  model_.scaleObjective(s);
+
+  reset();
+  breakdown_short_step_ = false;
+  progress_hist_.clear();
+  postponed_ = false;
+  obj_hist_.clear();
+  absorbed_work_.clear();
+  refine_correction_ = NewtonDir{0, 0};
+  refine_temp_ = NewtonDir{0, 0};
+  corrector_ = NewtonDir{0, 0};
+  res7_.clear();
+  res8_.clear();
+  res8_temp_.clear();
+  guard_cols_.clear();
+  guard_mark_.clear();
+  guard_scaling_.clear();
+  status_phase1 = kStatusNotSet;
+  status_phase2 = kStatusNotSet;
+  nla_adopt_.reset();
+  nla_bounds_ = Model::BoundsState{};
+
+  it_.reset(new Iterate(model_, info_, regul_));
+  it_->diagnostics = logger_.debug(1);
+  iter_before_restart_ = iter_before;
 }
 
 void Solver::restartFresh() {

@@ -145,6 +145,17 @@ void Model::postprocess(std::vector<double>& x, std::vector<double>& xl,
   preprocessor_.undo(point, *this, it);
 }
 
+void Model::scaleObjective(double s) {
+  // s is a power of 2, so the scaled values and norms are exact
+  for (double& v : c_) v *= s;
+  offset_ *= s;
+  if (qp())
+    for (double& v : Q_.value_) v *= s;
+  obj_scale_ *= s;
+  norm_scaled_obj_ *= s;
+  // norm_unscaled_obj_ is in the units of the original objective: unchanged
+}
+
 void Model::computeNorms() {
   norm_scaled_obj_ = infNorm(c_);
 
@@ -154,6 +165,8 @@ void Model::computeNorms() {
     if (scaled()) val /= colScale(i);
     norm_unscaled_obj_ = std::max(norm_unscaled_obj_, val);
   }
+  // in the units of the original objective
+  norm_unscaled_obj_ /= obj_scale_;
 
   norm_scaled_rhs_ = infNorm(b_);
   for (double d : lower_)

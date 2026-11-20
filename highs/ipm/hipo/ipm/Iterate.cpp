@@ -220,6 +220,7 @@ void Iterate::indicators() {
 void Iterate::primalObj() {
   pobj = model.offset() + dotProd(x, model.c());
   if (model.qp()) pobj += model.sense() * model.Q().objectiveValue(x);
+  pobj /= model.objScale();
 }
 void Iterate::dualObj() {
   dobj = model.offset() + dotProd(y, model.b());
@@ -228,6 +229,7 @@ void Iterate::dualObj() {
     if (model.hasUb(i)) dobj -= model.ub(i) * zu[i];
   }
   if (model.qp()) dobj -= model.sense() * model.Q().objectiveValue(x);
+  dobj /= model.objScale();
 }
 void Iterate::pdGap() {
   // relative primal-dual gap
@@ -279,7 +281,7 @@ void Iterate::dualInfeasUnscaled() {
     if (model.scaled()) val /= model.colScale(i);
     dinf = std::max(dinf, val);
   }
-  dinf /= (1.0 + model.normUnscaledObj());
+  dinf /= model.objScale() * (1.0 + model.normUnscaledObj());
 }
 
 void Iterate::residual1234() {
@@ -625,6 +627,7 @@ void Iterate::finalResiduals() const {
       if (model.scaled()) val /= model.colScale(i);
       dinf = std::max(dinf, val);
     }
+    dinf /= model.objScale();
     info.d_res_rel = dinf / (1.0 + model.normUnscaledObj());
 
   } else {
@@ -1211,8 +1214,8 @@ void Iterate::makeStepAndIndicators(double alpha_primal, double alpha_dual) {
   else
     best_mu = mu;
 
-  pobj = model.offset() + xc;
-  dobj = dob;
+  pobj = (model.offset() + xc) / model.objScale();
+  dobj = dob / model.objScale();
 
   // unscaled primal infeasibility, row part (max, so the order of the
   // entries does not matter; NaNs are skipped as by std::max)
@@ -1223,7 +1226,7 @@ void Iterate::makeStepAndIndicators(double alpha_primal, double alpha_dual) {
     pinf_row = std::max(pinf_row, val);
   }
   pinf = std::max(pinf_row, pinf_col) / (1.0 + model.normUnscaledRhs());
-  dinf = dinf_col / (1.0 + model.normUnscaledObj());
+  dinf = dinf_col / (model.objScale() * (1.0 + model.normUnscaledObj()));
 
   pdGap();
   if (diagnostics) products();
@@ -1484,11 +1487,11 @@ void Iterate::makeStepAndIndicatorsParallel(double alpha_primal,
   else
     best_mu = mu;
 
-  pobj = model.offset() + xc;
-  dobj = dob;
+  pobj = (model.offset() + xc) / model.objScale();
+  dobj = dob / model.objScale();
 
   pinf = std::max(pinf_row, pinf_col) / (1.0 + model.normUnscaledRhs());
-  dinf = dinf_col / (1.0 + model.normUnscaledObj());
+  dinf = dinf_col / (model.objScale() * (1.0 + model.normUnscaledObj()));
 
   pdGap();
   if (diagnostics) products();

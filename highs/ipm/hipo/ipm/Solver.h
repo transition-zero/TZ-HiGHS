@@ -466,6 +466,11 @@ class Solver {
   FactorHighsSolver* pendingNla() const;
   bool settleNla();
   void restartFresh();
+  // objective-scaled restart after a failed unscaled solve
+  static constexpr double kObjScaleRef = 1e6;
+  Int iter_before_restart_ = 0;
+  bool objectiveScaledRestartWanted() const;
+  void restartObjectiveScaled();
   bool canSwitchToMultifrontal() const;
   bool retryWithLargerReg(bool frozen = false);
   void resetToBestBeforeRetry();
