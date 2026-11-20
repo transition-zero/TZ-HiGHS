@@ -110,6 +110,12 @@ jobs:
           package-dir: ./highspy-extras
         env:
           CIBW_BUILD: ${{ matrix.python }}-${{ matrix.buildplat[1] }}
+      # The extras must run on any x86-64 CPU with AVX2: AVX-512 in the
+      # bundled OpenBLAS crashes on AMD Zen 1-3 (see cmake/FindHipoDeps.cmake)
+      - name: Check the extras library has no AVX-512
+        if: matrix.buildplat[1] == 'win_amd64' || matrix.buildplat[1] == 'manylinux_x86_64'
+        shell: bash
+        run: python .github/scripts/check_no_avx512.py wheelhouse/*.whl
       - uses: actions/upload-artifact@v7
         with:
           name: cibw-extras-wheels-${{ matrix.python }}-${{ matrix.buildplat[1] }}

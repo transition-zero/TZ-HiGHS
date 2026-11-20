@@ -428,10 +428,11 @@ Link-time optimisation and `-fno-semantic-interposition` for static HiPO builds 
 
 ## Fork-only packaging
 
-These two commits follow the patch series and are never offered upstream.
+These commits follow the patch series. The first two are never offered upstream; the third fixes an upstream build bug and is held as a candidate to report.
 
 - **packaging: release as TZ-HiGHS 1.0.0** (`packaging-tz-highs`): Python distributions `tz-highspy` and `tz-highspy-extras`. The import names stay `highspy` and `highspy_extras`, so linopy, PyPSA and other tools work unchanged. Versions are `1.0.0+highs1.16.0`. The extras library reports `1.16.0+tz1.0.0`, so highspy refuses to load upstream extras and the other way round. The fork's METIS has one more option (`METIS_OPTION_NTHREADS` from patch 18, so `METIS_NOPTIONS` is 14), which changes the extras ABI; this commit makes the version check catch it. Never install `tz-highspy` and upstream `highspy` in the same environment: both provide the `highspy` module.
 - **ci: prune to the release and test set** (`ci-release-set`): build and test on Linux, macOS and Windows; HiPO, Python, clang-format and sanitizer checks; wheels and static binaries built on `v*` tags and attached to the GitHub Release. The CPack package becomes `TZ-HiGHS`, with archives named `tz-highs-1.0.0-highs1.16.0-<platform>-...`. Wheels are not published to PyPI: the local version label (`+highs1.16.0`) is not allowed there.
+- **build: Windows OpenBLAS without AVX-512** (`build-windows-openblas-no-avx512`): on Windows, OpenBLAS is built with `NO_AVX512`, as on Linux. OpenBLAS's CMake build takes `HAVE_AVX512VL` from the build machine's CPU and then compiles its runtime-selected ZEN kernels for AVX-512, so a library built on an AVX-512 runner crashes with an illegal instruction (`0xC000001D`) on AMD Zen 1–3 CPUs. Upstream's `highspy-extras` 1.16.0 Windows wheel has this bug. The top-level `HIPO_PYTHON` setting of `NO_AVX512` does not reach the extras wheel, which builds through `extern/`. The wheel workflow now fails if the Windows or Linux x86-64 extras library contains any AVX-512 instruction (`.github/scripts/check_no_avx512.py`). Cost: Intel AVX-512 CPUs run OpenBLAS's Haswell kernels on Windows instead of its SkylakeX ones; not measured.
 
 Install:
 

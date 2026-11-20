@@ -342,6 +342,21 @@ function(highs_configure_blas)
     if(BUILD_OPENBLAS)
         set(_highs_openblas_version "0.3.30")
 
+        # On Windows, build OpenBLAS without AVX-512, as on Linux. Its CMake
+        # build sets HAVE_AVX512VL once, from the build machine's CPU, and
+        # then compiles the DYNAMIC_ARCH ZEN kernels with -march=znver4
+        # (cmake/system.cmake). A library built on an AVX-512 machine then
+        # dies with STATUS_ILLEGAL_INSTRUCTION (0xC000001D) on AMD Zen 1-3
+        # CPUs, which have AVX2 but no AVX-512. The highspy-extras wheel
+        # builds through extern/, so HIPO_PYTHON's NO_AVX512 does not reach
+        # it. CI checks the built library for AVX-512 instructions
+        # (.github/scripts/check_no_avx512.py).
+        if(WIN32)
+            message(STATUS "Disabling AVX512 in OpenBLAS on Windows (ZEN kernels would otherwise inherit the build machine's AVX-512).")
+            set(NO_AVX512 ON CACHE BOOL "Build OpenBLAS without AVX512" FORCE)
+            set(NO_AVX512 ON)
+        endif()
+
         highs_build_openblas_clang_cl(${_highs_openblas_version} _highs_openblas_clang_cl)
         if(_highs_openblas_clang_cl)
             set(OpenBLAS_FOUND TRUE)
