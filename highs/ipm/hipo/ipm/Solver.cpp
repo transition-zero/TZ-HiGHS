@@ -4,6 +4,9 @@
 #include <cassert>
 #include <cmath>
 #include <iostream>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 #include "UpLookingSolver.h"
 #include "ipm/IpxWrapper.h"
@@ -723,11 +726,23 @@ void Solver::runIpx() {
 
   if (statusNeedsRefinement() && refinementIsOn()) {
     logger_.print("\nRestarting with IPX\n");
+    releaseLinearSolver();
     refineWithIpx();
   } else if (statusAllowsCrossover() && crossoverIsOn()) {
     logger_.print("\nRunning crossover with IPX\n");
+    releaseLinearSolver();
     crossoverWithIpx();
   }
+}
+
+void Solver::releaseLinearSolver() {
+  // IPX does not use HiPO's factorisation or KKT matrix: free them before
+  // the hand-off, so that the peak memory is that of HiPO or IPX, not both.
+  LS_.reset();
+  kkt_.reset();
+#if defined(__GLIBC__)
+  malloc_trim(0);
+#endif
 }
 
 void Solver::refineWithIpx() {

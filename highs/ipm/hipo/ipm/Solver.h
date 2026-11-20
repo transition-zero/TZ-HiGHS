@@ -208,6 +208,7 @@ class Solver {
   isFailure prepareIpxStartingPoint();
   isFailure prepareIpxHipoStart();
   void runIpx();
+  void releaseLinearSolver();
   void refineWithIpx();
   void crossoverWithIpx();
 
