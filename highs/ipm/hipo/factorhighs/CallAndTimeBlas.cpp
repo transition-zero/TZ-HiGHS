@@ -4,6 +4,7 @@
 #include "DenseFact.h"
 #include "FactorHighsSettings.h"
 #include "HighsExternalApi.h"
+#include "OwnGemm.h"
 #include "Timing.h"
 #include "ipm/hipo/auxiliary/Auxiliary.h"
 
@@ -88,8 +89,22 @@ void callAndTime_dgemm(char transa, char transb, Int m, Int n, Int k,
                        Int ldb, double beta, double* C, Int ldc,
                        DataCollector& data) {
   HIPO_CLOCK_CREATE;
-  HighsExtras::blas::dgemm(CblasColMajor, TRANS(transa), TRANS(transb), m, n, k,
-                           alpha, A, lda, B, ldb, beta, C, ldc);
+  // exact-order own kernel when its self-test passed
+  if (!(transa == 'T' && transb == 'N' &&
+        ownGemmTN(m, n, k, alpha, A, lda, B, ldb, beta, C, ldc)))
+    HighsExtras::blas::dgemm(CblasColMajor, TRANS(transa), TRANS(transb), m, n,
+                             k, alpha, A, lda, B, ldb, beta, C, ldc);
+  HIPO_CLOCK_STOP(3, data, kTimeBlas_gemm);
+}
+
+void callAndTime_dgemmUpd(Int m, Int n, Int k, const double* P,
+                          const double* R, double beta, double* C, Int row0,
+                          const double* Ppacked, DataCollector& data) {
+  HIPO_CLOCK_CREATE;
+  // exact-order own kernel when its self-test passed
+  if (!ownGemmUpdate(m, n, k, P, R, beta, C, row0, Ppacked))
+    HighsExtras::blas::dgemm(CblasColMajor, CblasTrans, CblasNoTrans, m, n, k,
+                             -1.0, P, k, R, k, beta, C, m);
   HIPO_CLOCK_STOP(3, data, kTimeBlas_gemm);
 }
 
@@ -106,6 +121,12 @@ void callAndTime_dtrsm(char side, char uplo, char trans, char diag, Int m,
                        Int n, double alpha, const double* A, Int lda, double* B,
                        Int ldb, DataCollector& data) {
   HIPO_CLOCK_CREATE;
+  // exact-order own trsm when its self-test passed
+  if (side == 'L' && uplo == 'U' && trans == 'T' && diag == 'U' &&
+      ownTrsmLUTunit(m, n, alpha, A, lda, B, ldb)) {
+    HIPO_CLOCK_STOP(3, data, kTimeBlas_trsm);
+    return;
+  }
   HighsExtras::blas::dtrsm(CblasColMajor, SIDE(side), UPLO(uplo), TRANS(trans),
                            DIAG(diag), m, n, alpha, A, lda, B, ldb);
   HIPO_CLOCK_STOP(3, data, kTimeBlas_trsm);

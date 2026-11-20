@@ -15,11 +15,12 @@ class dgemmParalleliser {
   double* Q_;
   const Int col_;
   const Int jb_;
+  const double* P_packed_;
   DataCollector& data_;
 
  public:
   dgemmParalleliser(const double* P, const double* R, double* Q, Int col,
-                    Int jb, DataCollector& data);
+                    Int jb, const double* P_packed, DataCollector& data);
 
   void run(Int start, Int end, double beta) const;
 };

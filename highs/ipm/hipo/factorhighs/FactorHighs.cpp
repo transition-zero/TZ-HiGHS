@@ -7,6 +7,7 @@
 #include "DataCollector.h"
 #include "Factorise.h"
 #include "HighsExternalApi.h"
+#include "OwnGemm.h"
 #include "ReturnValues.h"
 #include "ipm/hipo/auxiliary/Auxiliary.h"
 #include "ipm/hipo/auxiliary/Logger.h"
@@ -33,6 +34,8 @@ Int FHsolver::analyse(Symbolic& S, Int n, Int nz, const Int* rows,
                       const Int* ptr, const Int* signs, const Int* perm,
                       const std::function<double()>& flops_cut,
                       double* flops_lb) {
+  // own-gemm switches and self-tests, once, outside the factorisation timing
+  ownGemmInit();
   Analyse an_obj(n, nz, rows, ptr, signs, options_, logger_, data_, perm);
   return an_obj.run(S, flops_cut, flops_lb);
 }

@@ -34,6 +34,14 @@ void callAndTime_dgemm(char transa, char transb, Int m, Int n, Int k,
                        double alpha, const double* A, Int lda, const double* B,
                        Int ldb, double beta, double* C, Int ldc,
                        DataCollector& data);
+// Front update C = -P^T R + beta * C (P k x m, R k x n, ld k; C m x n, ld m),
+// as callAndTime_dgemm('T', 'N', m, n, k, -1.0, P, k, R, k, beta, C, m).
+// Column j of C is column row0 + j of an update whose first m columns form a
+// diagonal square (upper triangle stored); Ppacked is null or the result of
+// ownGemmPrepack(m, k, P). Both only matter to the own kernel (OwnGemm.h).
+void callAndTime_dgemmUpd(Int m, Int n, Int k, const double* P,
+                          const double* R, double beta, double* C, Int row0,
+                          const double* Ppacked, DataCollector& data);
 void callAndTime_dsyrk(char uplo, char trans, Int n, Int k, double alpha,
                        const double* a, Int lda, double beta, double* c,
                        Int ldc, DataCollector& data);

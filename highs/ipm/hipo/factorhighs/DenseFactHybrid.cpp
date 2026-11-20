@@ -314,8 +314,8 @@ Int denseFactFH(char format, Int n, Int k, double* A, double* B,
         else if (options.parallel_node)
           dgemmParallel(P, Rjj, Q, col_jj, jb, row_jj, nb, 1.0, data);
         else
-          callAndTime_dgemm('T', 'N', col_jj, row_jj, jb, -1.0, P, jb, Rjj, jb,
-                            1.0, Q, col_jj, data);
+          callAndTime_dgemmUpd(col_jj, row_jj, jb, P, Rjj, 1.0, Q, 0, nullptr,
+                               data);
       };
 
       // only used with format 'H' (format 'P' shares schur_buf among blocks)
@@ -339,8 +339,8 @@ Int denseFactFH(char format, Int n, Int k, double* A, double* B,
         else if (options.parallel_node)
           dgemmParallel(P, Rjj, Q, ncol, jb, nrow, nb, 1.0, data);
         else
-          callAndTime_dgemm('T', 'N', ncol, nrow, jb, -1.0, P, jb, Rjj, jb, 1.0,
-                            Q, ncol, data);
+          callAndTime_dgemmUpd(ncol, nrow, jb, P, Rjj, 1.0, Q, 0, nullptr,
+                               data);
       };
 
       const Int n_upd = n_frontal_upd + n_schur_upd;
@@ -395,8 +395,8 @@ Int denseFactFH(char format, Int n, Int k, double* A, double* B,
             else if (options.parallel_node)
               dgemmParallel(P, Rjj, Q, ncol, jb, nrow, nb, beta, data);
             else
-              callAndTime_dgemm('T', 'N', ncol, nrow, jb, -1.0, P, jb, Rjj, jb,
-                                beta, Q, ncol, data);
+              callAndTime_dgemmUpd(ncol, nrow, jb, P, Rjj, beta, Q, 0, nullptr,
+                                   data);
 
             // schur_buf contains Schur complement in hybrid format (with full
             // diagonal blocks). Store it by columns in B (with full diagonal
