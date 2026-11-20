@@ -2419,7 +2419,7 @@ HighsStatus readSolutionFile(const std::string& filename,
     // Read in the col dual values: next line should be "Rows" and correct
     // number
     if (!readSolutionFileHashKeywordIntLineOk(hash, keyword, value_string,
-                                              num_col, in_file)) {
+                                              num_row, in_file)) {
       highsLogUser(log_options, HighsLogType::kError,
                    "readSolutionFile: Error reading line \"%s %s %s\"\n",
                    hash.c_str(), keyword.c_str(), value_string.c_str());
@@ -2448,6 +2448,7 @@ HighsStatus readSolutionFile(const std::string& filename,
       }
       read_solution.row_dual[iRow] = value;
     }
+    read_solution.dual_valid = true;
   }
   // OK to have no EOL
   if (!readSolutionFileIgnoreLineOk(in_file))
