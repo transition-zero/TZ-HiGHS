@@ -11,6 +11,8 @@
  * Entries of a btran-for-update solution with magnitude <= this are
  * neither propagated nor kept (HFactor's kHighsTiny rule). Solve only: the
  * factorisation and the stored row eta are unchanged.
+ * The same rule applies in the U solve of ftran-for-update, after the spike is
+ * stored (the L solve and the R etas, which build the spike, are unchanged).
  */
 #define LU_SOLVE_TINY 1e-14
 
@@ -31,6 +33,44 @@ static lu_int lu_solve_lt_tiny(const lu_int nz_symb, const lu_int *pattern_symb,
         if (lhs[ipivot])
         {
             x = lhs[ipivot];
+            if (fabs(x) > tiny)
+            {
+                for (pos = begin[ipivot]; (i = index[pos]) >= 0; pos++)
+                {
+                    lhs[i] -= x * value[pos];
+                    flop_count++;
+                }
+                pattern[nz++] = ipivot;
+            }
+            else
+                lhs[ipivot] = 0.0;
+        }
+    }
+    *flops += flop_count;
+    return nz;
+}
+
+/*
+ * lu_solve_triangular's (pivot != NULL, end == NULL) branch, except that
+ * an entry with |x| <= tiny (after division by the pivot) is set to zero
+ * before it is propagated. Used for the U solve of ftran-for-update after the
+ * spike is stored, so the factor update is unchanged.
+ */
+static lu_int lu_solve_ut_tiny(const lu_int nz_symb, const lu_int *pattern_symb,
+                               const lu_int *begin, const lu_int *index,
+                               const double *value, const double *pivot,
+                               const double tiny, double *lhs, lu_int *pattern,
+                               lu_int *flops)
+{
+    lu_int i, ipivot, pos, n, nz = 0, flop_count = 0;
+    double x;
+    for (n = 0; n < nz_symb; n++)
+    {
+        ipivot = pattern_symb[n];
+        if (lhs[ipivot])
+        {
+            x = lhs[ipivot] /= pivot[ipivot];
+            flop_count++;
             if (fabs(x) > tiny)
             {
                 for (pos = begin[ipivot]; (i = index[pos]) >= 0; pos++)
@@ -359,9 +399,9 @@ lu_int lu_solve_for_update(
                                     pattern_symb, pstack, marked, M);
             nz_symb = m-top;
 
-            nz = lu_solve_triangular(nz_symb, pattern_symb+top, Ubegin, NULL,
-                                      Uindex, Uvalue, row_pivot, droptol, work,
-                                      ilhs, &Uflops);
+            nz = lu_solve_ut_tiny(nz_symb, pattern_symb+top, Ubegin, Uindex,
+                                  Uvalue, row_pivot, tiny, work, ilhs,
+                                  &Uflops);
 
             /*
              * Permute solution into xlhs.
@@ -392,13 +432,14 @@ lu_int lu_solve_for_update(
                 {
                     x = work[ipivot] / row_pivot[ipivot];
                     work[ipivot] = 0.0;
-                    for (pos = Ubegin[ipivot]; (i = Uindex[pos]) >= 0; pos++)
+                    if (fabs(x) > tiny)
                     {
-                        work[i] -= x * Uvalue[pos];
-                        Uflops++;
-                    }
-                    if (fabs(x) > droptol)
-                    {
+                        for (pos = Ubegin[ipivot]; (i = Uindex[pos]) >= 0;
+                             pos++)
+                        {
+                            work[i] -= x * Uvalue[pos];
+                            Uflops++;
+                        }
                         ilhs[nz++] = jpivot;
                         xlhs[jpivot] = x;
                     }
