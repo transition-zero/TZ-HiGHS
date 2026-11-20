@@ -177,9 +177,13 @@ private:
     Vector key_, colnorm1_, acc_, tau_, y0_, dy_;
 };
 
-// Pushes between two refreshes of the screen and the cut |z| <= kScreenCut *
-// feastol for the watch set.
+// The screen is refreshed once the push work since the last refresh (btran
+// nonzeros plus tableau row entries walked) reaches kScreenRefreshWork times
+// the work of one refresh (nnz(AI) + nnz(AIt) + n + m), and never before
+// kScreenRefreshPushes pushes. The cut |z| <= kScreenCut * feastol chooses the
+// watch set.
 constexpr Int kScreenRefreshPushes = 2000;
+constexpr double kScreenRefreshWork = 0.1;
 constexpr double kScreenCut = 1e3;
 
 }  // namespace
@@ -438,15 +442,21 @@ void Crossover::PushDual(Basis* basis, Vector& y, Vector& z,
     DualPushScreen screen(*basis, sign_restrict, kScreenCut * feastol);
     screen.Refresh(y, z);
     Int pushes_since_refresh = 0;
+    double work_since_refresh = 0.0;
+    const SparseMatrix& AIt = model.AIt();
+    const double refresh_work = kScreenRefreshWork *
+        (2.0 * model.AI().entries() + n + m);
 
     control_.ResetPrintInterval();
     size_t next = 0;
     while (next < variables.size()) {
         if ((info->errflag = control_.InterruptCheck()) != 0)
             break;
-        if (pushes_since_refresh >= kScreenRefreshPushes) {
+        if (pushes_since_refresh >= kScreenRefreshPushes &&
+            work_since_refresh >= refresh_work) {
             screen.Refresh(y, z);
             pushes_since_refresh = 0;
+            work_since_refresh = 0.0;
         }
 
         const Int jb = variables[next];
@@ -462,6 +472,15 @@ void Crossover::PushDual(Basis* basis, Vector& y, Vector& z,
         // Only the watched columns can block (DualPushScreen), so the
         // tableau row is formed and z updated over them only.
         basis->SolveForUpdate(jb, btran);
+        if (btran.sparse()) {
+            Int walked = btran.nnz();
+            const Int* bi = btran.pattern();
+            for (Int k = 0; k < btran.nnz(); k++)
+                walked += AIt.end(bi[k]) - AIt.begin(bi[k]);
+            work_since_refresh += walked;
+        } else {
+            work_since_refresh += m + screen.wlist().size();
+        }
         screen.Promote(btran, z[jb], y, z);
         basis->TableauRowMasked(btran, row, screen.mask(), screen.wlist());
         double step = z[jb];
