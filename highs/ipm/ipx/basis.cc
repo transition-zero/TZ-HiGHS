@@ -24,6 +24,46 @@ namespace {
 constexpr Int kParRowMinDense = 100000;
 constexpr Int kParRowMinSparse = 20000;
 constexpr Int kParRowDenseBlock = 16384;
+
+// Applies scan(i, x, acc) to the nonzeros of v in for_each_nonzero order and
+// returns the accumulated result. Long vectors are split into fixed blocks
+// that run on the HiGHS scheduler, each with its own accumulator starting at
+// init, and the blocks are merged in index order by merge(acc, block). For an
+// argmax with a strict comparison (first index wins ties) this gives the
+// serial result bit for bit.
+template <typename Acc, typename Scan, typename Merge>
+Acc ScanNonzeros(const IndexedVector& v, Int nthreads, const Acc& init,
+                 Scan&& scan, Merge&& merge) {
+    const bool sparse = v.sparse();
+    const Int len = sparse ? v.nnz() : v.dim();
+    const Int* pattern = v.pattern();
+    auto run = [&](Int pbegin, Int pend, Acc& acc) {
+        if (sparse) {
+            for (Int p = pbegin; p < pend; p++) {
+                const Int i = pattern[p];
+                scan(i, v[i], acc);
+            }
+        } else {
+            for (Int i = pbegin; i < pend; i++)
+                scan(i, v[i], acc);
+        }
+    };
+    Acc acc = init;
+    if (nthreads <= 1 || len < kParRowMinDense) {
+        run(0, len, acc);
+        return acc;
+    }
+    const Int nblocks = (len + kParRowDenseBlock-1) / kParRowDenseBlock;
+    std::vector<Acc> blocks(nblocks, init);
+    highs::parallel::for_each(0, nblocks, [&](HighsInt b0, HighsInt b1) {
+        for (HighsInt b = b0; b < b1; b++)
+            run(b * kParRowDenseBlock,
+                std::min<Int>(len, (b+1) * kParRowDenseBlock), blocks[b]);
+    });
+    for (const Acc& b : blocks)
+        merge(acc, b);
+    return acc;
+}
 }  // namespace
 
 Basis::Basis(const Control& control, const Model& model)
@@ -1066,6 +1106,7 @@ void Basis::PivotFixedVariablesOutOfBasis(const double* colweights, Info* info){
     control_.Debug() << Textline("Number of fixed variables basic:")
                   << remaining.size() << '\n';
 
+    const Int nthreads = highs::parallel::num_threads();
     control_.ResetPrintInterval();
     while (!remaining.empty()) {
         Int jb = remaining.back();
@@ -1075,27 +1116,45 @@ void Basis::PivotFixedVariablesOutOfBasis(const double* colweights, Info* info){
             return;
 
         TableauRow(jb, btran, row);
-        Int jmax = -1;
-        Int jmax_nonfixed = -1;
-        double rmax = 0.0;
-        double rmax_nonfixed = 0.0;
-        auto update_max = [&](Int j, double r) {
-            // Ignore structural variables with zero weight.
-            if (j >= n || colweights[j] != 0.0) {
-                r = std::abs(r);
-                if (r > rmax) {
-                    rmax = r;
-                    jmax = j;
-                }
-                if (colweights[j] != 0.0) {
-                    if (r > rmax_nonfixed) {
-                        rmax_nonfixed = r;
-                        jmax_nonfixed = j;
+        // The row scans run in parallel blocks merged in index order, so the
+        // pivot choices equal those of the serial scans.
+        struct RowMax {
+            double rmax = 0.0;
+            double rmax_nonfixed = 0.0;
+            Int jmax = -1;
+            Int jmax_nonfixed = -1;
+        };
+        const RowMax rm = ScanNonzeros(
+            row, nthreads, RowMax(),
+            [&](Int j, double r, RowMax& a) {
+                // Ignore structural variables with zero weight.
+                if (j >= n || colweights[j] != 0.0) {
+                    r = std::abs(r);
+                    if (r > a.rmax) {
+                        a.rmax = r;
+                        a.jmax = j;
+                    }
+                    if (colweights[j] != 0.0) {
+                        if (r > a.rmax_nonfixed) {
+                            a.rmax_nonfixed = r;
+                            a.jmax_nonfixed = j;
+                        }
                     }
                 }
-            }
-        };
-        for_each_nonzero(row, update_max);
+            },
+            [](RowMax& a, const RowMax& b) {
+                if (b.rmax > a.rmax) {
+                    a.rmax = b.rmax;
+                    a.jmax = b.jmax;
+                }
+                if (b.rmax_nonfixed > a.rmax_nonfixed) {
+                    a.rmax_nonfixed = b.rmax_nonfixed;
+                    a.jmax_nonfixed = b.jmax_nonfixed;
+                }
+            });
+        const Int jmax = rm.jmax;
+        const double rmax = rm.rmax;
+        const double rmax_nonfixed = rm.rmax_nonfixed;
 
         if (rmax > 4.0 && rmax_nonfixed < 1.0) {
             assert(colweights[jmax] == 0.0);
@@ -1135,17 +1194,28 @@ void Basis::PivotFixedVariablesOutOfBasis(const double* colweights, Info* info){
                 // jb can be exchanged by a non-fixed variable.
                 // Among all numerically stable pivots, choose the one that
                 // maximizes volume of the basis matrix.
-                Int jmax_scaled = -1;
-                double rmax_scaled = 0.0;
-                auto update_max = [&](Int j, double r) {
-                    r = std::abs(r);
-                    double rscaled = r * colweights[j];
-                    if (r >= 0.1*rmax_nonfixed && rscaled > rmax_scaled) {
-                        rmax_scaled = rscaled;
-                        jmax_scaled = j;
-                    }
+                struct ScaledMax {
+                    double rmax_scaled = 0.0;
+                    Int jmax_scaled = -1;
                 };
-                for_each_nonzero(row, update_max);
+                const ScaledMax sm = ScanNonzeros(
+                    row, nthreads, ScaledMax(),
+                    [&](Int j, double r, ScaledMax& a) {
+                        r = std::abs(r);
+                        double rscaled = r * colweights[j];
+                        if (r >= 0.1*rmax_nonfixed &&
+                            rscaled > a.rmax_scaled) {
+                            a.rmax_scaled = rscaled;
+                            a.jmax_scaled = j;
+                        }
+                    },
+                    [](ScaledMax& a, const ScaledMax& b) {
+                        if (b.rmax_scaled > a.rmax_scaled) {
+                            a.rmax_scaled = b.rmax_scaled;
+                            a.jmax_scaled = b.jmax_scaled;
+                        }
+                    });
+                const Int jmax_scaled = sm.jmax_scaled;
                 assert(jmax_scaled >= 0);
                 bool exchanged;
                 double pivot = row[jmax_scaled];
