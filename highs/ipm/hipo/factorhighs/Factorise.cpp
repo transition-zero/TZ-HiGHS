@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <fstream>
+#include <limits>
 
 #include "DataCollector.h"
 #include "FactorHighsSettings.h"
@@ -94,7 +95,7 @@ static void buildAssemblyMaps(PermutedMatrix& pm, const Symbolic& S, Int nb) {
 
   pm.sn_mapped.assign(sn_count, 0);
   for (Int sn = 0; sn < sn_count; ++sn)
-    pm.sn_mapped[sn] = S.ptr(sn + 1) - S.ptr(sn) < kAssemblyMapMaxFront;
+    pm.sn_mapped[sn] = 1;
 
   pm.child_start.assign(sn_count + 1, 0);
   pm.child_frontal_cols.assign(sn_count, 0);
@@ -105,8 +106,15 @@ static void buildAssemblyMaps(PermutedMatrix& pm, const Symbolic& S, Int nb) {
       cols = S.ptr(sn + 1) - S.ptr(sn) - (S.snStart(sn + 1) - S.snStart(sn));
     pm.child_start[sn + 1] = pm.child_start[sn] + cols;
   }
-  pm.child_base.assign(pm.child_start[sn_count], 0);
-  pm.child_stride.assign(pm.child_start[sn_count], 0);
+  pm.child_base64.assign(pm.child_start[sn_count], 0);
+  pm.child_stride64.assign(pm.child_start[sn_count], 0);
+  // whether every offset base + stride * row (0 <= row < ldf of the parent)
+  // fits in int32
+  bool fits32 = true;
+  auto fits = [](Int64 v) {
+    return v >= std::numeric_limits<int32_t>::min() &&
+           v <= std::numeric_limits<int32_t>::max();
+  };
   for (Int sn = 0; sn < sn_count; ++sn) {
     const Int64 start = pm.child_start[sn];
     const Int cs = (Int)(pm.child_start[sn + 1] - start);
@@ -137,10 +145,23 @@ static void buildAssemblyMaps(PermutedMatrix& pm, const Symbolic& S, Int nb) {
         base = bsc[pb] + (colc - pb * nb) - (Int64)jbc * (pb * nb + p_size);
         stride = jbc;
       }
-      pm.child_base[start + cc] = (int32_t)base;
-      pm.child_stride[start + cc] = (int32_t)stride;
+      pm.child_base64[start + cc] = base;
+      pm.child_stride64[start + cc] = stride;
+      if (!fits(base) || !fits(stride) || !fits(base + stride * (p_ldf - 1)))
+        fits32 = false;
     }
     pm.child_frontal_cols[sn] = frontal_cols;
+  }
+
+  pm.maps_wide = !fits32;
+  if (fits32) {
+    pm.child_base.assign(pm.child_base64.begin(), pm.child_base64.end());
+    pm.child_stride.assign(pm.child_stride64.begin(), pm.child_stride64.end());
+    std::vector<Int64>().swap(pm.child_base64);
+    std::vector<Int64>().swap(pm.child_stride64);
+  } else {
+    std::vector<int32_t>().swap(pm.child_base);
+    std::vector<int32_t>().swap(pm.child_stride);
   }
 
   pm.maps_nb = nb;
@@ -484,10 +505,16 @@ void Factorise::processSupernode(Int sn, CliqueStack* st, Int subtree_root) {
 
     if (use_maps) {
       const Int64 start = pm_.child_start[child_sn];
-      FH_obj.assembleChildMapped(child_sn, child_clique,
-                                 pm_.child_base.data() + start,
-                                 pm_.child_stride.data() + start,
-                                 pm_.child_frontal_cols[child_sn]);
+      if (pm_.maps_wide)
+        FH_obj.assembleChildMapped(child_sn, child_clique,
+                                   pm_.child_base64.data() + start,
+                                   pm_.child_stride64.data() + start,
+                                   pm_.child_frontal_cols[child_sn]);
+      else
+        FH_obj.assembleChildMapped(child_sn, child_clique,
+                                   pm_.child_base.data() + start,
+                                   pm_.child_stride.data() + start,
+                                   pm_.child_frontal_cols[child_sn]);
     } else {
       FH->assembleChild(child_sn, child_clique);
     }

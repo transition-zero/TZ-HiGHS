@@ -405,6 +405,21 @@ void HybridHybridFormatHandler::assembleChildMapped(Int child_sn,
                                                     const int32_t* base,
                                                     const int32_t* stride,
                                                     Int frontal_cols) {
+  assembleChildMappedImpl(child_sn, child_data, base, stride, frontal_cols);
+}
+
+void HybridHybridFormatHandler::assembleChildMapped(Int child_sn,
+                                                    const double* child_data,
+                                                    const Int64* base,
+                                                    const Int64* stride,
+                                                    Int frontal_cols) {
+  assembleChildMappedImpl(child_sn, child_data, base, stride, frontal_cols);
+}
+
+template <typename Index>
+void HybridHybridFormatHandler::assembleChildMappedImpl(
+    Int child_sn, const double* child_data, const Index* base,
+    const Index* stride, Int frontal_cols) {
   // Same entries and sums as assembleChild: each entry of the frontal and of
   // the clique receives at most one entry of the child, so the order within
   // the child does not change any sum. The child is read once in storage
@@ -434,8 +449,8 @@ void HybridHybridFormatHandler::assembleChildMapped(Int child_sn,
     const Int r0 = b * nb_;
     const Int jb = std::min(nb_, cs - r0);
     const Int nf_block = std::max((Int)0, std::min(jb, frontal_cols - r0));
-    const int32_t* const bb = base + r0;
-    const int32_t* const sb = stride + r0;
+    const Index* const bb = base + r0;
+    const Index* const sb = stride + r0;
     const double* x = child_data + child_block_start[b];
     // diagonal block: row r has r - r0 + 1 entries
     const Int r_diag_end = r0 + jb;

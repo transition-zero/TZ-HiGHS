@@ -43,19 +43,23 @@ struct PermutedMatrix {
   bool valid{false};
 
   // Assembly maps (FHoptions::assembly_maps), built once per pattern and block
-  // size. A supernode is mapped if its front has fewer than
-  // kAssemblyMapMaxFront rows. For a supernode c whose parent is mapped,
+  // size. Every supernode is mapped. For a supernode c whose parent is mapped,
   // column cc of the clique of c goes into the frontal of the parent at
   // child_base[k] + row (if cc < child_frontal_cols[c]) or into the clique of
   // the parent at child_base[k] + child_stride[k] * row, where k =
   // child_start[c] + cc and row is the relative index (in the front of the
-  // parent) of the row of the entry.
+  // parent) of the row of the entry. The offsets are stored as int32 if every
+  // offset of every front fits, otherwise (maps_wide) as Int64 in child_base64
+  // and child_stride64.
   bool maps_valid{false};
   Int maps_nb{0};
   std::vector<char> sn_mapped{};
   std::vector<Int64> child_start{};
   std::vector<int32_t> child_base{};
   std::vector<int32_t> child_stride{};
+  bool maps_wide{false};
+  std::vector<Int64> child_base64{};
+  std::vector<Int64> child_stride64{};
   std::vector<Int> child_frontal_cols{};
 };
 
@@ -146,8 +150,8 @@ class Factorise {
   // schur_contribution_, also when its parent is processed with the stack.
   bool subtree_cliques_{false};
 
-  // supernodes with a front of fewer than kAssemblyMapMaxFront rows assemble
-  // their children through the maps of pm_ (FHoptions::assembly_maps)
+  // supernodes assemble their children through the maps of pm_
+  // (FHoptions::assembly_maps)
   bool maps_{false};
 
  public:

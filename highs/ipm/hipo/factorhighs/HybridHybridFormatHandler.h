@@ -38,6 +38,17 @@ class HybridHybridFormatHandler final : public FormatHandler {
   void assembleChildMapped(Int child_sn, const double* child,
                            const int32_t* base, const int32_t* stride,
                            Int frontal_cols);
+  void assembleChildMapped(Int child_sn, const double* child,
+                           const Int64* base, const Int64* stride,
+                           Int frontal_cols);
+
+ private:
+  template <typename Index>
+  void assembleChildMappedImpl(Int child_sn, const double* child,
+                               const Index* base, const Index* stride,
+                               Int frontal_cols);
+
+ public:
 
   // number of entries of the frontal matrix of a supernode with sn_size
   // columns and ldf rows, stored in blocks of nb columns
