@@ -294,10 +294,19 @@ void Highs_amd_info       (double Info [ ]) ;
 /* contents of Control */
 #define AMD_DENSE 0            /* "dense" if degree > Control [0] * sqrt (n) */
 #define AMD_AGGRESSIVE 1    /* do aggressive absorption if Control [1] != 0 */
+/* HiGHS: helper threads for the inner scans of long lists (amd_2.c), 0 =
+ * serial; the ordering is the same for every value */
+#define AMD_HELPERS 2
+/* HiGHS: lists shorter than this stay serial (0 = AMD_DEFAULT_LONG_LIST) */
+#define AMD_LONG_LIST 3
+/* HiGHS: the helpers start only once the long lists scanned so far hold at
+ * least this many entries (0 = at the first long list) */
+#define AMD_LONG_WORK 4
 
 /* default Control settings */
 #define AMD_DEFAULT_DENSE 10.0          /* default "dense" degree 10*sqrt(n) */
 #define AMD_DEFAULT_AGGRESSIVE 1    /* do aggressive absorption by default */
+#define AMD_DEFAULT_LONG_LIST 2048
 
 /* contents of Info */
 #define AMD_STATUS 0           /* return value of amd_order and amd_l_order */
@@ -314,6 +323,8 @@ void Highs_amd_info       (double Info [ ]) ;
 #define AMD_NMULTSUBS_LDL 11 /* number of fl. point (*,-) pairs for LDL' */
 #define AMD_NMULTSUBS_LU 12  /* number of fl. point (*,-) pairs for LU */
 #define AMD_DMAX 13             /* max nz. in any column of L, incl. diagonal */
+/* HiGHS: entries in the long lists of Scan 1 and Scan 2 */
+#define AMD_LONG_ENTRIES 14
 
 /* ------------------------------------------------------------------------- */
 /* return values of AMD */

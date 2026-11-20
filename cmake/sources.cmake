@@ -31,12 +31,14 @@ set(amd_sources
   amd/amd_post_tree.c
   amd/amd_postorder.c
   amd/amd_preprocess.c
+  amd/amd_team.cpp
   amd/amd_valid.c
   amd/SuiteSparse_config.c)
 
 set(amd_headers 
   amd/amd.h
   amd/amd_internal.h
+  amd/amd_team.h
   amd/SuiteSparse_config.h)
 
 set(blas_sources

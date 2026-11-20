@@ -1,5 +1,6 @@
 #include "FactorHighs.h"
 
+#include <algorithm>
 #include <cstdlib>
 
 #include "Analyse.h"
@@ -178,6 +179,27 @@ Int FHsolver::reorderMetis(Int n, Int nz, const Int* rows, const Int* ptr,
   return status != METIS_OK;
 }
 
+// At most this many helper threads for AMD's long-list scans: on the dumped
+// AS graphs (probe 477) the gain flattens beyond two helpers, as each scan of
+// a few thousand entries is split again on every pivot.
+static const Int kAmdHelpersMax = 2;
+
+// The helpers start only once AMD has met this many entries in long lists.
+// The spinning helpers take cores from the orderings and analyses running
+// beside AMD, which costs more than they save unless the long-list scans run
+// for seconds (about 1-2 ns per entry, serial). On the analysed graphs the
+// whole long-list work is either below 1e9 entries (AMD done in about a
+// second) or above 1e10 (AMD the last ordering by seconds), so the gate keeps
+// the first kind serial and loses about a sixth of the gain on the second.
+static const double kAmdLongWork = 2e9;
+
+Int FHsolver::amdHelpers() const {
+  const Int threads =
+      metis_threads_ > 0 ? metis_threads_ : highs::parallel::num_threads();
+  Int helpers = std::min<Int>(kAmdHelpersMax, threads - 1);
+  return std::max<Int>(0, helpers);
+}
+
 Int FHsolver::reorderAmd(Int n, Int nz, const Int* rows, const Int* ptr,
                          Int* perm, bool full_matrix_0,
                          double dense_alpha) const {
@@ -197,6 +219,10 @@ Int FHsolver::reorderAmd(Int n, Int nz, const Int* rows, const Int* ptr,
   double control[AMD_CONTROL];
   HighsExtras::amd::set_defaults(control);
   control[AMD_DENSE] = dense_alpha;
+  // helper threads (spinning, inside AMD, not HiGHS tasks) for the inner
+  // scans of long lists; the permutation is identical for any count
+  control[AMD_HELPERS] = static_cast<double>(amdHelpers());
+  control[AMD_LONG_WORK] = kAmdLongWork;
   double info[AMD_INFO];
 
   Int status =

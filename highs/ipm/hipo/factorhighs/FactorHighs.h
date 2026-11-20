@@ -209,6 +209,10 @@ class FHsolver {
                  bool full_matrix_0, double dense_alpha = 10.0) const;
   Int reorderRcm(Int n, Int nz, const Int* rows, const Int* ptr, Int* perm,
                  bool full_matrix_0) const;
+
+ private:
+  // helper threads AMD may use for the inner scans of long lists
+  Int amdHelpers() const;
 };
 
 }  // namespace hipo

@@ -14,6 +14,9 @@
  */
 
 #include "amd_internal.h"
+#include "amd_team.h"
+
+#include <string.h>
 
 /* ========================================================================= */
 /* === clear_flag ========================================================== */
@@ -32,6 +35,184 @@ static amd_int Highs_amd_clear_flag (amd_int wflg, amd_int wbig, amd_int W [ ], 
     }
     /*  at this point, W [0..n-1] < wflg holds */
     return (wflg) ;
+}
+
+/* ========================================================================= */
+/* === parallel inner scans of one long list (HiGHS) ======================= */
+/* ========================================================================= */
+
+/* With Control [AMD_HELPERS] > 0, the inner loops of Scan 1 and Scan 2 over
+ * one supervariable's list of at least Control [AMD_LONG_LIST] entries are
+ * split into equal chunks across a helper team (amd_team.h). The result is
+ * bit-identical to the serial loops: everything else (pivot order, degree
+ * lists, hash buckets, supervariable detection) stays serial.
+ * Scan 1: the elements in one list are distinct, so the chunks update
+ * disjoint entries of W.
+ * Scan 2: each chunk is scanned and compacted in place (stable, elements
+ * before variables) with integer partial sums of deg and hash; the caller
+ * then concatenates the chunk blocks in order and adds the partial sums. */
+
+typedef struct
+{
+    amd_int *Iw, *W, *Degree ;
+    amd_int p0, len, wflg, nvi, wnvi ;
+} Highs_amd_scan1_ctx ;
+
+static void Highs_amd_scan1_chunk (void *v, int t, int nt)
+{
+    Highs_amd_scan1_ctx *c = (Highs_amd_scan1_ctx *) v ;
+    amd_int a = c->p0 + (amd_int) (((double) c->len * t) / nt) ;
+    amd_int b = c->p0 + (amd_int) (((double) c->len * (t + 1)) / nt) ;
+    amd_int *Iw = c->Iw, *W = c->W, *Degree = c->Degree ;
+    amd_int wflg = c->wflg, nvi = c->nvi, wnvi = c->wnvi, p, e, we ;
+    if (t == nt - 1) b = c->p0 + c->len ;
+    for (p = a ; p < b ; p++)
+    {
+	e = Iw [p] ;
+	we = W [e] ;
+	if (we >= wflg)
+	{
+	    we -= nvi ;
+	}
+	else if (we != 0)
+	{
+	    we = Degree [e] + wnvi ;
+	}
+	W [e] = we ;
+    }
+}
+
+#define HIGHS_AMD_MAX_TEAM 64
+
+typedef struct
+{
+    amd_int *Iw, *W, *Nv, *Pe ;
+    amd_int p1, p2, p4, wflg, me ;
+    int aggressive ;
+    amd_int start [HIGHS_AMD_MAX_TEAM], nel [HIGHS_AMD_MAX_TEAM],
+	nvar [HIGHS_AMD_MAX_TEAM], deg [HIGHS_AMD_MAX_TEAM] ;
+    amd_uint hash [HIGHS_AMD_MAX_TEAM] ;
+} Highs_amd_scan2_ctx ;
+
+static void Highs_amd_scan2_chunk (void *v, int t, int nt)
+{
+    Highs_amd_scan2_ctx *c = (Highs_amd_scan2_ctx *) v ;
+    const amd_int len = c->p4 - c->p1 ;
+    amd_int a = c->p1 + (amd_int) (((double) len * t) / nt) ;
+    amd_int b = c->p1 + (amd_int) (((double) len * (t + 1)) / nt) ;
+    amd_int *Iw = c->Iw, *W = c->W, *Nv = c->Nv, *Pe = c->Pe ;
+    const amd_int wflg = c->wflg, me = c->me ;
+    amd_int p, pn, pe, eend, e, we, dext, j, nvj, deg = 0 ;
+    amd_uint hash = 0 ;
+    if (t == nt - 1) b = c->p4 ;
+    pn = a ;
+    /* element part of this chunk: [a, eend) */
+    eend = MIN (c->p2 + 1, b) ;
+    if (eend < a) eend = a ;
+    if (c->aggressive)
+    {
+	for (p = a ; p < eend ; p++)
+	{
+	    e = Iw [p] ;
+	    we = W [e] ;
+	    if (we != 0)
+	    {
+		dext = we - wflg ;
+		if (dext > 0)
+		{
+		    deg += dext ;
+		    Iw [pn++] = e ;
+		    hash += e ;
+		}
+		else
+		{
+		    Pe [e] = FLIP (me) ;
+		    W [e] = 0 ;
+		}
+	    }
+	}
+    }
+    else
+    {
+	for (p = a ; p < eend ; p++)
+	{
+	    e = Iw [p] ;
+	    we = W [e] ;
+	    if (we != 0)
+	    {
+		dext = we - wflg ;
+		deg += dext ;
+		Iw [pn++] = e ;
+		hash += e ;
+	    }
+	}
+    }
+    pe = pn ;
+    /* variable part of this chunk: [eend, b) */
+    for (p = eend ; p < b ; p++)
+    {
+	j = Iw [p] ;
+	nvj = Nv [j] ;
+	if (nvj > 0)
+	{
+	    deg += nvj ;
+	    Iw [pn++] = j ;
+	    hash += j ;
+	}
+    }
+    c->start [t] = a ;
+    c->nel [t] = pe - a ;
+    c->nvar [t] = pn - pe ;
+    c->deg [t] = deg ;
+    c->hash [t] = hash ;
+}
+
+/* Scan 2 for supervariable i with list Iw [p1 .. p4-1], elements in
+ * Iw [p1 .. p2]. Returns the number of elements kept; *pn_out, *deg_out and
+ * *hash_out are what the serial loops leave in pn, deg and hash. */
+static amd_int Highs_amd_scan2_par (Highs_amd_team *team, amd_int Iw [ ],
+    amd_int p1, amd_int p2, amd_int p4, amd_int W [ ], amd_int Nv [ ],
+    amd_int Pe [ ], amd_int wflg, amd_int me, int aggressive,
+    amd_int *pn_out, amd_int *deg_out, amd_uint *hash_out)
+{
+    Highs_amd_scan2_ctx c ;
+    int t, nt = Highs_amd_team_size (team) ;
+    amd_int nel = 0, pn, deg = 0 ;
+    amd_uint hash = 0 ;
+    c.Iw = Iw ; c.W = W ; c.Nv = Nv ; c.Pe = Pe ;
+    c.p1 = p1 ; c.p2 = p2 ; c.p4 = p4 ; c.wflg = wflg ; c.me = me ;
+    c.aggressive = aggressive ;
+    Highs_amd_team_run (team, Highs_amd_scan2_chunk, &c) ;
+    /* Kept elements of every chunk, in chunk order. Only the chunk holding
+     * p2 has both elements and variables; its variable block starts after
+     * every position written here. */
+    pn = p1 ;
+    for (t = 0 ; t < nt ; t++)
+    {
+	if (c.nel [t] > 0 && pn != c.start [t])
+	{
+	    memmove (Iw + pn, Iw + c.start [t],
+		(size_t) c.nel [t] * sizeof (amd_int)) ;
+	}
+	pn += c.nel [t] ;
+	nel += c.nel [t] ;
+	deg += c.deg [t] ;
+	hash += c.hash [t] ;
+    }
+    /* then the kept variables, in chunk order */
+    for (t = 0 ; t < nt ; t++)
+    {
+	if (c.nvar [t] > 0 && pn != c.start [t] + c.nel [t])
+	{
+	    memmove (Iw + pn, Iw + c.start [t] + c.nel [t],
+		(size_t) c.nvar [t] * sizeof (amd_int)) ;
+	}
+	pn += c.nvar [t] ;
+    }
+    *pn_out = pn ;
+    *deg_out = deg ;
+    *hash_out = hash ;
+    return nel ;
 }
 
 
@@ -464,6 +645,15 @@ void Highs_amd_2
 
     amd_uint hash ;	    /* unsigned, so that hash % n is well defined.*/
 
+    /* HiGHS: helper team for the inner scans of long lists, started at the
+     * first list of at least long_list entries when helpers > 0 */
+    int helpers = 0 ;
+    amd_int long_list = AMD_DEFAULT_LONG_LIST ;
+    Highs_amd_team *team = NULL ;
+    /* entries in the long lists met so far, and how many must be met before
+     * the team starts: graphs with little long-list work stay serial */
+    double long_work = 0, long_work_gate = 0 ;
+
 /*
  * deg:		the degree of a variable or element
  * degme:	size, |Lme|, of the current element, me (= Degree [me])
@@ -586,6 +776,19 @@ void Highs_amd_2
     {
 	alpha = Control [AMD_DENSE] ;
 	aggressive = (Control [AMD_AGGRESSIVE] != 0) ;
+	if (Control [AMD_HELPERS] >= 1)
+	{
+	    helpers = (int) MIN (Control [AMD_HELPERS],
+		(double) (HIGHS_AMD_MAX_TEAM - 1)) ;
+	}
+	if (Control [AMD_LONG_LIST] >= 2)
+	{
+	    long_list = (amd_int) MIN (Control [AMD_LONG_LIST], (double) n) ;
+	}
+	if (Control [AMD_LONG_WORK] > 0)
+	{
+	    long_work_gate = Control [AMD_LONG_WORK] ;
+	}
     }
     else
     {
@@ -1025,6 +1228,25 @@ void Highs_amd_2
 		nvi = -Nv [i] ;
 		
 		wnvi = wflg - nvi ;
+		if (eln >= long_list) long_work += eln ;
+		if (helpers > 0 && eln >= long_list
+		    && long_work >= long_work_gate)
+		{
+		    if (team == NULL)
+		    {
+			team = Highs_amd_team_create (helpers) ;
+			if (team == NULL) helpers = 0 ;
+		    }
+		    if (team != NULL)
+		    {
+			Highs_amd_scan1_ctx c1 ;
+			c1.Iw = Iw ; c1.W = W ; c1.Degree = Degree ;
+			c1.p0 = Pe [i] ; c1.len = eln ; c1.wflg = wflg ;
+			c1.nvi = nvi ; c1.wnvi = wnvi ;
+			Highs_amd_team_run (team, Highs_amd_scan1_chunk, &c1) ;
+			continue ;
+		    }
+		}
 		for (p = Pe [i] ; p <= Pe [i] + eln - 1 ; p++)
 		{
 		    e = Iw [p] ;
@@ -1072,6 +1294,27 @@ void Highs_amd_2
 	    pn = p1 ;
 	    hash = 0 ;
 	    deg = 0 ;
+
+	    /* HiGHS: a long list goes to the helper team */
+	    if (Len [i] >= long_list) long_work += Len [i] ;
+	    if (helpers > 0 && Len [i] >= long_list
+		&& long_work >= long_work_gate)
+	    {
+		if (team == NULL)
+		{
+		    team = Highs_amd_team_create (helpers) ;
+		    if (team == NULL) helpers = 0 ;
+		}
+		if (team != NULL)
+		{
+		    amd_int nel_kept = Highs_amd_scan2_par (team, Iw, p1, p2,
+			p1 + Len [i], W, Nv, Pe, wflg, me, (int) aggressive,
+			&pn, &deg, &hash) ;
+		    Elen [i] = nel_kept + 1 ;
+		    p3 = p1 + nel_kept ;
+		    goto scan2_done ;
+		}
+	    }
 	    
 
 	    /* ------------------------------------------------------------- */
@@ -1159,6 +1402,7 @@ void Highs_amd_2
 		}
 	    }
 
+	    scan2_done:
 	    /* ------------------------------------------------------------- */
 	    /* update the degree and check for mass elimination */
 	    /* ------------------------------------------------------------- */
@@ -1574,6 +1818,9 @@ void Highs_amd_2
 
 	/* successful ordering */
 	Info [AMD_STATUS] = AMD_OK ;
+
+	/* HiGHS: entries in the long lists of Scan 1 and Scan 2 */
+	Info [AMD_LONG_ENTRIES] = long_work ;
     }
 
 /* ========================================================================= */
@@ -1751,6 +1998,8 @@ void Highs_amd_2
     
 
     
+    Highs_amd_team_destroy (team) ;
+
     for (i = 0 ; i < n ; i++)
     {
 	k = Next [i] ;
