@@ -400,6 +400,77 @@ void HybridHybridFormatHandler::assembleChild(Int child_sn,
   HIPO_CLOCK_STOP(2, data_, kTimeFactoriseAssembleChildrenClique);
 }
 
+void HybridHybridFormatHandler::assembleChildMapped(Int child_sn,
+                                                    const double* child_data,
+                                                    const int32_t* base,
+                                                    const int32_t* stride,
+                                                    Int frontal_cols) {
+  // Same entries and sums as assembleChild: each entry of the frontal and of
+  // the clique receives at most one entry of the child, so the order within
+  // the child does not change any sum. The child is read once in storage
+  // order, by blocks of columns, then by rows. Column cc of the child goes into
+  // the frontal (cc < frontal_cols) at base[cc] + row, or into the clique at
+  // base[cc] + stride[cc] * row, where row is the relative index of the row of
+  // the entry in the front.
+  HIPO_CLOCK_CREATE;
+  HIPO_CLOCK_START(2);
+
+  const Int cs = S_->ptr(child_sn + 1) - S_->ptr(child_sn) -
+                 (S_->snStart(child_sn + 1) - S_->snStart(child_sn));
+  const Int* const relind = S_->relindCliqueData(child_sn);
+  const Int64* const child_block_start = S_->cliqueBlockStartData(child_sn);
+  double* const frontal = frontal_;
+  double* const clique = clique_ptr_;
+
+  // The first child of a clique whose memory is not initialised: zeroing the
+  // clique and summing gives the same entries as assembleCliqueInit.
+  if (clique_init_by_child_) {
+    const Int64 size = S_->cliqueSize(sn_);
+    if (size > 0) std::memset(clique, 0, size * sizeof(double));
+    clique_init_by_child_ = false;
+  }
+
+  auto assemble_block = [&](Int b) {
+    const Int r0 = b * nb_;
+    const Int jb = std::min(nb_, cs - r0);
+    const Int nf_block = std::max((Int)0, std::min(jb, frontal_cols - r0));
+    const int32_t* const bb = base + r0;
+    const int32_t* const sb = stride + r0;
+    const double* x = child_data + child_block_start[b];
+    // diagonal block: row r has r - r0 + 1 entries
+    const Int r_diag_end = r0 + jb;
+    for (Int r = r0; r < r_diag_end; ++r, x += jb) {
+      const Int64 row = relind[r];
+      const Int len = r - r0 + 1;
+      const Int nf = std::min(len, nf_block);
+      for (Int k = 0; k < nf; ++k) frontal[bb[k] + row] += x[k];
+      for (Int k = nf; k < len; ++k) clique[bb[k] + sb[k] * row] += x[k];
+    }
+    // rows below the diagonal block: jb entries each
+    for (Int r = r_diag_end; r < cs; ++r, x += jb) {
+      const Int64 row = relind[r];
+      for (Int k = 0; k < nf_block; ++k) frontal[bb[k] + row] += x[k];
+      for (Int k = nf_block; k < jb; ++k) clique[bb[k] + sb[k] * row] += x[k];
+    }
+  };
+
+  // each block of columns of the child writes distinct columns of the frontal
+  // and of the clique
+  const Int blocks = cs > 0 ? (cs - 1) / nb_ + 1 : 0;
+  if (FH_opt_.parallel_node && cs >= kNodeParallelAssembleSize) {
+    highs::parallel::for_each(
+        0, blocks,
+        [&](Int start, Int end) {
+          for (Int b = start; b < end; ++b) assemble_block(b);
+        },
+        1);
+  } else {
+    for (Int b = 0; b < blocks; ++b) assemble_block(b);
+  }
+
+  HIPO_CLOCK_STOP(2, data_, kTimeFactoriseAssembleChildrenClique);
+}
+
 void HybridHybridFormatHandler::extremeEntries() {
 #ifdef HIPO_COLLECT_EXPENSIVE_DATA
   double minD = 1e100;

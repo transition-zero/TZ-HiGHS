@@ -1,5 +1,7 @@
 #include "FactorHighs.h"
 
+#include <cstdlib>
+
 #include "Analyse.h"
 #include "DataCollector.h"
 #include "Factorise.h"

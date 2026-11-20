@@ -30,6 +30,9 @@ struct FHoptions {
   // instead of the threshold (Wright, SIAM J. Optim. 9(4), 1999: the component
   // of the solution along it is dropped instead of amplified)
   bool drop_bad_pivots = false;
+  // assemble the children of small fronts through precomputed maps (see
+  // kAssemblyMapMaxFront); bit-identical to the default assembly
+  bool assembly_maps = kAssemblyMapsDefault;
 };
 
 }  // namespace hipo

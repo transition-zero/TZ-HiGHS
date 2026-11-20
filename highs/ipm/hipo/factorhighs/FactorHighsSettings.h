@@ -66,6 +66,13 @@ const Int kNodeParallelRows = 256;
 // into the frontal matrix and clique of its parent in parallel.
 const Int kNodeParallelAssembleSize = 512;
 
+// assembly maps (FHoptions::assembly_maps): a supernode whose front has fewer
+// than kAssemblyMapMaxFront rows assembles the cliques of its children through
+// offsets precomputed once per matrix pattern. The default can be changed at
+// run time with the environment variable HIPO_SUBTREE_ARENA=0/1.
+const Int kAssemblyMapMaxFront = 1024;
+const bool kAssemblyMapsDefault = true;
+
 const Int kMinConsecutiveSums = 1;
 
 // regularisation

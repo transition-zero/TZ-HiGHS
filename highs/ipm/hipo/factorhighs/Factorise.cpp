@@ -81,6 +81,70 @@ static void buildPermutedMatrix(PermutedMatrix& pm, const Symbolic& S, Int n,
       if (pm_rows[el] != col) pm.tsrc[next[pm_rows[el]]++] = pm.src[el];
 
   pm.valid = true;
+  pm.maps_valid = false;
+}
+
+// Assembly maps (see PermutedMatrix). They reproduce the index computations of
+// HybridHybridFormatHandler::assembleChild and assembleClique.
+static void buildAssemblyMaps(PermutedMatrix& pm, const Symbolic& S, Int nb) {
+  const Int sn_count = S.sn();
+  auto diagStart = [nb](Int64 ldf, Int64 j) {
+    return (Int64)nb * (j * ldf - (Int64)nb * j * (j - 1) / 2);
+  };
+
+  pm.sn_mapped.assign(sn_count, 0);
+  for (Int sn = 0; sn < sn_count; ++sn)
+    pm.sn_mapped[sn] = S.ptr(sn + 1) - S.ptr(sn) < kAssemblyMapMaxFront;
+
+  pm.child_start.assign(sn_count + 1, 0);
+  pm.child_frontal_cols.assign(sn_count, 0);
+  for (Int sn = 0; sn < sn_count; ++sn) {
+    const Int parent = S.snParent(sn);
+    Int64 cols = 0;
+    if (parent != -1 && pm.sn_mapped[parent])
+      cols = S.ptr(sn + 1) - S.ptr(sn) - (S.snStart(sn + 1) - S.snStart(sn));
+    pm.child_start[sn + 1] = pm.child_start[sn] + cols;
+  }
+  pm.child_base.assign(pm.child_start[sn_count], 0);
+  pm.child_stride.assign(pm.child_start[sn_count], 0);
+  for (Int sn = 0; sn < sn_count; ++sn) {
+    const Int64 start = pm.child_start[sn];
+    const Int cs = (Int)(pm.child_start[sn + 1] - start);
+    if (cs == 0) continue;
+    const Int parent = S.snParent(sn);
+    const Int p_size = S.snStart(parent + 1) - S.snStart(parent);
+    const Int64 p_ldf = S.ptr(parent + 1) - S.ptr(parent);
+    const Int p_ldc = (Int)p_ldf - p_size;
+    const Int* relind = S.relindCliqueData(sn);
+    const Int64* bsc = S.cliqueBlockStartData(parent);
+    Int frontal_cols = 0;
+    for (Int cc = 0; cc < cs; ++cc) {
+      const Int rel = relind[cc];
+      Int64 base;
+      Int64 stride;
+      if (rel < p_size) {
+        // column rel of the frontal, row 0 (virtual)
+        ++frontal_cols;
+        const Int bf = rel / nb;
+        const Int64 ldb = p_ldf - bf * nb;
+        base = diagStart(p_ldf, bf) - bf * nb + ldb * (rel - bf * nb);
+        stride = 1;
+      } else {
+        // column rel - p_size of the clique, row 0 (virtual) in front indices
+        const Int colc = rel - p_size;
+        const Int pb = colc / nb;
+        const Int jbc = std::min(nb, p_ldc - nb * pb);
+        base = bsc[pb] + (colc - pb * nb) - (Int64)jbc * (pb * nb + p_size);
+        stride = jbc;
+      }
+      pm.child_base[start + cc] = (int32_t)base;
+      pm.child_stride[start + cc] = (int32_t)stride;
+    }
+    pm.child_frontal_cols[sn] = frontal_cols;
+  }
+
+  pm.maps_nb = nb;
+  pm.maps_valid = true;
 }
 
 static bool permutedMatrixMatches(const PermutedMatrix& pm, const Symbolic& S,
@@ -153,6 +217,10 @@ Factorise::Factorise(const Symbolic& S, Int n, Int nz, const Int* rowsM,
                              pattern_id, parallel))
     buildPermutedMatrix(pm_, S_, n, nz, rowsM, ptrM, FH_opt_.one_indexing,
                         pattern_id);
+
+  maps_ = FH_opt_.assembly_maps;
+  if (maps_ && !(pm_.maps_valid && pm_.maps_nb == FH_opt_.nb))
+    buildAssemblyMaps(pm_, S_, FH_opt_.nb);
 
   nzM_ = ptrM_.back();
 
@@ -372,6 +440,8 @@ void Factorise::processSupernode(Int sn, CliqueStack* st, Int subtree_root) {
   // ===================================================
   // Assemble frontal matrices of children
   // ===================================================
+  // small fronts, serial or parallel mode, use the assembly maps
+  const bool use_maps = maps_ && pm_.sn_mapped[sn];
   Int child_sn = first_child_reverse_[sn];
   while (child_sn != -1) {
     // Child contribution is found:
@@ -412,7 +482,15 @@ void Factorise::processSupernode(Int sn, CliqueStack* st, Int subtree_root) {
       assert(child == child_sn);
     }
 
-    FH->assembleChild(child_sn, child_clique);
+    if (use_maps) {
+      const Int64 start = pm_.child_start[child_sn];
+      FH_obj.assembleChildMapped(child_sn, child_clique,
+                                 pm_.child_base.data() + start,
+                                 pm_.child_stride.data() + start,
+                                 pm_.child_frontal_cols[child_sn]);
+    } else {
+      FH->assembleChild(child_sn, child_clique);
+    }
 
     // Schur contribution of the child is no longer needed
     if (parallel || (subtree_cliques_ && (*serial_root_)[child_sn])) {

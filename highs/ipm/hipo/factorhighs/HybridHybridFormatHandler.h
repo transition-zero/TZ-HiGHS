@@ -1,6 +1,8 @@
 #ifndef FACTORHIGHS_HYBRID_HYBRID_FORMAT_H
 #define FACTORHIGHS_HYBRID_HYBRID_FORMAT_H
 
+#include <cstdint>
+
 #include "DataCollector.h"
 #include "FormatHandler.h"
 
@@ -31,6 +33,12 @@ class HybridHybridFormatHandler final : public FormatHandler {
   void assembleCliqueInit(const double* child, Int nc, Int child_sn);
 
  public:
+  // assemble a child through precomputed offsets of the columns of its clique
+  // (see PermutedMatrix); same sums as assembleChild
+  void assembleChildMapped(Int child_sn, const double* child,
+                           const int32_t* base, const int32_t* stride,
+                           Int frontal_cols);
+
   // number of entries of the frontal matrix of a supernode with sn_size
   // columns and ldf rows, stored in blocks of nb columns
   static Int64 frontalSize(Int ldf, Int sn_size, Int nb);

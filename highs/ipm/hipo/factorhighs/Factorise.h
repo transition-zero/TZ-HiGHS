@@ -2,6 +2,7 @@
 #define FACTORHIGHS_FACTORISE_H
 
 #include <cmath>
+#include <cstdint>
 
 #include "CliqueStack.h"
 #include "FactorHighsOptions.h"
@@ -40,6 +41,22 @@ struct PermutedMatrix {
   std::vector<Int> tptr{};
   std::vector<Int> tsrc{};
   bool valid{false};
+
+  // Assembly maps (FHoptions::assembly_maps), built once per pattern and block
+  // size. A supernode is mapped if its front has fewer than
+  // kAssemblyMapMaxFront rows. For a supernode c whose parent is mapped,
+  // column cc of the clique of c goes into the frontal of the parent at
+  // child_base[k] + row (if cc < child_frontal_cols[c]) or into the clique of
+  // the parent at child_base[k] + child_stride[k] * row, where k =
+  // child_start[c] + cc and row is the relative index (in the front of the
+  // parent) of the row of the entry.
+  bool maps_valid{false};
+  Int maps_nb{0};
+  std::vector<char> sn_mapped{};
+  std::vector<Int64> child_start{};
+  std::vector<int32_t> child_base{};
+  std::vector<int32_t> child_stride{};
+  std::vector<Int> child_frontal_cols{};
 };
 
 class Factorise {
@@ -128,6 +145,10 @@ class Factorise {
   // With parallel_subtrees: the clique of a child that is a serial root is in
   // schur_contribution_, also when its parent is processed with the stack.
   bool subtree_cliques_{false};
+
+  // supernodes with a front of fewer than kAssemblyMapMaxFront rows assemble
+  // their children through the maps of pm_ (FHoptions::assembly_maps)
+  bool maps_{false};
 
  public:
   Factorise(const Symbolic& S, Int n, Int nz, const Int* rowsM, const Int* ptrM,
