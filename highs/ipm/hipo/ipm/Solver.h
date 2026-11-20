@@ -486,6 +486,10 @@ class Solver {
   Int iter_before_restart_ = 0;
   bool objectiveScaledRestartWanted() const;
   void restartObjectiveScaled();
+  // the same restart started at the first primal stall of the unscaled run:
+  // pinf and min(alpha_p, alpha_d) by iteration
+  std::vector<double> stall_pinf_, stall_alpha_;
+  shouldTerminate earlyObjectiveScaledRestart();
   bool canSwitchToMultifrontal() const;
   bool retryWithLargerReg(bool frozen = false);
   void resetToBestBeforeRetry();

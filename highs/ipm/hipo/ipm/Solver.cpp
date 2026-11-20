@@ -147,6 +147,8 @@ void Solver::reset() {
   alpha_dual_ = 0.0;
   sigma_ = 0.0;
   regul_ = Regularisation{};
+  stall_pinf_.clear();
+  stall_alpha_.clear();
 
   LS_.reset();
   it_.reset();
@@ -526,6 +528,7 @@ shouldTerminate Solver::prepareIter() {
   // and would otherwise hand a converged point to IPX.
   if (checkTermination()) return true;
   if (checkBadIter()) return true;
+  if (earlyObjectiveScaledRestart()) return true;
   if (checkInterrupt()) return true;
 
   ++iter_;
@@ -2935,6 +2938,55 @@ bool Solver::objectiveScaledRestartWanted() const {
   return !model_.qp() && statusNeedsRefinement() && refinementIsOn() &&
          !skip_ipm_handoff_ && model_.objScale() == 1.0 &&
          std::isfinite(measure) && measure > 8.0 * kObjScaleRef;
+}
+
+shouldTerminate Solver::earlyObjectiveScaledRestart() {
+  // With costs far above the reference (the gate of the restart above), a
+  // primal residual that stops falling under short steps does not recover in
+  // the unscaled run: it crawls until the no-progress stop that starts the
+  // objective-scaled restart anyway. End the unscaled run
+  // at the first such stall instead: pinf above the feasibility tolerance and
+  // fallen less than 2x over the last 15 iterations, with a median step
+  // min(alpha_p, alpha_d) below 0.2 over them, from iteration 35 on.
+  const Int kWindow = 15;
+  const Int kMinIter = 35;
+  const double measure = model_.objMeasure();
+  if (model_.qp() || !refinementIsOn() || model_.objScale() != 1.0 ||
+      !(std::isfinite(measure) && measure > 8.0 * kObjScaleRef))
+    return false;
+
+  if ((Int)stall_pinf_.size() <= iter_) {
+    stall_pinf_.resize(iter_ + 1, kHighsInf);
+    stall_alpha_.resize(iter_ + 1, kHighsInf);
+  }
+  stall_pinf_[iter_] = it_->pinf;
+  stall_alpha_[iter_] = std::min(alpha_primal_, alpha_dual_);
+
+  // Only while the run is still far from optimal: a relative primal-dual gap
+  // above 1 (|pobj - dobj| above the mean of their magnitudes). A short-step
+  // pinf plateau with a small gap is the end game of a run that usually still
+  // converges in HiPO (the stall rule alone fires on such runs; with the gap
+  // guard it fires only on unscaled runs that end in no progress).
+  if (iter_ < kMinIter || getStatus1() == kStatusOptimal ||
+      !(it_->pinf > options_.feasibility_tol) || !(it_->pdgap > 1.0))
+    return false;
+  const double old_pinf = stall_pinf_[iter_ - kWindow];
+  if (!std::isfinite(old_pinf) ||
+      !(old_pinf < 2.0 * std::max(it_->pinf, 1e-300)))
+    return false;
+  std::vector<double> alpha(stall_alpha_.begin() + (iter_ - kWindow + 1),
+                            stall_alpha_.begin() + (iter_ + 1));
+  std::nth_element(alpha.begin(), alpha.begin() + alpha.size() / 2,
+                   alpha.end());
+  if (!(alpha[alpha.size() / 2] < 0.2)) return false;
+
+  logger_.print(
+      "Primal stall with large costs: ending the unscaled run (pinf %.2e, "
+      "%.2e %d iterations ago)\n",
+      it_->pinf, old_pinf, (int)kWindow);
+  setStatus1(kStatusNoProgress);
+  skip_ipm_handoff_ = false;
+  return true;
 }
 
 void Solver::restartObjectiveScaled() {
