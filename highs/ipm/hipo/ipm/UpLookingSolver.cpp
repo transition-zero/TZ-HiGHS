@@ -1,5 +1,7 @@
 #include "UpLookingSolver.h"
 
+#include <cstdio>
+#include <cstring>
 #include <thread>
 
 #include "parallel/HighsSpinMutex.h"
@@ -314,7 +316,7 @@ inline Int64 UpLookingSolver::slot(Int col, Int row) const {
 
 template <int kMode>
 inline void UpLookingSolver::factorRow(Int row, const double* val,
-                                       double* x) {
+                                       double* x, double* fy) {
   // One row of the up-looking factorisation. It reads and writes only
   // columns in the etree subtree of row (and next_ of those columns), so rows
   // in disjoint subtrees can run concurrently. x must be zero on entry, and
@@ -430,6 +432,17 @@ inline void UpLookingSolver::factorRow(Int row, const double* val,
     k += m;
   }
 
+  // fused forward solve of the first rhs: the gather of the serial column
+  // scatter, in increasing column order; every column of the row is
+  // factorised (and its fy final) before this row read it
+  if (fy) {
+    const double* vr = valR_.data();
+    const Int* rc = rcol_.data();
+    double yr = fy[row];
+    for (Int64 kk = pbegin; kk < pend; ++kk) yr -= vr[kk] * fy[rc[kk]];
+    fy[row] = yr;
+  }
+
   // diagonal entry
   double old_pivot = d;
   if (signs_[row] > 0)
@@ -447,7 +460,7 @@ inline void UpLookingSolver::factorRow(Int row, const double* val,
   next_[row].store(ptrL_[row] + 1, kStore);
 }
 
-void UpLookingSolver::factor(const std::vector<double>& val) {
+void UpLookingSolver::factor(const std::vector<double>& val, double* fy) {
   // Up-looking factorisation.
   // It computes L one row at a time.
   // If the first k rows have been computed, then we already have a
@@ -475,7 +488,7 @@ void UpLookingSolver::factor(const std::vector<double>& val) {
   if (!par_ || highs::parallel::num_threads() <= 1) {
     x_.assign(n_, 0.0);
     for (Int row = 0; row < n_; ++row)
-      factorRow<0>(row, val.data(), x_.data());
+      factorRow<0>(row, val.data(), x_.data(), fy);
     return;
   }
 
@@ -502,16 +515,16 @@ void UpLookingSolver::factor(const std::vector<double>& val) {
           if (t >= total) break;
           if (t < num_sub) {
             for (Int64 i = subptr_[t]; i < subptr_[t + 1]; ++i)
-              factorRow<1>(subrows_[i], v, x);
+              factorRow<1>(subrows_[i], v, x, fy);
           } else {
-            factorRow<2>(toprows_[t - num_sub], v, x);
+            factorRow<2>(toprows_[t - num_sub], v, x, fy);
           }
         }
       },
       1);
 }
 
-void UpLookingSolver::solveParallel(double* x) {
+void UpLookingSolver::solveParallel(double* x, int part) {
   const Int num_sub = static_cast<Int>(subptr_.size()) - 1;
   const Int num_grp = static_cast<Int>(grpptr_.size()) - 1;
   const Int64* patptr = patptr_.data();
@@ -537,6 +550,7 @@ void UpLookingSolver::solveParallel(double* x) {
     x[i] = xi;
   };
 
+  if (part & 1) {
   for (Int r : toprows_)
     pending_[r].store(nchild_[r], std::memory_order_relaxed);
 
@@ -560,6 +574,8 @@ void UpLookingSolver::solveParallel(double* x) {
         }
       },
       1);
+  }
+  if (!(part & 2)) return;
 
   // Backward: a column needs only its etree ancestors. Top rows (their
   // ancestors are top rows) go first, in decreasing order; then the subtree
@@ -578,18 +594,21 @@ void UpLookingSolver::solveParallel(double* x) {
       1);
 }
 
-void UpLookingSolver::solve(std::vector<double>& x) {
+void UpLookingSolver::solve(std::vector<double>& x, int part) {
   if (par_ && highs::parallel::num_threads() > 1) {
-    solveParallel(x.data());
+    solveParallel(x.data(), part);
     return;
   }
 
   // forward solve
+  if (part & 1)
   for (Int i = 0; i < n_; ++i) {
     for (Int el = ptrL_[i] + 1; el < ptrL_[i + 1]; ++el) {
       x[rowsL_[el]] -= valL_[el] * x[i];
     }
   }
+
+  if (!(part & 2)) return;
 
   // diag solve
   for (Int i = 0; i < n_; ++i) {
@@ -615,8 +634,11 @@ Int UpLookingSolver::factorAS(const std::vector<double>& scaling) {
   // values of permuted upper triangle, through cached map
   for (size_t i = 0; i < map_.size(); ++i) valT_[i] = val_[map_[i]];
 
+  double* fy = fy_pending_ ? fy_.data() : nullptr;
+  fy_pending_ = false;
   clock.start();
-  factor(valT_);
+  factor(valT_, fy);
+  fy_ready_ = fy != nullptr;
   info_.times[kFactoriseTime] += clock.stop();
   info_.factor_number++;
 
@@ -634,8 +656,11 @@ Int UpLookingSolver::factorNE(const std::vector<double>& scaling) {
   // values of permuted upper triangle, through cached map
   for (size_t i = 0; i < map_.size(); ++i) valT_[i] = val_[map_[i]];
 
+  double* fy = fy_pending_ ? fy_.data() : nullptr;
+  fy_pending_ = false;
   clock.start();
-  factor(valT_);
+  factor(valT_, fy);
+  fy_ready_ = fy != nullptr;
   info_.times[kFactoriseTime] += clock.stop();
   info_.factor_number++;
 
@@ -660,7 +685,10 @@ Int UpLookingSolver::solveAS(const std::vector<double>& rhs_x,
   double* w = as_buffer_.data();
   for (Int i = 0; i < n; ++i) w[iperm[i]] = rhs_x[i];
   for (Int i = 0; i < m; ++i) w[iperm[n + i]] = rhs_y[i];
-  solve(as_buffer_);
+  if (fy_ready_)
+    fusedForward(w);
+  else
+    solve(as_buffer_);
   lhs_x.resize(n);
   lhs_y.resize(m);
   for (Int i = 0; i < n; ++i) lhs_x[i] = w[iperm[i]];
@@ -684,7 +712,10 @@ Int UpLookingSolver::solveNE(const std::vector<double>& rhs,
   as_buffer_.resize(n);
   double* w = as_buffer_.data();
   for (Int i = 0; i < n; ++i) w[iperm[i]] = rhs[i];
-  solve(as_buffer_);
+  if (fy_ready_)
+    fusedForward(w);
+  else
+    solve(as_buffer_);
   lhs.resize(n);
   for (Int i = 0; i < n; ++i) lhs[i] = w[iperm[i]];
   info_.times[kSolveTime] += clock.stop();
@@ -692,6 +723,49 @@ Int UpLookingSolver::solveNE(const std::vector<double>& rhs,
   data_.back().num_solves++;
 
   return kOk;
+}
+
+void UpLookingSolver::setFusedRhsAS(const std::vector<double>& rhs_x,
+                                    const std::vector<double>& rhs_y) {
+  // fused only on the parallel path: valR_ / rcol_ exist there already, and
+  // the serial forward is cheap
+  fy_pending_ = false;
+  if (!par_) return;
+  const Int n = rhs_x.size();
+  const Int m = rhs_y.size();
+  const Int* iperm = kkt_.iperm().data();
+  fy_.resize(n + m);
+  for (Int i = 0; i < n; ++i) fy_[iperm[i]] = rhs_x[i];
+  for (Int i = 0; i < m; ++i) fy_[iperm[n + i]] = rhs_y[i];
+#ifndef NDEBUG
+  fy_rhs_ = fy_;
+#endif
+  fy_pending_ = true;
+}
+
+void UpLookingSolver::setFusedRhsNE(const std::vector<double>& rhs) {
+  fy_pending_ = false;
+  if (!par_) return;
+  const Int n = rhs.size();
+  const Int* iperm = kkt_.iperm().data();
+  fy_.resize(n);
+  for (Int i = 0; i < n; ++i) fy_[iperm[i]] = rhs[i];
+#ifndef NDEBUG
+  fy_rhs_ = fy_;
+#endif
+  fy_pending_ = true;
+}
+
+void UpLookingSolver::fusedForward(double* w) {
+  // w holds the permuted rhs of the first solve after the factorisation;
+  // fy_ holds L^-1 of the rhs given to setFusedRhs*
+  fy_ready_ = false;
+  const size_t bytes = as_buffer_.size() * sizeof(double);
+  // the first solve after the factorisation must use the fused rhs
+  assert(fy_rhs_.size() == as_buffer_.size() &&
+         std::memcmp(fy_rhs_.data(), w, bytes) == 0);
+  std::memcpy(w, fy_.data(), bytes);
+  solve(as_buffer_, 2);
 }
 
 void UpLookingSolver::getReg(std::vector<double>& reg) {

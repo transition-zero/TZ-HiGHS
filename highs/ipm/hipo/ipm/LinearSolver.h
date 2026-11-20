@@ -99,6 +99,11 @@ class LinearSolver {
   // augmented-system factorisations (1 = default)
   virtual void setPrimalRegScale(double scale) {}
   virtual void setDualRegScale(double scale) {}
+  // first right-hand side of the next factorisation (its forward solve may
+  // be fused into the factorisation); the next solve must use the same rhs
+  virtual void setFusedRhsAS(const std::vector<double>& rhs_x,
+                             const std::vector<double>& rhs_y) {}
+  virtual void setFusedRhsNE(const std::vector<double>& rhs) {}
 };
 
 inline std::string LinearSolverTypeToString(LinearSolverType t) {

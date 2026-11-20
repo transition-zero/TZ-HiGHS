@@ -86,11 +86,21 @@ class UpLookingSolver : public LinearSolver {
   std::unique_ptr<std::atomic<Int>[]> pending_;  // children still running
   std::vector<Int> grpptr_;        // groups of consecutive leaf tasks
   void buildSolveIndex();
-  void solveParallel(double* x);
+  void solveParallel(double* x, int part);
+
+  // forward solve of the first rhs fused into the factorisation
+  // (parallel path only; bit-identical to the unfused forward)
+  std::vector<double> fy_;         // permuted rhs, then L^-1 rhs
+#ifndef NDEBUG
+  std::vector<double> fy_rhs_;     // copy of the permuted rhs (debug check)
+#endif
+  bool fy_pending_ = false;        // fy_ holds a rhs for the next factor
+  bool fy_ready_ = false;          // fy_ holds L^-1 rhs of this factor
+  void fusedForward(double* w);
 
   void buildSchedule(const std::vector<double>& rowwork);
   template <int kMode>
-  inline void factorRow(Int row, const double* val, double* x);
+  inline void factorRow(Int row, const double* val, double* x, double* fy);
   template <int kMode>
   inline Int64 slot(Int col, Int row) const;
 
@@ -104,8 +114,9 @@ class UpLookingSolver : public LinearSolver {
   void etreeAndCounts(const std::vector<Int>& ptr, const std::vector<Int>& rows,
                       std::vector<Int64>& colcount);
   void computeRowPatterns(std::vector<double>& rowwork);
-  void factor(const std::vector<double>& val);
-  void solve(std::vector<double>& x);
+  void factor(const std::vector<double>& val, double* fy = nullptr);
+  // part: 1 forward, 2 diagonal + backward, 3 both
+  void solve(std::vector<double>& x, int part = 3);
 
  public:
   UpLookingSolver(KktMatrix& kkt, Info& info, IpmData& data,
@@ -124,6 +135,9 @@ class UpLookingSolver : public LinearSolver {
   double spops() const override { return 0; }
   double nz() const override { return valL_.size(); }
   void getReg(std::vector<double>& reg) override;
+  void setFusedRhsAS(const std::vector<double>& rhs_x,
+                     const std::vector<double>& rhs_y) override;
+  void setFusedRhsNE(const std::vector<double>& rhs) override;
 
   LinearSolverType type() const override { return kUpLookingType; }
 };

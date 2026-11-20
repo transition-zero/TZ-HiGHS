@@ -949,6 +949,7 @@ void Solver::solve2x2(NewtonDir& delta, const Residuals& rhs) {
     it_->residual8(rhs, res7, res8, res8_temp_);
 
     if (!LS_->valid_) {
+      LS_->setFusedRhsNE(res8);
       info_.error = LS_->factorNE(theta_inv);
       if (info_.error) {
         logger_.printInfo("Error while factorising normal equations\n");
@@ -992,6 +993,7 @@ void Solver::solve2x2(NewtonDir& delta, const Residuals& rhs) {
   // AUGMENTED SYSTEM
   else {
     if (!LS_->valid_) {
+      LS_->setFusedRhsAS(res7, rhs.r1);
       const double guard_reg = kGuardReg * kRegAugmentedFactorHighsPrimal;
       if (guard_cols_.empty()) {
         info_.error = LS_->factorAS(theta_inv);
