@@ -2901,7 +2901,39 @@ void Solver::restartObjectiveScaled() {
 
   model_.scaleObjective(s);
 
+  // The objective scale changes no KKT entry pattern: keep the KKT structure
+  // and its analyse (NE / AS choice, ordering, symbolic) for the scaled solve
+  // instead of analysing again. The symbolic moves into the next
+  // FactorHighsSolver (adoptNla), which is built on the new iterate's data.
+  std::unique_ptr<NlaChoice> kept;
+  if (kkt_ && !kkt_->S.empty() && (kkt_->isAS() || kkt_->isNE())) {
+    kept.reset(new NlaChoice);
+    kept->keep_analysis = true;
+    kept->keep_on_AS = kkt_->isAS();
+    const FactorHighsSolver* fhs =
+        LS_ && LS_->type() == kFactorHighsType
+            ? static_cast<const FactorHighsSolver*>(LS_.get())
+            : nullptr;
+    if (kept->keep_on_AS) {
+      kept->symb_AS = std::move(kkt_->S);
+      kept->ordering_AS_final = fhs ? fhs->orderingAS() : "kept";
+    } else {
+      kept->symb_NE = std::move(kkt_->S);
+      kept->ordering_NE = fhs ? fhs->orderingNE() : "kept";
+    }
+    kkt_->S = Symbolic{};
+    kkt_->hide_NE = false;
+  }
+  const double t_analyse = info_.times[kAnalyseTime];
+  const double t_analyse_AS = info_.times[kAnalyseTime_AS];
+  const double t_analyse_NE = info_.times[kAnalyseTime_NE];
+
   reset();
+  if (kept) {
+    info_.times[kAnalyseTime] = t_analyse;
+    info_.times[kAnalyseTime_AS] = t_analyse_AS;
+    info_.times[kAnalyseTime_NE] = t_analyse_NE;
+  }
   breakdown_short_step_ = false;
   progress_hist_.clear();
   postponed_ = false;
@@ -2918,7 +2950,7 @@ void Solver::restartObjectiveScaled() {
   guard_scaling_.clear();
   status_phase1 = kStatusNotSet;
   status_phase2 = kStatusNotSet;
-  nla_adopt_.reset();
+  nla_adopt_ = std::move(kept);
   nla_bounds_ = Model::BoundsState{};
 
   it_.reset(new Iterate(model_, info_, regul_));

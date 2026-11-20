@@ -56,6 +56,11 @@ struct NlaChoice {
   std::string ordering_AS_final = "none";
   // choice made after a speculative ordering start differs: restart on it
   bool restart_ordering = false;
+  // analyse of a previous solve on the same KKT pattern, kept for a restart
+  // that changes only values (Solver::restartObjectiveScaled): symb_AS with
+  // ordering_AS_final if keep_on_AS, else symb_NE with ordering_NE
+  bool keep_analysis = false;
+  bool keep_on_AS = false;
   // the thread that runs chooseNla blocks on cv until AS analyse is claimed,
   // the speculative symbolic is ready or AS analyse is done
   std::mutex mtx;
@@ -148,6 +153,8 @@ class FactorHighsSolver : public LinearSolver {
   bool resolveNla();
   std::unique_ptr<NlaChoice> takeNla() { return std::move(choice_); }
   void adoptNla(std::unique_ptr<NlaChoice> c) { adopted_ = std::move(c); }
+  const std::string& orderingAS() const { return ordering_AS_; }
+  const std::string& orderingNE() const { return ordering_NE_; }
   void clear() override;
   double flops() const override;
   double spops() const override;

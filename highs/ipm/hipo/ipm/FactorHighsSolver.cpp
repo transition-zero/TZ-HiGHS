@@ -1337,7 +1337,24 @@ Int FactorHighsSolver::setNla() {
     options_.nla = kHighsChooseString;
   }
 
-  if (options_.nla == kHipoAugmentedString) {
+  if (adopted_ && adopted_->keep_analysis) {
+    // restart on the same KKT pattern (Solver::restartObjectiveScaled): the
+    // structure, the choice and the symbolic of the previous solve stay
+    const bool on_AS = adopted_->keep_on_AS;
+    if (on_AS) {
+      kkt_.S = std::move(adopted_->symb_AS);
+      ordering_AS_ = adopted_->ordering_AS_final;
+      options_.nla = kHipoAugmentedString;
+    } else {
+      kkt_.S = std::move(adopted_->symb_NE);
+      ordering_NE_ = adopted_->ordering_NE;
+      options_.nla = kHipoNormalEqString;
+    }
+    adopted_.reset();
+    log_stream << textline("Newton system:") << (on_AS ? "AS" : "NE")
+               << " kept from the previous solve\n";
+
+  } else if (options_.nla == kHipoAugmentedString) {
     Int status = kkt_.buildASstructure();
     if (!status) status = analyseAS(kkt_.S);
     if (status == kErrorOverflow) {
