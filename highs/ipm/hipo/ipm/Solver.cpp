@@ -220,6 +220,9 @@ void Solver::runIpm() {
       makeStep();
       printOutput();
     }
+    // best_* in full from here on (polishDual, IPX and restarts change or
+    // replace the current iterate)
+    it_->settleBest();
     if (!restart && pendingNla()) restart = settleNla();
     if (!restart) break;
     restartFresh();
@@ -516,10 +519,14 @@ shouldTerminate Solver::prepareIter() {
 
   ++iter_;
 
+  // the best iterate is the one before the adjustment
+  if (it_->best_pending_ && model_.freeVarsWouldMove(it_->x)) it_->settleBest();
   const Int num_free_adjusted =
       model_.adjustFreeVars(it_->x, it_->xl, it_->xu, logger_);
 
-  it_->clearDir();
+  // no clearDir: a successful solve6x6 writes every entry of delta, and every
+  // failure clears it before solving again (solveNewtonSystem) or ends the
+  // iterations (handOffAfterNan); polishDual clears it itself
 
   LS_->clear();
 
@@ -554,9 +561,13 @@ void Solver::checkAbsorbedRows(bool diag_cached) {
   // rows with a residual above the tolerance: without one, the count below
   // is zero whatever the diagonal is
   bool large_residual = false;
-  for (Int i = 0; i < m_; ++i)
-    large_residual |= std::abs(it_->res.r1[i]) >
-                      options_.feasibility_tol * (1.0 + std::abs(model_.b()[i]));
+  for (Int i = 0; i < m_; ++i) {
+    if (std::abs(it_->res.r1[i]) >
+        options_.feasibility_tol * (1.0 + std::abs(model_.b()[i]))) {
+      large_residual = true;
+      break;
+    }
+  }
   // speed only: the next step computes the diagonal in its pass over A while
   // the residual stays large
   absorbed_large_residual_ = large_residual;
@@ -602,6 +613,7 @@ isFailure Solver::predictor() {
 
   if (checkInterrupt()) return true;
 
+  guard_alpha_valid_ = false;
   sigmaAffine();
   it_->residual56(sigma_);
 
@@ -1006,7 +1018,95 @@ void Solver::recoverDirection(NewtonDir& delta, const Residuals& rhs) {
   const std::vector<double>& res5 = rhs.r5;
   const std::vector<double>& res6 = rhs.r6;
 
-  if (it_->parallelRefine() && !model_.qp()) {
+  if (!model_.qp() && recover_sum_) {
+    // refine's trial direction sum = base + delta (same expressions as the
+    // entrywise add after recovering delta: an entry of delta without its
+    // bound is 0.0), with its infinity norm and finiteness per block; the
+    // bound entries of delta are not written
+    NewtonDir& sum = *recover_sum_;
+    const NewtonDir& base = *recover_base_;
+    const Int col_blocks = std::max<Int>(
+        1, (n_ + kParallelRefineBlock - 1) / kParallelRefineBlock);
+    const Int row_blocks = std::max<Int>(
+        1, (m_ + kParallelRefineBlock - 1) / kParallelRefineBlock);
+    it_->preNormSlots(col_blocks + row_blocks);
+    it_->forBlocks(n_, [&](Int begin, Int end) {
+      double dn{};
+      bool fin = true;
+      for (Int i = begin; i < end; ++i) {
+        const double dx = delta.x[i];
+        const double vx = base.x[i] + dx;
+        sum.x[i] = vx;
+        dn = std::max(dn, std::fabs(vx));
+        fin &= std::isfinite(vx);
+        if (model_.hasLb(i)) {
+          const double dxl = dx - res2[i];
+          const double dzl = (res5[i] - zl[i] * dxl) / xl[i];
+          const double vxl = base.xl[i] + dxl;
+          const double vzl = base.zl[i] + dzl;
+          sum.xl[i] = vxl;
+          sum.zl[i] = vzl;
+          dn = std::max(dn, std::fabs(vxl));
+          dn = std::max(dn, std::fabs(vzl));
+          fin &= std::isfinite(vxl) & std::isfinite(vzl);
+        } else {
+          const double vxl = base.xl[i] + 0.0;
+          const double vzl = base.zl[i] + 0.0;
+          sum.xl[i] = vxl;
+          sum.zl[i] = vzl;
+          dn = std::max(dn, std::fabs(vxl));
+          dn = std::max(dn, std::fabs(vzl));
+          fin &= std::isfinite(vxl) & std::isfinite(vzl);
+        }
+      }
+      model_.forUbSegments(begin, end, [&](Int s0, Int s1, bool has_ub) {
+        if (has_ub) {
+          for (Int i = s0; i < s1; ++i) {
+            const double dxu = res3[i] - delta.x[i];
+            const double dzu = (res6[i] - zu[i] * dxu) / xu[i];
+            const double vxu = base.xu[i] + dxu;
+            const double vzu = base.zu[i] + dzu;
+            sum.xu[i] = vxu;
+            sum.zu[i] = vzu;
+            dn = std::max(dn, std::fabs(vxu));
+            dn = std::max(dn, std::fabs(vzu));
+            fin &= std::isfinite(vxu) & std::isfinite(vzu);
+          }
+        } else {
+          for (Int i = s0; i < s1; ++i) {
+            const double vxu = base.xu[i] + 0.0;
+            const double vzu = base.zu[i] + 0.0;
+            sum.xu[i] = vxu;
+            sum.zu[i] = vzu;
+            dn = std::max(dn, std::fabs(vxu));
+            dn = std::max(dn, std::fabs(vzu));
+            fin &= std::isfinite(vxu) & std::isfinite(vzu);
+          }
+        }
+      });
+      const Int slot = begin / kParallelRefineBlock;
+      it_->pre_blk_norm_[slot] = dn;
+      it_->pre_blk_finite_[slot] = fin;
+    });
+    it_->forBlocks(m_, [&](Int begin, Int end) {
+      double dn{};
+      bool fin = true;
+      for (Int i = begin; i < end; ++i) {
+        const double vy = base.y[i] + delta.y[i];
+        sum.y[i] = vy;
+        dn = std::max(dn, std::fabs(vy));
+        fin &= std::isfinite(vy);
+      }
+      const Int slot = col_blocks + begin / kParallelRefineBlock;
+      it_->pre_blk_norm_[slot] = dn;
+      it_->pre_blk_finite_[slot] = fin;
+    });
+    it_->preNormReduce(&sum);
+    info_.times[kRecoverTime] += clock.stop();
+    return;
+  }
+
+  if (!model_.qp()) {
     // the same direction, with its infinity norm and finiteness per block
     // (std::max(norm, nan) keeps norm, as in infNorm), for the fused
     // residuals + backward error of refine
@@ -1702,6 +1802,10 @@ bool Solver::shortStepGuard() {
     return false;
   double alpha_p, alpha_d;
   stepsToBoundary(alpha_p, alpha_d, it_->delta);
+  // the predictor's steps, for centralityCorrectors while delta is unchanged
+  guard_alpha_[0] = alpha_p;
+  guard_alpha_[1] = alpha_d;
+  guard_alpha_valid_ = true;
   if (std::min(alpha_p, alpha_d) >= kGuardAlpha) return false;
 
   const NewtonDir& d = it_->delta;
@@ -1726,6 +1830,8 @@ bool Solver::shortStepGuard() {
     }
   }
   if (added == 0) return false;
+  // the predictor is solved again
+  guard_alpha_valid_ = false;
   logger_.printInfo(
       "Short-step guard at iteration %d: steps %.1e/%.1e, %d columns (%d)\n",
       (int)iter_, alpha_p, alpha_d, (int)added, (int)guard_cols_.size());
@@ -1745,8 +1851,15 @@ void Solver::keepGuardColumns() {
 
 isFailure Solver::centralityCorrectors() {
   // compute stepsizes of current direction
+  // (computed by shortStepGuard for the same direction when it ran)
   double alpha_p_old, alpha_d_old;
-  stepsToBoundary(alpha_p_old, alpha_d_old, it_->delta);
+  if (guard_alpha_valid_) {
+    alpha_p_old = guard_alpha_[0];
+    alpha_d_old = guard_alpha_[1];
+  } else {
+    stepsToBoundary(alpha_p_old, alpha_d_old, it_->delta);
+  }
+  guard_alpha_valid_ = false;
 
   // work space kept between calls, zero before each solve as when freshly
   // allocated

@@ -792,8 +792,8 @@ void Iterate::residuals6x6Parallel(const NewtonDir& d) {
     const double* dxu = d.xu.data();
     const double* dzl = d.zl.data();
     const double* dzu = d.zu.data();
-    // norms of the block (std::max(norm, nan) keeps norm, as in infNorm)
-    double dn{}, in{}, rn{};
+    // norm of the block (std::max(norm, nan) keeps norm, as in infNorm)
+    double dn{};
     bool finite = true;
     const double* dv[5] = {dx, dxl, dxu, dzl, dzu};
     for (const double* v : dv)
@@ -801,17 +801,7 @@ void Iterate::residuals6x6Parallel(const NewtonDir& d) {
         dn = std::max(dn, std::fabs(v[i]));
         finite &= std::isfinite(v[i]);
       }
-    const double* iv[5] = {ires.r2.data(), ires.r3.data(), ires.r4.data(),
-                           ires.r5.data(), ires.r6.data()};
-    for (const double* v : iv)
-      for (Int i = begin; i < end; ++i) in = std::max(in, std::fabs(v[i]));
-    const double* rv[5] = {res.r2.data(), res.r3.data(), res.r4.data(),
-                           res.r5.data(), res.r6.data()};
-    for (const double* v : rv)
-      for (Int i = begin; i < end; ++i) rn = std::max(rn, std::fabs(v[i]));
-    blk_norms_[3 * block] = dn;
-    blk_norms_[3 * block + 1] = in;
-    blk_norms_[3 * block + 2] = rn;
+    blk_norms_[block] = dn;
     blk_finite_[block] = finite;
   };
 
@@ -819,25 +809,19 @@ void Iterate::residuals6x6Parallel(const NewtonDir& d) {
     const Int begin = block * kParallelRefineBlock;
     const Int end = std::min(m, begin + kParallelRefineBlock);
     const double* dy = d.y.data();
-    const double* r1 = ires.r1.data();
     residualRows(d, begin, end, abs_prod_A.data(), 0);
-    double dn{}, in{}, rn{};
+    double dn{};
     bool finite = true;
     for (Int i = begin; i < end; ++i) {
       dn = std::max(dn, std::fabs(dy[i]));
       finite &= std::isfinite(dy[i]);
     }
-    for (Int i = begin; i < end; ++i) in = std::max(in, std::fabs(r1[i]));
-    for (Int i = begin; i < end; ++i)
-      rn = std::max(rn, std::fabs(res.r1[i]));
     const Int b = col_blocks + block;
-    blk_norms_[3 * b] = dn;
-    blk_norms_[3 * b + 1] = in;
-    blk_norms_[3 * b + 2] = rn;
+    blk_norms_[b] = dn;
     blk_finite_[b] = finite;
   };
 
-  blk_norms_.resize(3 * (col_blocks + row_blocks));
+  blk_norms_.resize(col_blocks + row_blocks);
   blk_finite_.resize(col_blocks + row_blocks);
 
   highs::parallel::for_each(
@@ -860,13 +844,9 @@ void Iterate::residuals6x6Parallel(const NewtonDir& d) {
   dir_stats_valid = !model.qp();
   if (dir_stats_valid) {
     dir_norm = 0.0;
-    ires_norm = 0.0;
-    res_norm = 0.0;
     dir_finite = true;
     for (Int b = 0; b < col_blocks + row_blocks; ++b) {
-      dir_norm = std::max(dir_norm, blk_norms_[3 * b]);
-      ires_norm = std::max(ires_norm, blk_norms_[3 * b + 1]);
-      res_norm = std::max(res_norm, blk_norms_[3 * b + 2]);
+      dir_norm = std::max(dir_norm, blk_norms_[b]);
       dir_finite = dir_finite && blk_finite_[b];
     }
   }
@@ -1011,6 +991,7 @@ void Iterate::makeStep(double alpha_primal, double alpha_dual) {
 void Iterate::makeStepAndIndicators(double alpha_primal, double alpha_dual) {
   const HighsSparseMatrix& A = model.A();
   if (model.qp() || !A.isColwise()) {
+    settleBest();
     makeStep(alpha_primal, alpha_dual);
     residual1234();
     computeMu();
@@ -1025,10 +1006,21 @@ void Iterate::makeStepAndIndicators(double alpha_primal, double alpha_dual) {
   else
     bad_iter_ = 0;
 
+  // the current point is the best one: it moves to best_* and the step
+  // reads it from there (same values, so the same results)
+  step_from_best_ = best_pending_;
+  if (step_from_best_) rotateBest();
+
   if (parallelLarge()) {
     makeStepAndIndicatorsParallel(alpha_primal, alpha_dual);
     return;
   }
+  const double* x0 = step_from_best_ ? best_x.data() : x.data();
+  const double* xl0 = step_from_best_ ? best_xl.data() : xl.data();
+  const double* xu0 = step_from_best_ ? best_xu.data() : xu.data();
+  const double* y0 = step_from_best_ ? best_y.data() : y.data();
+  const double* zl0 = step_from_best_ ? best_zl.data() : zl.data();
+  const double* zu0 = step_from_best_ ? best_zu.data() : zu.data();
 
   // Every expression below is the one of makeStep (vectorAdd), residual1234
   // (HighsSparseMatrix::alphaProductPlusY), computeMu, dotProd, dualObj,
@@ -1051,7 +1043,7 @@ void Iterate::makeStepAndIndicators(double alpha_primal, double alpha_dual) {
   double yb{};
   double dy_y_max = 0.0;
   for (Int i = 0; i < m; ++i) {
-    y[i] = 1.0 * y[i] + alpha_dual * delta.y[i];
+    y[i] = 1.0 * y0[i] + alpha_dual * delta.y[i];
     finite &= std::isfinite(y[i]);
     yb += y[i] * b[i];
     const double r = std::abs(delta.y[i] / y[i]);
@@ -1110,11 +1102,11 @@ void Iterate::makeStepAndIndicators(double alpha_primal, double alpha_dual) {
   if (fold_absorbed) r4.resize(n);
 
   for (Int i = 0; i < n; ++i) {
-    const double xi = 1.0 * x[i] + alpha_primal * delta.x[i];
-    const double xli = 1.0 * xl[i] + alpha_primal * delta.xl[i];
-    const double xui = 1.0 * xu[i] + alpha_primal * delta.xu[i];
-    const double zli = 1.0 * zl[i] + alpha_dual * delta.zl[i];
-    const double zui = 1.0 * zu[i] + alpha_dual * delta.zu[i];
+    const double xi = 1.0 * x0[i] + alpha_primal * delta.x[i];
+    const double xli = 1.0 * xl0[i] + alpha_primal * delta.xl[i];
+    const double xui = 1.0 * xu0[i] + alpha_primal * delta.xu[i];
+    const double zli = 1.0 * zl0[i] + alpha_dual * delta.zl[i];
+    const double zui = 1.0 * zu0[i] + alpha_dual * delta.zu[i];
     x[i] = xi;
     xl[i] = xli;
     xu[i] = xui;
@@ -1290,6 +1282,7 @@ void Iterate::makeStepAndIndicatorsParallel(double alpha_primal,
   // rows: y step, finite test, largest finite |dy_i / y_i|
   {
     double* yp = y.data();
+    const double* y0 = step_from_best_ ? best_y.data() : y.data();
     const double* dy = delta.y.data();
     run_blocks(row_blocks, [&](Int block) {
       const Int begin = block * kParallelRefineBlock;
@@ -1297,7 +1290,7 @@ void Iterate::makeStepAndIndicatorsParallel(double alpha_primal,
       bool bfinite = true;
       double dy_y_max = 0.0;
       for (Int i = begin; i < end; ++i) {
-        yp[i] = 1.0 * yp[i] + alpha_dual * dy[i];
+        yp[i] = 1.0 * y0[i] + alpha_dual * dy[i];
         bfinite &= std::isfinite(yp[i]);
         const double r = std::abs(dy[i] / yp[i]);
         if (std::isfinite(r)) dy_y_max = std::max(dy_y_max, r);
@@ -1322,6 +1315,11 @@ void Iterate::makeStepAndIndicatorsParallel(double alpha_primal,
     const HighsInt* A_index = A.index_.data();
     const double* A_value = A.value_.data();
     const double* yp = y.data();
+    const double* x0 = step_from_best_ ? best_x.data() : x.data();
+    const double* xl0 = step_from_best_ ? best_xl.data() : xl.data();
+    const double* xu0 = step_from_best_ ? best_xu.data() : xu.data();
+    const double* zl0 = step_from_best_ ? best_zl.data() : zl.data();
+    const double* zu0 = step_from_best_ ? best_zu.data() : zu.data();
     std::fill(block_finite.begin(), block_finite.end(), 1);
     run_blocks(col_blocks, [&](Int block) {
       const Int begin = block * kParallelRefineBlock;
@@ -1337,11 +1335,11 @@ void Iterate::makeStepAndIndicatorsParallel(double alpha_primal,
         for (HighsInt el = A_start[i]; el < A_start[i + 1]; ++el)
           r4i += alpha * A_value[el] * yp[A_index[el]];
 
-        const double xi = 1.0 * x[i] + alpha_primal * delta.x[i];
-        const double xli = 1.0 * xl[i] + alpha_primal * delta.xl[i];
-        const double xui = 1.0 * xu[i] + alpha_primal * delta.xu[i];
-        const double zli = 1.0 * zl[i] + alpha_dual * delta.zl[i];
-        const double zui = 1.0 * zu[i] + alpha_dual * delta.zu[i];
+        const double xi = 1.0 * x0[i] + alpha_primal * delta.x[i];
+        const double xli = 1.0 * xl0[i] + alpha_primal * delta.xl[i];
+        const double xui = 1.0 * xu0[i] + alpha_primal * delta.xu[i];
+        const double zli = 1.0 * zl0[i] + alpha_dual * delta.zl[i];
+        const double zui = 1.0 * zu0[i] + alpha_dual * delta.zu[i];
         x[i] = xi;
         xl[i] = xli;
         xu[i] = xui;
@@ -1526,12 +1524,8 @@ void Iterate::saveBest(double feas_tol, double opt_tol, Int iter) {
 
   if (excess < best_excess ||
       (excess == best_excess && violation < best_violation)) {
-    best_x = x;
-    best_xl = xl;
-    best_xu = xu;
-    best_y = y;
-    best_zl = zl;
-    best_zu = zu;
+    // no copy: see best_pending_
+    best_pending_ = true;
     best_violation = violation;
     best_excess = excess;
     best_iter = iter;
@@ -1539,7 +1533,36 @@ void Iterate::saveBest(double feas_tol, double opt_tol, Int iter) {
   }
 }
 
+void Iterate::settleBest() {
+  if (!best_pending_) return;
+  best_x = x;
+  best_xl = xl;
+  best_xu = xu;
+  best_y = y;
+  best_zl = zl;
+  best_zu = zu;
+  best_pending_ = false;
+}
+
+void Iterate::rotateBest() {
+  assert(best_pending_);
+  best_x.resize(x.size());
+  best_xl.resize(xl.size());
+  best_xu.resize(xu.size());
+  best_y.resize(y.size());
+  best_zl.resize(zl.size());
+  best_zu.resize(zu.size());
+  x.swap(best_x);
+  xl.swap(best_xl);
+  xu.swap(best_xu);
+  y.swap(best_y);
+  zl.swap(best_zl);
+  zu.swap(best_zu);
+  best_pending_ = false;
+}
+
 void Iterate::saveFallback() {
+  settleBest();
   fallback_x = best_x;
   fallback_xl = best_xl;
   fallback_xu = best_xu;
@@ -1554,6 +1577,7 @@ void Iterate::saveFallback() {
 
 void Iterate::restoreFallback() {
   if (fallback_iter < 0) return;
+  best_pending_ = false;
   best_x = fallback_x;
   best_xl = fallback_xl;
   best_xu = fallback_xu;
@@ -1567,6 +1591,7 @@ void Iterate::restoreFallback() {
 }
 
 bool Iterate::resetBest(Int iter) {
+  settleBest();
   if (iter == best_iter) return false;
 
   invalidateStepCache();

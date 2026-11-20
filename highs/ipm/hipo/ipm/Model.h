@@ -119,6 +119,8 @@ class Model {
   // returns the number of bounds moved
   Int adjustFreeVars(std::vector<double>& x, std::vector<double>& xl,
                      std::vector<double>& xu, const Logger& logger);
+  // true iff adjustFreeVars(x, ...) would change a bound (and xl or xu)
+  bool freeVarsWouldMove(const std::vector<double>& x) const;
 
   void saveBounds();
   void resetBounds();

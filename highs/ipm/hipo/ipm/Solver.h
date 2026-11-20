@@ -105,12 +105,21 @@ class Solver {
   // whether every entry of the direction returned by the last refine is
   // finite, as found by residuals6x6 (1 yes, 0 no, -1 not known)
   int refine_dir_finite_ = -1;
+  // set by refine around the solve of a correction (LP): recoverDirection
+  // then writes *recover_sum_ = *recover_base_ + correction with its norm
+  // (pre_dir = recover_sum_) instead of the bound entries of the correction
+  const NewtonDir* recover_base_ = nullptr;
+  NewtonDir* recover_sum_ = nullptr;
   // work space of centralityCorrectors
   NewtonDir corrector_{0, 0};
   // rhs of the 2x2 system, kept between solves
   std::vector<double> res7_;
   // rhs of the normal equations and its work space, kept between solves
   std::vector<double> res8_, res8_temp_;
+  // steps to the boundary of the predictor direction, computed by
+  // shortStepGuard; valid until the predictor is solved again
+  double guard_alpha_[2] = {0.0, 0.0};
+  bool guard_alpha_valid_ = false;
 
   // Status of ipm iterations up to pd feas solution found (potentially using
   // ipx to refine, in which case the ipx status_ipm is converted to hipo

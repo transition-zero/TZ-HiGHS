@@ -686,6 +686,16 @@ Int Model::adjustFreeVars(std::vector<double>& x, std::vector<double>& xl,
   return num_adjusted;
 }
 
+bool Model::freeVarsWouldMove(const std::vector<double>& x) const {
+  // the tests of adjustFreeVars (a moved lower bound does not change the test
+  // of the upper one)
+  for (Int i : free_variables_)
+    if (x[i] < lower_[i] * kFreeVarsCloseRatio ||
+        x[i] > upper_[i] * kFreeVarsCloseRatio)
+      return true;
+  return false;
+}
+
 void Model::saveBounds() {
   best_lower_.resize(free_variables_.size());
   best_upper_.resize(free_variables_.size());

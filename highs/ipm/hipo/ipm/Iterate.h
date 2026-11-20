@@ -56,14 +56,14 @@ struct Iterate {
   std::vector<double> abs_prod_A, abs_prod_At;
   const NewtonDir* abs_prod_dir = nullptr;
   // Also by-products of residuals6x6 (parallel path, LP only; dir_stats_valid
-  // says whether they were computed by the last call): the infinity norms of
-  // the direction, of ires and of res (the same values as the maxima of
-  // infNorm over the blocks of each, as infNorm skips NaNs), and whether
-  // every entry of the direction is finite.
+  // says whether they were computed by the last call): the infinity norm of
+  // the direction (the same value as the maximum of infNorm over the blocks,
+  // as infNorm skips NaNs), and whether every entry of the direction is
+  // finite.
   bool dir_stats_valid = false;
   bool dir_finite = true;
-  double dir_norm = 0.0, ires_norm = 0.0, res_norm = 0.0;
-  // per block of residuals6x6Parallel: dir, ires, res norms and finiteness
+  double dir_norm = 0.0;
+  // per block of residuals6x6Parallel: dir norm and finiteness
   std::vector<double> blk_norms_;
   std::vector<char> blk_finite_;
 
@@ -101,6 +101,19 @@ struct Iterate {
   double best_excess = kHighsInf;
   Int best_iter = -1;
   std::vector<double> best_x, best_xl, best_xu, best_y, best_zl, best_zu;
+  // The current iterate is the best one and has not been copied: best_x, ...
+  // hold stale values (spare storage). The next makeStepAndIndicators writes
+  // the new point into them and swaps, so the current point becomes best_*
+  // without a copy; any other change of the current iterate, and any reader
+  // of best_*, calls settleBest() first, which copies.
+  bool best_pending_ = false;
+  void settleBest();
+  // makeStepAndIndicators with best_pending_: swap the current point into
+  // best_* (sizing the spare buffers); the step then reads the old point from
+  // best_* and writes the new one into x, ...
+  void rotateBest();
+  // set by makeStepAndIndicators: the old point is in best_*
+  bool step_from_best_ = false;
 
   // copy of the best iterate taken by saveFallback
   double fallback_violation = kHighsInf;
@@ -309,7 +322,11 @@ struct Iterate {
   // one pass over fixed blocks, for an LP direction d whose infinity norm is
   // inf_norm_delta; returns omega. Same values, bit for bit, as
   // residuals6x6 followed by computeOmega.
-  double residualsOmegaParallel(const NewtonDir& d, double inf_norm_delta);
+  // Without parallelRefine() the blocks run in turn on this thread, and the
+  // pass may stop as soon as the backward error is >= stop_at (the value
+  // returned then is only good for that test, and ires is incomplete).
+  double residualsOmegaParallel(const NewtonDir& d, double inf_norm_delta,
+                                double stop_at = kHighsInf);
 
   // The blocks of the backward error (Refine.cpp) on rows / columns
   // [begin, end); abs_A / abs_At hold |A|*|dx| / |A^T|*|dy| at index i - off.

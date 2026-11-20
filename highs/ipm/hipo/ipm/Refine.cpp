@@ -39,8 +39,9 @@ void Solver::refine(NewtonDir& delta, double tol, Int max_iter) {
     it_->bound_cols_valid = true;
   }
 
-  // fused residuals + backward error when the norm of delta is known
-  const bool fused_ok = it_->parallelRefine() && !model_.qp();
+  // fused residuals + backward error when the norm of delta is known (LP;
+  // over the blocks in parallel with parallelRefine(), else in turn)
+  const bool fused_ok = !model_.qp();
   double omega{};
   if (fused_ok && it_->pre_dir == &delta) {
     clock.start();
@@ -71,13 +72,28 @@ void Solver::refine(NewtonDir& delta, double tol, Int max_iter) {
 
     // solve6x6 overwrites every entry of correction when it succeeds and
     // none when it fails; then correction is zero, as when it was cleared
-    // before the solve
+    // before the solve. On the fused path its recoverDirection writes temp =
+    // delta + correction with the norm of temp, and not the bound entries
+    // of correction, which nothing else reads.
+    if (fused_ok) {
+      recover_base_ = &delta;
+      recover_sum_ = &temp;
+    }
     solve6x6(correction, it_->ires);
+    recover_base_ = nullptr;
+    recover_sum_ = nullptr;
     if (info_.error) correction.clear();
 
     int temp_finite = -1;
     old_omega = omega;
-    if (fused_ok) {
+    if (fused_ok && it_->pre_dir == &temp) {
+      // the step is rejected as soon as omega(temp) >= old_omega is certain
+      clock.start();
+      omega = it_->residualsOmegaParallel(temp, it_->pre_norm, old_omega);
+      info_.times[kRefinementResTime] += clock.stop();
+      temp_finite = it_->pre_finite ? 1 : 0;
+      it_->pre_dir = nullptr;
+    } else if (fused_ok) {
       // temp = delta + correction with its norm and finiteness, then the
       // fused residuals + backward error
       // at least one slot each: forBlocks calls f(0, 0) on an empty range
@@ -129,7 +145,7 @@ void Solver::refine(NewtonDir& delta, double tol, Int max_iter) {
       it_->preNormReduce(&temp);
 
       clock.start();
-      omega = it_->residualsOmegaParallel(temp, it_->pre_norm);
+      omega = it_->residualsOmegaParallel(temp, it_->pre_norm, old_omega);
       info_.times[kRefinementResTime] += clock.stop();
       temp_finite = it_->pre_finite ? 1 : 0;
       it_->pre_dir = nullptr;
@@ -458,7 +474,8 @@ double Solver::computeOmega(const NewtonDir& delta, double stop_at) const {
 // as the two passes; the backward error is a maximum over the entries, so the
 // order of the chunks and blocks does not matter.
 double Iterate::residualsOmegaParallel(const NewtonDir& d,
-                                       double inf_norm_delta) {
+                                       double inf_norm_delta,
+                                       double stop_at) {
   const Int m = model.m();
   const Int n = model.n();
   assert(Rd || m == 0);
@@ -469,6 +486,37 @@ double Iterate::residualsOmegaParallel(const NewtonDir& d,
   const Int chunk = kResidualOmegaChunk;
   const Int col_blocks = (n + kParallelRefineBlock - 1) / kParallelRefineBlock;
   const Int row_blocks = (m + kParallelRefineBlock - 1) / kParallelRefineBlock;
+
+  if (!parallelRefine()) {
+    // the same blocks in turn; omega_1 and omega_2 only grow and floating
+    // point addition is monotone, so a partial omega_1 + omega_2 >= stop_at
+    // proves that the full one is >= stop_at (as in computeOmega)
+    abs_prod_dir = nullptr;
+    double abs_buf[kResidualOmegaChunk];
+    double o1 = 0.0, o2 = 0.0;
+    for (Int block = 0; block < col_blocks + row_blocks; ++block) {
+      if (block < col_blocks) {
+        const Int begin = block * kParallelRefineBlock;
+        const Int end = std::min(n, begin + kParallelRefineBlock);
+        for (Int s = begin; s < end; s += chunk) {
+          const Int e = std::min(end, s + chunk);
+          residualCols(d, s, e, abs_buf, s);
+          omegaCols(d, inf_norm_delta, s, e, abs_buf, s, o1, o2);
+        }
+      } else {
+        const Int begin = (block - col_blocks) * kParallelRefineBlock;
+        const Int end = std::min(m, begin + kParallelRefineBlock);
+        for (Int s = begin; s < end; s += chunk) {
+          const Int e = std::min(end, s + chunk);
+          residualRows(d, s, e, abs_buf, s);
+          omegaRows(d, inf_norm_delta, s, e, abs_buf, s, o1, o2);
+        }
+      }
+      if (stop_at < kHighsInf && o1 + o2 >= stop_at) break;
+    }
+    return o1 + o2;
+  }
+
   omega_blk_.assign(2 * (col_blocks + row_blocks), 0.0);
 
   highs::parallel::for_each(
