@@ -1,5 +1,8 @@
 #include "UpLookingSolver.h"
 
+#include <thread>
+
+#include "parallel/HighsSpinMutex.h"
 #include "ipm/hipo/auxiliary/Auxiliary.h"
 
 namespace hipo {
@@ -153,8 +156,7 @@ void UpLookingSolver::buildSchedule(const std::vector<double>& rowwork) {
   leafroot_.clear();
   subptr_.clear();
   subrows_.clear();
-  nchild_.clear();
-  pending_.reset();
+  toprows_.clear();
 
   const Int threads = highs::parallel::num_threads();
   if (threads <= 1 || n_ < 2) return;
@@ -174,11 +176,9 @@ void UpLookingSolver::buildSchedule(const std::vector<double>& rowwork) {
   const double cutoff = std::max(kParMinCutoff, total / (64.0 * threads));
 
   std::vector<Int> troot(n_, -1);
-  nchild_.assign(n_, 0);
   Int num_sub = 0;
   for (Int r = n_ - 1; r >= 0; --r) {
     const Int p = parent_[r];
-    if (p >= 0) ++nchild_[p];
     if (subwork[r] > cutoff) continue;  // top row
     if (p < 0 || subwork[p] > cutoff) {
       troot[r] = r;
@@ -188,22 +188,19 @@ void UpLookingSolver::buildSchedule(const std::vector<double>& rowwork) {
     }
   }
 
-  // leaf tasks: subtree roots first, then childless top rows
+  // subtree tasks, then the top rows in increasing order
   std::vector<Int> task_of_root(n_, -1);
   for (Int r = 0; r < n_; ++r)
     if (troot[r] == r) {
       task_of_root[r] = static_cast<Int>(leafroot_.size());
       leafroot_.push_back(r);
     }
-  Int num_top = 0;
   for (Int r = 0; r < n_; ++r)
-    if (subwork[r] > cutoff) {
-      ++num_top;
-      if (nchild_[r] == 0) leafroot_.push_back(r);
-    }
-  if (leafroot_.size() < 2 || num_top == 0) {
+    if (subwork[r] > cutoff) toprows_.push_back(r);
+  const Int num_top = static_cast<Int>(toprows_.size());
+  if (leafroot_.size() + toprows_.size() < 2 || num_top == 0) {
     leafroot_.clear();
-    nchild_.clear();
+    toprows_.clear();
     return;
   }
 
@@ -219,16 +216,37 @@ void UpLookingSolver::buildSchedule(const std::vector<double>& rowwork) {
       if (troot[r] >= 0) subrows_[pos[task_of_root[troot[r]]]++] = r;
   }
 
-  pending_.reset(new std::atomic<Int>[n_]);
   par_ = true;
 }
 
+template <int kMode>
+inline Int64 UpLookingSolver::slot(Int col, Int row) const {
+  // Position of the entry of row in column col (the serial next_[col]).
+  // kMode 2: wait until every earlier row of col has written its entry, ie
+  // until the next free slot of col is the one that belongs to row.
+  if (kMode != 2) return next_[col].load(std::memory_order_relaxed);
+  Int64 s = next_[col].load(std::memory_order_acquire);
+  for (Int spin = 0; rowsL_[s] != row; ++spin) {
+    if (spin < kSpinPause)
+      HighsSpinMutex::yieldProcessor();
+    else
+      std::this_thread::yield();
+    s = next_[col].load(std::memory_order_acquire);
+  }
+  return s;
+}
+
+template <int kMode>
 inline void UpLookingSolver::factorRow(Int row, const double* val,
                                        double* x) {
   // One row of the up-looking factorisation. It reads and writes only
   // columns in the etree subtree of row (and next_ of those columns), so rows
   // in disjoint subtrees can run concurrently. x must be zero on entry, and
   // is zero again on exit.
+  // kMode 0: serial loop. 1: row of a subtree task (publishes its entries).
+  // 2: top row (also waits for the earlier rows of each column it reads).
+  constexpr std::memory_order kStore =
+      kMode == 0 ? std::memory_order_relaxed : std::memory_order_release;
   const Int* rows = rowsT_.data();
   const Int* pat = pat_.data();
 
@@ -258,17 +276,18 @@ inline void UpLookingSolver::factorRow(Int row, const double* val,
       ++m;
 
     if (m == 1) {
+      const Int64 nx = slot<kMode>(col, row);
       double value = x[col];
       x[col] = 0.0;
       assert(rowsL_[ptrL_[col]] == col);
-      for (Int64 el = ptrL_[col] + 1; el < next_[col]; ++el)
+      for (Int64 el = ptrL_[col] + 1; el < nx; ++el)
         x[rowsL_[el]] -= valL_[el] * value;
 
       const double Dinv = valL_[ptrL_[col]];
-      valL_[next_[col]] = value * Dinv;
+      valL_[nx] = value * Dinv;
 
-      d -= value * valL_[next_[col]];
-      next_[col]++;
+      d -= value * valL_[nx];
+      next_[col].store(nx + 1, kStore);
       ++k;
       continue;
     }
@@ -276,13 +295,15 @@ inline void UpLookingSolver::factorRow(Int row, const double* val,
     // Same arithmetic in the same order for every x[i]: the triangle column
     // by column, then the shared rows once, subtracting in column order.
     const Int last = col + m - 1;
-    const Int64 nshared = next_[last] - ptrL_[last] - 1;
+    const Int64 nxlast = slot<kMode>(last, row);
+    const Int64 nshared = nxlast - ptrL_[last] - 1;
     double v[kMaxBlock];
     const double* L[kMaxBlock];
     for (Int j = 0; j < m; ++j) {
       const Int c = col + j;
       const Int64 base = ptrL_[c];
-      assert(next_[c] - base - 1 == m - 1 - j + nshared);
+      const Int64 nx = j == m - 1 ? nxlast : slot<kMode>(c, row);
+      assert(nx - base - 1 == m - 1 - j + nshared);
       double value = x[c];
       x[c] = 0.0;
       for (Int t = 1; t < m - j; ++t) {
@@ -293,10 +314,10 @@ inline void UpLookingSolver::factorRow(Int row, const double* val,
       L[j] = &valL_[base + m - j];
 
       const double Dinv = valL_[base];
-      valL_[next_[c]] = value * Dinv;
+      valL_[nx] = value * Dinv;
 
-      d -= value * valL_[next_[c]];
-      next_[c]++;
+      d -= value * valL_[nx];
+      next_[c].store(nx + 1, kStore);
     }
 
     // Four shared rows at a time, so that their dependency chains overlap.
@@ -342,7 +363,7 @@ inline void UpLookingSolver::factorRow(Int row, const double* val,
   regularisation_[row] = d - old_pivot;
 
   valL_[ptrL_[row]] = 1.0 / d;
-  next_[row]++;
+  next_[row].store(ptrL_[row] + 1, kStore);
 }
 
 void UpLookingSolver::factor(const std::vector<double>& val) {
@@ -363,42 +384,46 @@ void UpLookingSolver::factor(const std::vector<double>& val) {
   // L is computed as lower triangular. The diagonal of L is used to store D^-1.
   // The patterns of L and of its rows are computed in setup.
 
-  next_ = ptrL_;
+  if (!next_ || next_n_ != n_) {
+    next_.reset(new std::atomic<Int64>[n_]);
+    next_n_ = n_;
+  }
+  for (Int c = 0; c < n_; ++c)
+    next_[c].store(ptrL_[c], std::memory_order_relaxed);
 
   if (!par_ || highs::parallel::num_threads() <= 1) {
     x_.assign(n_, 0.0);
-    for (Int row = 0; row < n_; ++row) factorRow(row, val.data(), x_.data());
+    for (Int row = 0; row < n_; ++row)
+      factorRow<0>(row, val.data(), x_.data());
     return;
   }
 
-  // Row-DAG schedule. Each row does the same arithmetic as in the serial loop;
-  // next_[col] is advanced only by the ancestors of col, which run one after
-  // the other, so every entry lands in the same slot.
-  for (Int r = 0; r < n_; ++r)
-    pending_[r].store(nchild_[r], std::memory_order_relaxed);
-
+  // Wavefront schedule. Workers claim the subtree tasks, then the top rows
+  // in increasing order, from one counter. Subtree tasks never wait; a top
+  // row waits in each column for the earlier rows of that column, which
+  // were all claimed before it, so there is no deadlock. Each row does the
+  // same arithmetic as in the serial loop and every entry lands in the same
+  // slot, so L, D and the regularisation are unchanged.
   const Int num_sub = static_cast<Int>(subptr_.size()) - 1;
+  const Int total = num_sub + static_cast<Int>(toprows_.size());
   const double* v = val.data();
+  std::atomic<Int> claim{0};
+  const Int workers = std::min(highs::parallel::num_threads(), total);
 
   highs::parallel::for_each(
-      0, static_cast<Int>(leafroot_.size()),
-      [&](Int begin, Int end) {
+      0, workers,
+      [&](Int, Int) {
         thread_local std::vector<double> x_tl;
         if (x_tl.size() < static_cast<size_t>(n_)) x_tl.resize(n_, 0.0);
         double* x = x_tl.data();
-        for (Int t = begin; t < end; ++t) {
+        for (;;) {
+          const Int t = claim.fetch_add(1, std::memory_order_relaxed);
+          if (t >= total) break;
           if (t < num_sub) {
             for (Int64 i = subptr_[t]; i < subptr_[t + 1]; ++i)
-              factorRow(subrows_[i], v, x);
+              factorRow<1>(subrows_[i], v, x);
           } else {
-            factorRow(leafroot_[t], v, x);
-          }
-          // the last child to finish runs the parent
-          Int p = parent_[leafroot_[t]];
-          while (p >= 0 &&
-                 pending_[p].fetch_sub(1, std::memory_order_acq_rel) == 1) {
-            factorRow(p, v, x);
-            p = parent_[p];
+            factorRow<2>(toprows_[t - num_sub], v, x);
           }
         }
       },

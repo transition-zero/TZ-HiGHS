@@ -47,29 +47,35 @@ class UpLookingSolver : public LinearSolver {
   // {c} + struct(L(:,c+1)), so c and c+1 share all their off-diagonal rows
   std::vector<char> link_;
   std::vector<double> x_;          // factorisation work space
-  std::vector<Int64> next_;
+  // next free slot of each column (atomic: read by waiting top rows)
+  std::unique_ptr<std::atomic<Int64>[]> next_;
+  Int next_n_ = 0;
   double flops_;
 
-  // Row-DAG parallel schedule (pattern-only, built in setup).
+  // Parallel schedule (pattern-only, built in setup).
   // Row r depends only on rows in its etree subtree, so independent subtrees
   // can be factorised concurrently. Rows whose subtree work is below a cutoff
   // are grouped into serial subtree tasks; the rows above (top region) run as
-  // an etree DAG: a top row runs, on the thread of its last finished child,
-  // once all its children are done. The arithmetic of each row is unchanged.
+  // a wavefront: each top row waits, column by column, for the earlier rows of
+  // the column. The arithmetic of each row is unchanged.
   bool par_ = false;
-  std::vector<Int> leafroot_;   // leaf tasks: subtree root or childless top row
-  std::vector<Int64> subptr_;   // rows of leaf task i: subrows_[subptr_[i]..]
+  std::vector<Int> leafroot_;   // root of each subtree task
+  std::vector<Int64> subptr_;   // rows of subtree task i: subrows_[subptr_[i]..]
   std::vector<Int> subrows_;
-  std::vector<Int> nchild_;     // number of etree children of top rows
-  std::unique_ptr<std::atomic<Int>[]> pending_;
+  std::vector<Int> toprows_;    // top rows, increasing
   // minimum total row work (inner-loop multiply-adds) to factorise in parallel
   const double kParMinWork = 1e7;
   const double kParMinCutoff = 1e5;
   // maximum number of linked columns factorRow processes as one block
   static constexpr Int kMaxBlock = 16;
+  // spins with a pause before a waiting top row yields its thread
+  static constexpr Int kSpinPause = 256;
 
   void buildSchedule(const std::vector<double>& rowwork);
+  template <int kMode>
   inline void factorRow(Int row, const double* val, double* x);
+  template <int kMode>
+  inline Int64 slot(Int col, Int row) const;
 
   std::vector<double> as_buffer_;
 
