@@ -457,7 +457,7 @@ double Solver::computeOmega(const NewtonDir& delta, double stop_at) const {
             }
           }
         },
-        1);
+        it_->parvecGrain(col_blocks + row_blocks));
     for (Int block = 0; block < col_blocks + row_blocks; ++block) {
       omega_1 = std::max(omega_1, part_1[block]);
       omega_2 = std::max(omega_2, part_2[block]);
@@ -546,7 +546,7 @@ double Iterate::residualsOmegaParallel(const NewtonDir& d,
           omega_blk_[2 * block + 1] = o2;
         }
       },
-      1);
+      parvecGrain(col_blocks + row_blocks));
 
   // the products were not stored
   abs_prod_dir = nullptr;

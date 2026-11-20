@@ -190,6 +190,10 @@ const double kParallelRefineMinFlopsPerNnz = 500;
 // residual8), the nonzeros of A: below this one product takes about a
 // millisecond or less and the spawned tasks mostly spin
 const Int kParallelNEMinNnz = 1000000;
+// ... on factor-light models (refine_factor_heavy false, nnz(A) >= the
+// above), at most about this many tasks per pass: passes are short, and every
+// worker woken spins between them (3 keeps the process CPU near 1.1x)
+const Int kParallelVecLightTasks = 3;
 // static regularisation of the augmented system with FactorHighs
 const double kRegAugmentedFactorHighsPrimal = 1e-9;  // x block
 const double kRegAugmentedFactorHighsDual = 1e-8;    // y block

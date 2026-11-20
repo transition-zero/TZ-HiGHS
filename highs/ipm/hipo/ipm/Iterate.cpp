@@ -1,6 +1,7 @@
 #include "Iterate.h"
 
 #include <cmath>
+#include <cstdlib>
 #include <functional>
 
 #include "Parameters.h"
@@ -404,7 +405,7 @@ void Iterate::productRowsParallel(double alpha, const std::vector<double>& v,
           }
         }
       },
-      1);
+      parvecGrain(blocks));
 }
 
 void Iterate::buildRowCopy() {
@@ -660,9 +661,25 @@ void Iterate::getReg(LinearSolver& LS, const std::string& nla) {
   }
 }
 
+// Parallel vector passes on factor-light models with a large A as well
+static bool parvecLight() { return true; }
+
+// Task cap of the vector passes on factor-light models
+static Int parvecLightTasks() { return kParallelVecLightTasks; }
+
+Int Iterate::parvecGrain(Int blocks) const {
+  if (refine_factor_heavy) return 1;
+  const Int n = std::max<Int>(
+      1, std::min<Int>(parvecLightTasks(), highs::parallel::num_threads()));
+  return std::max<Int>(1, (blocks + n - 1) / n);
+}
+
 bool Iterate::parallelRefine() const {
-  return refine_factor_heavy && highs::parallel::num_threads() > 1 &&
-         model.A().numNz() >= kParallelRefineMinNnz;
+  const Int nnz = model.A().numNz();
+  const bool heavy =
+      refine_factor_heavy || (parvecLight() && nnz >= kParallelNEMinNnz);
+  return heavy && highs::parallel::num_threads() > 1 &&
+         nnz >= kParallelRefineMinNnz;
 }
 
 bool Iterate::parallelLarge() const {
@@ -837,7 +854,7 @@ void Iterate::residuals6x6Parallel(const NewtonDir& d) {
             row_block(block - col_blocks);
         }
       },
-      1);
+      parvecGrain(col_blocks + row_blocks));
 
   if (model.qp()) model.Q().alphaProductPlusY(model.sense(), d.x, ires.r4);
   abs_prod_dir = &d;
@@ -1273,13 +1290,13 @@ void Iterate::makeStepAndIndicatorsParallel(double alpha_primal,
   std::vector<char> block_finite(max_blocks, 1);
   std::vector<char> block_negative(max_blocks, 0);
 
-  auto run_blocks = [](Int blocks, const std::function<void(Int)>& f) {
+  auto run_blocks = [this](Int blocks, const std::function<void(Int)>& f) {
     highs::parallel::for_each(
         0, blocks,
         [&](Int start, Int end) {
           for (Int block = start; block < end; ++block) f(block);
         },
-        1);
+        parvecGrain(blocks));
   };
 
   // rows: y step, finite test, largest finite |dy_i / y_i|

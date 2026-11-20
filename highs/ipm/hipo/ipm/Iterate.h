@@ -1,6 +1,8 @@
 #ifndef HIPO_ITERATE_H
 #define HIPO_ITERATE_H
 
+#include <algorithm>
+#include <cstdlib>
 #include <vector>
 
 #include "Info.h"
@@ -299,8 +301,18 @@ struct Iterate {
 
   // Whether residuals6x6 and Solver::computeOmega run over fixed blocks in
   // parallel. Results are bitwise identical to the serial code.
+  // Also on factor-light models with nnz(A) >= kParallelNEMinNnz (off with
+  // HIPO_PARVEC_LIGHT=0).
   bool parallelRefine() const;
   bool refine_factor_heavy = false;
+
+  // Grain of the parallel vector passes over `blocks` fixed blocks. Factor-
+  // heavy models: one task per block. Factor-light models: at most about
+  // kParallelVecLightTasks tasks (HIPO_PARVEC_THREADS=N overrides, never
+  // above the thread count), so only a few workers are woken and spin
+  // between the short passes. Blocks are fixed, so results are bitwise
+  // identical for any grain.
+  Int parvecGrain(Int blocks) const;
 
   // Whether the products with A of makeStepAndIndicators and residual8 run
   // over fixed row/column blocks in parallel: only on the normal equations
@@ -372,7 +384,7 @@ struct Iterate {
             f(begin, std::min(len, begin + kParallelRefineBlock));
           }
         },
-        1);
+        parvecGrain(blocks));
   }
 
   void makeStep(double alpha_primal, double alpha_dual);

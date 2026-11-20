@@ -1286,7 +1286,7 @@ double Solver::stepToBoundary(const std::vector<double>& x,
           }
         }
       },
-      1);
+      it_->parvecGrain(blocks));
 
   bool ok = true;
   for (Int b = 0; b < blocks && ok; ++b) {
@@ -2132,7 +2132,7 @@ void Solver::stepsToBoundaryWeights(Int num_w, const double* w,
           block_ok[b] = in_range;
         }
       },
-      1);
+      it_->parvecGrain(blocks));
 
   bool ok = true;
   for (Int b = 0; b < blocks && ok; ++b) {
