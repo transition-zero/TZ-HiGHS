@@ -184,6 +184,7 @@ class Solver {
                        Int* cbasis, Int* vbasis) const;
   const Info& getInfo() const;
   void getOriginalDims(Int& num_row, Int& num_col) const;
+  bool isQp() const { return model_.qp(); }
 
   bool solved() const;
   bool stopped() const;

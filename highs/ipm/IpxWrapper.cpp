@@ -1202,7 +1202,8 @@ void getHipoNonVertexSolution(const HighsOptions& options, const HighsLp& lp,
                               const std::vector<char>& constraint_type,
                               const hipo::Solver& hipo,
                               const HighsModelStatus model_status,
-                              HighsSolution& highs_solution) {
+                              HighsSolution& highs_solution,
+                              const bool col_dual_from_row_dual) {
   std::vector<double> x(num_col);
   std::vector<double> xl(num_col);
   std::vector<double> xu(num_col);
@@ -1214,6 +1215,36 @@ void getHipoNonVertexSolution(const HighsOptions& options, const HighsLp& lp,
   hipo.getInteriorSolution(x, xl, xu, slack, y, zl, zu);
   ipxSolutionToHighsSolution(options, lp, rhs, constraint_type, num_col,
                              num_row, x, slack, y, zl, zu, highs_solution);
+
+  // Return the column duals of an optimal or unknown LP point as c - A^T y
+  // for the row duals returned. zl - zu differs from it by the solver's dual
+  // residual, and by A^T times the change from y to the returned row duals
+  // (sign-clipped inequality rows, slack duals of boxed rows); without a basis
+  // nothing removes that residual later. The exit certificate judges dual
+  // feasibility and the gap with c - A^T y, so this returns the point it
+  // certified.
+  if (!col_dual_from_row_dual) return;
+  if (model_status != HighsModelStatus::kOptimal &&
+      model_status != HighsModelStatus::kUnknown)
+    return;
+  if (hipo.isQp()) return;
+  std::vector<double>& col_dual = highs_solution.col_dual;
+  const std::vector<double>& row_dual = highs_solution.row_dual;
+  if ((HighsInt)col_dual.size() != lp.num_col_ ||
+      (HighsInt)row_dual.size() != lp.num_row_ ||
+      (HighsInt)lp.col_cost_.size() != lp.num_col_)
+    return;
+  for (HighsInt j = 0; j < lp.num_col_; ++j) col_dual[j] = lp.col_cost_[j];
+  const HighsSparseMatrix& a = lp.a_matrix_;
+  if (a.isColwise()) {
+    for (HighsInt j = 0; j < lp.num_col_; ++j)
+      for (HighsInt el = a.start_[j]; el < a.start_[j + 1]; ++el)
+        col_dual[j] -= a.value_[el] * row_dual[a.index_[el]];
+  } else {
+    for (HighsInt i = 0; i < lp.num_row_; ++i)
+      for (HighsInt el = a.start_[i]; el < a.start_[i + 1]; ++el)
+        col_dual[a.index_[el]] -= a.value_[el] * row_dual[i];
+  }
 }
 
 void reportSolveData(const HighsLogOptions& log_options,

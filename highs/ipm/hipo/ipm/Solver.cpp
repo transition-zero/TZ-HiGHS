@@ -2694,10 +2694,12 @@ isSuccess Solver::checkTerminationKkt() {
 
     if (!model_.lpOrig()) return false;
 
+    // Column duals zl - zu as the solver holds them (false): this check is a
+    // termination test and keeps its own measure of the dual residual
     getHipoNonVertexSolution(Hoptions_, *model_.lpOrig(), model_.n_orig(),
                              model_.m_orig(), model_.rhsOrig(),
                              model_.constraintsOrig(), *this, model_status,
-                             highs_solution);
+                             highs_solution, false);
 
     lpNoBasisKktCheck(model_status, highs_info, *model_.lpOrig(),
                       highs_solution, Hoptions_, "During HiPO solve");
@@ -2791,6 +2793,12 @@ bool Solver::exitCertificate(const char* where) {
           : nullptr;
   const double dual_tol = kAcceptDualResMult * options_.feasibility_tol;
   HighsInt num_implied_fail = 0;
+  // Stationarity of the column duals returned to HiGHS: their distance from
+  // z = c - A^T y, per column relative to its dual scale (the returned
+  // solution sets them to z, so this guards that the point certified is the
+  // point returned)
+  const bool have_col_dual = (HighsInt)sol.col_dual.size() == n;
+  double stat_res = have_col_dual ? 0.0 : inf;
   double pobj = lp->offset_;
   for (HighsInt j = 0; j < n; ++j) {
     const double lo = lp->col_lower_[j], hi = lp->col_upper_[j];
@@ -2802,6 +2810,9 @@ bool Solver::exitCertificate(const char* where) {
     const double zj = sense * z[j];
     const double dscale =
         1.0 + std::max(std::abs(lp->col_cost_[j]), atyabs[j]);
+    if (have_col_dual)
+      stat_res =
+          std::max(stat_res, std::abs(z[j] - sol.col_dual[j]) / dscale);
     if (lo <= -inf && zj > 0) dual_res = std::max(dual_res, zj / dscale);
     if (hi >= inf && zj < 0) dual_res = std::max(dual_res, -zj / dscale);
     const char imp = implied ? (*implied)[j] : 0;
@@ -2830,12 +2841,14 @@ bool Solver::exitCertificate(const char* where) {
 
   const double row_tol = kAcceptRowResMult * options_.feasibility_tol;
   const double gap_tol = kAcceptGapMult * options_.optimality_tol;
-  const bool ok = row_res <= row_tol && dual_res <= dual_tol && gap <= gap_tol;
+  const bool ok = row_res <= row_tol && dual_res <= dual_tol &&
+                  gap <= gap_tol && stat_res <= dual_tol;
   logger_.print(
       "HiPO exit certificate (%s): primal %.2e (abs %.2e, limit %.1e), "
-      "dual %.2e (limit %.1e), gap %.2e (limit %.1e): %s\n",
+      "dual %.2e (limit %.1e), gap %.2e (limit %.1e), returned column duals "
+      "%.2e: %s\n",
       where, row_res, row_res_abs, row_tol, dual_res, dual_tol, gap, gap_tol,
-      ok ? "pass" : "fail");
+      stat_res, ok ? "pass" : "fail");
   if (num_implied_fail)
     logger_.print("HiPO exit certificate (%s): %d columns dual infeasible "
                   "on bounds implied by presolve\n",
