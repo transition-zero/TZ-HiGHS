@@ -88,6 +88,27 @@ static lu_int lu_solve_ut_tiny(const lu_int nz_symb, const lu_int *pattern_symb,
     return nz;
 }
 
+/*
+ * Max-heap of row indices keyed by key[i]: restore the heap property below
+ * position hpos.
+ */
+static void lu_heap_sift_down(lu_int *heap, const lu_int nheap, lu_int hpos,
+                              const lu_int *key)
+{
+    const lu_int i = heap[hpos], ki = key[i];
+    lu_int child;
+    while ((child = 2*hpos+1) < nheap)
+    {
+        if (child+1 < nheap && key[heap[child+1]] > key[heap[child]])
+            child++;
+        if (key[heap[child]] <= ki)
+            break;
+        heap[hpos] = heap[child];
+        hpos = child;
+    }
+    heap[hpos] = i;
+}
+
 lu_int lu_solve_for_update(
     struct lu *this, const lu_int nrhs, const lu_int *irhs, const double *xrhs,
     lu_int *p_nlhs, lu_int *ilhs, double *xlhs, char trans)
@@ -393,15 +414,76 @@ lu_int lu_solve_for_update(
             /*
              * Sparse triangular solve with U.
              * Solution scattered into work, indices in ilhs[0..nz-1].
+             *
+             * Rows are first processed from a max-heap keyed by
+             * upos[i], the last position of row i in the pivot sequence,
+             * so the order is the one of the sequential sweep below. Only
+             * rows that receive a contribution enter the heap, and a row
+             * with |x| <= tiny starts no reach, so the work follows the
+             * numerical result and not the symbolic closure of the spike.
+             * If the heap exceeds heap_limit, the remaining rows (all in the
+             * heap or below them) are solved by the symbolic DFS as before.
              */
+            const lu_int *upos = this->upos;
+            const lu_int heap_limit = m/1000 + 100;
+            lu_int *heap = pattern;
+            lu_int nheap = nz, hpos, parent, last;
             M = ++this->marker;
-            top = lu_solve_symbolic(m, Ubegin, NULL, Uindex, nz, pattern,
-                                    pattern_symb, pstack, marked, M);
-            nz_symb = m-top;
-
-            nz = lu_solve_ut_tiny(nz_symb, pattern_symb+top, Ubegin, Uindex,
-                                  Uvalue, row_pivot, tiny, work, ilhs,
-                                  &Uflops);
+            for (n = 0; n < nheap; n++)
+                marked[heap[n]] = M;
+            for (n = nheap/2-1; n >= 0; n--)
+                lu_heap_sift_down(heap, nheap, n, upos);
+            nz = 0;
+            while (nheap > 0 && nheap <= heap_limit)
+            {
+                ipivot = heap[0];
+                last = heap[--nheap];
+                if (nheap > 0)
+                {
+                    heap[0] = last;
+                    lu_heap_sift_down(heap, nheap, 0, upos);
+                }
+                if (!work[ipivot])
+                    continue;
+                x = work[ipivot] /= row_pivot[ipivot];
+                Uflops++;
+                if (fabs(x) > tiny)
+                {
+                    for (pos = Ubegin[ipivot]; (i = Uindex[pos]) >= 0; pos++)
+                    {
+                        work[i] -= x * Uvalue[pos];
+                        Uflops++;
+                        if (marked[i] != M)
+                        {
+                            marked[i] = M;
+                            /* sift up */
+                            hpos = nheap++;
+                            while (hpos > 0)
+                            {
+                                parent = (hpos-1)/2;
+                                if (upos[heap[parent]] >= upos[i])
+                                    break;
+                                heap[hpos] = heap[parent];
+                                hpos = parent;
+                            }
+                            heap[hpos] = i;
+                        }
+                    }
+                    ilhs[nz++] = ipivot;
+                }
+                else
+                    work[ipivot] = 0.0;
+            }
+            if (nheap > 0)
+            {
+                M = ++this->marker;
+                top = lu_solve_symbolic(m, Ubegin, NULL, Uindex, nheap, heap,
+                                        pattern_symb, pstack, marked, M);
+                nz_symb = m-top;
+                nz += lu_solve_ut_tiny(nz_symb, pattern_symb+top, Ubegin,
+                                       Uindex, Uvalue, row_pivot, tiny, work,
+                                       ilhs+nz, &Uflops);
+            }
 
             /*
              * Permute solution into xlhs.

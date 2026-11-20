@@ -133,6 +133,10 @@ struct lu
     /* iwork0: size m workspace, zeroed */
     /* marked: size m workspace, 0 <= marked[i] <= @marker */
 
+    lu_int *upos;
+    /* upos[i]: last position of row i in pivotrow[0..pivotlen-1];
+       set by lu_build_factors, maintained by lu_update */
+
     /* pointers into xstore */
     double *work0;              /* size m workspace, zeroed */
     double *work1;              /* size m workspace, uninitialized */

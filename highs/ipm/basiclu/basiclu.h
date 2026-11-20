@@ -38,7 +38,7 @@ typedef int lu_int;
 
 /* size of istore */
 #define BASICLU_SIZE_ISTORE_1 1024
-#define BASICLU_SIZE_ISTORE_M 21
+#define BASICLU_SIZE_ISTORE_M 22
 
 /* size of xstore */
 #define BASICLU_SIZE_XSTORE_1 1024

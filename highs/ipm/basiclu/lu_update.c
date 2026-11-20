@@ -859,7 +859,11 @@ lu_int lu_update(struct lu *this, double xtbl)
 
     /* append row indices row_reach[0..nreach-1] to end of pivot sequence */
     put = this->pivotlen;
-    for (n = 0; n < nreach; n++) pivotrow[put++] = row_reach[n];
+    for (n = 0; n < nreach; n++)
+    {
+        this->upos[row_reach[n]] = put;
+        pivotrow[put++] = row_reach[n];
+    }
 
     /* append col indices col_reach[0..nreach-1] to end of pivot sequence */
     put = this->pivotlen;

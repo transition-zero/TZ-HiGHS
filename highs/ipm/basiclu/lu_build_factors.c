@@ -430,6 +430,8 @@ lu_int lu_build_factors(struct lu *this)
     }
 
     memcpy(this->p, pivotrow, m*sizeof(lu_int));
+    for (k = 0; k < m; k++)
+        this->upos[pivotrow[k]] = k;
 
     this->min_pivot = min_pivot;
     this->max_pivot = max_pivot;

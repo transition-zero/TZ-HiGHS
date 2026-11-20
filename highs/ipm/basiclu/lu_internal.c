@@ -148,6 +148,7 @@ lu_int lu_load(
     this->Lbegin_p              = iptr; iptr += m+1;
     this->Ubegin                = iptr; iptr += m+1;
     this->iwork0                = iptr; iptr += m;
+    this->upos                  = iptr; iptr += m;
 
     /* share istore memory for solve/update */
     this->pivotcol              = this->colcount_flink;

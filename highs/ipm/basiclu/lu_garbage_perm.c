@@ -49,5 +49,11 @@ void lu_garbage_perm(struct lu *this)
         memmove(pivotcol, pivotcol+put, m*sizeof(lu_int));
         memmove(pivotrow, pivotrow+put, m*sizeof(lu_int));
         this->pivotlen = m;
+
+        /* Positions moved, so rebuild upos (lu_solve_dense calls this
+           too, not only lu_update; a stale upos breaks the heap order of
+           the sparse U solve in lu_solve_for_update). */
+        for (put = 0; put < m; put++)
+            this->upos[pivotrow[put]] = put;
     }
 }
