@@ -1,7 +1,7 @@
 name: test-python-ubuntu
 
 # TZ-HiGHS: highspy with the extras from source, on pull requests; the
-# wheel workflow tests every Python version and Linux aarch64.
+# wheel workflow tests the released Python version(s).
 on:
   pull_request:
     paths-ignore:
@@ -19,7 +19,7 @@ jobs:
     strategy:
       matrix:
         os: [ubuntu-latest]
-        python: [3.12]
+        python: [3.13]
     steps:
       - uses: actions/checkout@v6
 

@@ -1,11 +1,10 @@
 name: sanitizers-cmake
 
-# TZ-HiGHS: on release tags (the fork adds threading) and on demand, not on
-# every pull request: the macOS and Debug sanitizer jobs are slow and costly
+# TZ-HiGHS: on demand, once before a release tag (the fork adds threading).
+# Private repo, paid runners: Linux RelWithDebInfo only (GCC, with and without
+# HiPO); clang, Debug and macOS jobs are off until the repo is public. macOS
+# ASan / TSan run locally at each export.
 on:
-  push:
-    tags:
-      - 'v*'
   workflow_dispatch:
 
 concurrency:
@@ -25,7 +24,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest]
-        config: [Debug, RelWithDebInfo]
+        config: [RelWithDebInfo]
         sanitizer: [Address, Thread, Leak]
     steps:
       - uses: actions/checkout@v6
@@ -56,75 +55,6 @@ jobs:
         shell: bash
         run: ctest --parallel --timeout 3000 --output-on-failure
 
-  clang:
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        # os: [ubuntu-latest, macos-latest]
-        os: [ubuntu-latest]
-        config: [Debug, RelWithDebInfo]
-        sanitizer: [Address, Thread, Leak]
-    steps:
-      - uses: actions/checkout@v6
-
-      - name: Create Build Environment
-        run: cmake -E make_directory ${{github.workspace}}/build
-
-      - name: Configure CMake and Build
-        shell: bash
-        working-directory: ${{github.workspace}}/build
-        run: |
-          # libstdc++ only annotates std::vector for ASan container-overflow
-          # detection when _GLIBCXX_SANITIZE_VECTOR is defined
-          EXTRA_FLAGS=""
-          if [ "${{ matrix.sanitizer }}" = "Address" ]; then
-            EXTRA_FLAGS="-DCMAKE_CXX_FLAGS=-D_GLIBCXX_SANITIZE_VECTOR"
-          fi
-          cmake $GITHUB_WORKSPACE -DCMAKE_BUILD_TYPE=${{ matrix.config }} -DDEBUG_MEMORY=${{ matrix.sanitizer }} -DALL_TESTS=ON -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ $EXTRA_FLAGS
-          cmake --build . -j2
-
-      - name: Run
-        working-directory: ${{github.workspace}}/build
-        shell: bash
-        run: ./bin/highs $GITHUB_WORKSPACE/check/instances/afiro.mps
-
-      - name: Test
-        working-directory: ${{github.workspace}}/build
-        shell: bash
-        run: ctest --parallel --timeout 3000 --output-on-failure
-
-  no_hipo_macos:
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest]
-        config: [Debug, RelWithDebInfo]
-        sanitizer: [Address, Thread]
-    steps:
-      - uses: actions/checkout@v6
-
-      - name: Create Build Environment
-        run: cmake -E make_directory ${{github.workspace}}/build
-
-      - name: Configure CMake and Build
-        shell: bash
-        working-directory: ${{github.workspace}}/build
-        run: |
-          cmake $GITHUB_WORKSPACE -DCMAKE_BUILD_TYPE=${{ matrix.config }} -DDEBUG_MEMORY=${{ matrix.sanitizer }} -DALL_TESTS=ON
-          cmake --build . -j3
-
-      - name: Run
-        working-directory: ${{github.workspace}}/build
-        shell: bash
-        run: ./bin/highs $GITHUB_WORKSPACE/check/instances/afiro.mps
-
-      - name: Test
-        working-directory: ${{github.workspace}}/build
-        shell: bash
-        run: ctest --parallel --timeout 3000 --output-on-failure
-
   hipo:
     runs-on: ${{ matrix.os }}
 
@@ -132,7 +62,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest]
-        config: [Debug, RelWithDebInfo]
+        config: [RelWithDebInfo]
         all_tests: [ON]
         sanitizer: [Address, Thread, Leak]
 
@@ -165,43 +95,6 @@ jobs:
         working-directory: ${{github.workspace}}/build
         run: |
           cmake --build . -j2
-
-      - name: Test executable
-        working-directory: ${{github.workspace}}/build
-        run: ./bin/highs --solver=hipo $GITHUB_WORKSPACE/check/instances/afiro.mps
-
-      - name: Test
-        working-directory: ${{github.workspace}}/build
-        run: ctest --parallel --timeout 3000 --output-on-failure
-
-  hipo_macos:
-    runs-on: ${{ matrix.os }}
-
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest]
-        config: [Debug, RelWithDebInfo]
-        sanitizer: [Address, Thread]
-
-    steps:
-      - uses: actions/checkout@v6
-
-      - name: Create Build Environment
-        run: cmake -E make_directory ${{github.workspace}}/build
-
-      - name: Configure CMake
-        working-directory: ${{github.workspace}}/build
-        run: |
-          cmake $GITHUB_WORKSPACE -DHIPO=ON \
-            -DCMAKE_BUILD_TYPE=${{ matrix.config }} \
-            -DDEBUG_MEMORY=${{ matrix.sanitizer }} \
-            -DALL_TESTS=ON
-
-      - name: Build
-        working-directory: ${{github.workspace}}/build
-        run: |
-          cmake --build . -j3
 
       - name: Test executable
         working-directory: ${{github.workspace}}/build
