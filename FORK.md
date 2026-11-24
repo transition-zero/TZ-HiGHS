@@ -7,7 +7,7 @@ This document lists every change the fork makes to upstream HiGHS. Each entry sa
 ## At a glance
 
 - **Base:** upstream release tag `v1.16.0` (`f3f113d230`). HiGHS version 1.16.0.
-- **Series:** 74 patches on branch `release/series`, followed by seven fork-only commits (packaging, CI, two docs commits, the Windows OpenBLAS build fix, a bell5 test value and the reduced CI targets). Each patch builds on its own and passes the HiPO unit tests. The full `check/` suite (169 tests) passes at the tip.
+- **Series:** 73 patches on branch `release/series`, followed by eight fork-only commits (packaging, CI, three docs commits, the Windows OpenBLAS build fix, a bell5 test value and the reduced CI targets). Each patch builds on its own and passes the HiPO unit tests. The full `check/` suite (169 tests) passes at the tip.
 - **Finding a patch:** each patch carries a `TZ-Patch: <slug>` trailer, and each entry below gives its slug in brackets after the title. `git log --grep='^TZ-Patch: <slug>$' release/series` finds the patch on any series tip; commit hashes change whenever the series is rebased.
 - **Fork version:** TZ-HiGHS 1.0.0 (`TZ_HIGHS_VERSION` in `Version.txt`). The log header says `Running HiGHS 1.16.0 (TZ-HiGHS 1.0.0)`. `highsVersion()` still returns `1.16.0`; the highspy / highspy_extras compatibility check uses `1.16.0+tz1.0.0`.
 - **Upstream status:** nothing has been submitted upstream yet. We are sharing this series with the HiGHS team first, and would like to agree with them which patches to offer upstream and in what form.
@@ -36,7 +36,7 @@ Netlib is small. It sits below most size thresholds in this series, so the paral
 
 ## The patches
 
-Patch numbers are stable identifiers: a number is never reused, and the gaps (4, 37) are patches that left the series (see "Keeping up with upstream").
+Patch numbers are stable identifiers: a number is never reused, and the gaps (4, 37, 73) are patches that left the series (see "Keeping up with upstream").
 
 Grouped by theme. The number is the position in the series (41–76 follow 40). Hashes are commits on `release/series`.
 
@@ -281,11 +281,6 @@ With the same cost gate as patch 56, the unscaled run ends at its first primal s
 *Gain:* 0.84 on the model where it fires; unchanged elsewhere.
 *Tests:* identical where the gate is off, including netlib.
 
-**73. hipo: bounded end-game rescue under the exit certificate** (`hipo-end-game-rescue`, U?)
-The exit certificate's limits are never below 1e-6. A point the certificate rejects gets a bounded rescue: repair iterations with crossover off, a capped IPX retry, also after a breakdown retry, and no restart from HiPO's starting point. If the rescue does not certify a point, the status is Unknown.
-*Gain:* correctness: six models that timed out now end with a certified Optimal; speed unchanged on the energy sets.
-*Tests:* changes statuses only on rejected points; identical on netlib.
-
 **74. hipo: return column duals consistent with the returned row duals** (`hipo-consistent-column-duals`, U)
 HiPO returns column duals c - Aᵀy for the row duals it returns, and the exit certificate checks them.
 *Gain:* correctness: dual residual 1.4e-6 to 1.5e-11 on an affected model; speed unchanged.
@@ -445,7 +440,7 @@ pip install "tz-highspy[extras]" --find-links https://github.com/transition-zero
 ## Open items
 
 - Large public models with a reproducible setup (Linux, OpenBLAS) for the paths netlib does not reach: patches 10, 11, 13, 15, 17, 18, 30–33, 36, 38, 39, 41, 42, 44–46, 49, 55–58, 63, 64, 70 and 72 (Linux x86-64 with AVX-512 for 72). Patches 56 and 71 also need a public model with very large costs. This is the check that could overturn the tuned constants, especially the 0.4 corrector threshold (patch 23) and the 1.3 NE/AS ratio (patch 15).
-- Unit tests for patches 73–76 (exit-certificate rescue, column duals, the relabel rule, `readSolutionFile`).
+- Unit tests for patches 74–76 (column duals, the relabel rule, `readSolutionFile`).
 - The netlib per-commit identity check for patches 54–76.
 - Unit tests for patch 3, and a public model that shows a false verdict for patch 5.
 - The cplex1 verdict change in patch 21.
@@ -459,3 +454,4 @@ Left the series so far:
 
 - **4. presolve: initial sweep's emptyCol adds cost * value to the offset**: upstream made the same fix (HiGHS issue 3545), so the patch was dropped at the rebase.
 - **37. basiclu: cached L' closure for btrans within a factorisation**: withdrawn. A later validation run showed it costing one model its optimal solve (time limit reached), so it was reverted.
+- **73. hipo: bounded end-game rescue under the exit certificate**: withdrawn. Its cap on the end game (a bounded retry, then Unknown) is a time-budget policy for benchmark runs, not for a release. Without it, a point the exit certificate rejects goes on to crossover as in patch 28.
