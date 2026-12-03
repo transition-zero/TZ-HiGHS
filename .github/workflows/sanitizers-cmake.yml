@@ -18,6 +18,9 @@ env:
   # libhighs.so; level 1 still reports globals whose sizes differ
   ASAN_OPTIONS: detect_odr_violation=1
 
+permissions:
+  contents: read
+
 jobs:
   gcc:
     runs-on: ${{ matrix.os }}

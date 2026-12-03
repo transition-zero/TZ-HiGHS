@@ -1,3 +1,5 @@
+/* Modified by TransitionZero for TZ-HiGHS, 2026: thread count in ctrl_t.
+ * See FORK.md and THIRD_PARTY_NOTICES.md. */
 /*
  * Copyright 1997, Regents of the University of Minnesota
  *

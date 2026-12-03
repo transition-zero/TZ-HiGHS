@@ -1,5 +1,5 @@
 /*
- * HiGHS addition: a small dedicated thread pool for METIS's RNG-free
+ * TZ-HiGHS addition (TransitionZero, 2026), part of the modified METIS: a small dedicated thread pool for METIS's RNG-free
  * kernels (CreateCoarseGraph). The pool runs only kernels whose output does
  * not depend on the thread count or on which thread runs which task, so the
  * ordering is identical for any number of threads. It is independent of the

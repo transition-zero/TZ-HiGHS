@@ -1,3 +1,5 @@
+/* Modified by TransitionZero for TZ-HiGHS, 2026: METIS_OPTION_NTHREADS.
+ * See FORK.md and THIRD_PARTY_NOTICES.md. */
 /**
   \file
   \brief This file contains various routines for dealing with options and ctrl_t.

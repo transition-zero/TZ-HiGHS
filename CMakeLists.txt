@@ -701,9 +701,18 @@ if(NOT BUILD_SHARED_LIBS)
 endif()
 
 if (NOT CMAKE_INSTALL_DOCDIR STREQUAL "" AND BUILD_CXX)
+  # TZ-HiGHS: LICENSE.txt, NOTICE, THIRD_PARTY_NOTICES.md and the third-party
+  # licence texts go in the CPack archives (component libs)
+  include(${PROJECT_SOURCE_DIR}/cmake/highs-licenses.cmake)
+  set(_highs_licenses_openblas)
+  if(HIPO AND BUILD_OPENBLAS)
+    set(_highs_licenses_openblas OPENBLAS)
+  endif()
+  highs_install_licenses(${PROJECT_SOURCE_DIR} ${CMAKE_INSTALL_DOCDIR}
+    ${_highs_licenses_openblas} COMPONENT libs)
+
   install(FILES
       README.md
-      LICENSE.txt
       AUTHORS
       CITATION.cff
       CODE_OF_CONDUCT.md

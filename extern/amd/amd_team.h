@@ -1,5 +1,6 @@
+/* Added by TransitionZero for TZ-HiGHS, 2026. See FORK.md. */
 /* ========================================================================= */
-/* === amd_team: helper threads for AMD's long inner scans (HiGHS) ========= */
+/* === amd_team: helper threads for AMD's long inner scans (TZ-HiGHS) ====== */
 /* ========================================================================= */
 
 /* A small team of spinning helper threads that AMD uses to split the inner

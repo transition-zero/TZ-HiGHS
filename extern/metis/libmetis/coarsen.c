@@ -1,3 +1,5 @@
+/* Modified by TransitionZero for TZ-HiGHS, 2026: block-parallel CreateCoarseGraph (METIS_OPTION_NTHREADS).
+ * See FORK.md and THIRD_PARTY_NOTICES.md. */
 /*!
 \file  
 \brief Functions for computing matchings during graph coarsening
