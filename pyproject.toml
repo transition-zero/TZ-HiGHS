@@ -15,11 +15,16 @@ name = "tz-highspy"
 version = "1.0.0+highs1.16.0"
 description = "TZ-HiGHS, an independent fork of HiGHS: pybind11 wrappers (import highspy)"
 authors = [{ name = "HiGHS developers", email = "highsopt@gmail.com" }]
+# TZ-HiGHS is maintained by TransitionZero: report fork problems to us, not to the HiGHS team
+maintainers = [{ name = "TransitionZero", email = "info@transitionzero.org" }]
 readme = "README.md"
-license = "MIT"
+license = "MIT AND Zlib"
 license-files = [
   "LICENSE.txt",
+  "NOTICE",
   "THIRD_PARTY_NOTICES.md",
+  "extern/pdqsort/license.txt",
+  "extern/zstr/LICENSE",
 ]
 
 requires-python = ">=3.9"

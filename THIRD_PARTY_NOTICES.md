@@ -18,6 +18,10 @@ The upstream source code is available at:
 
 To avoid compiling this code into HiGHS, use `-DHIPO=OFF` (the default value).
 
+TZ-HiGHS modifies AMD to parallelise its long inner scans: `amd.h` and `amd_2.c`
+are changed, and `amd_team.cpp` and `amd_team.h` are added. Each of these files
+says so in its header.
+
 ## cli
 
 The source code in `/extern/CLI11.hpp` is distributed under a license stated in the source code. Although the license is not named, the text appears to correspond to the [BSD-3 license](https://opensource.org/license/bsd-3-clause).
@@ -41,6 +45,23 @@ The upstream source code is available at:
  * https://github.com/KarypisLab/GKlib
 
 To avoid compiling this code into HiGHS, use `-DHIPO=OFF` (the default value).
+
+TZ-HiGHS modifies METIS to parallelise coarsening: `libmetis/coarsen.c`,
+`libmetis/options.c`, `libmetis/proto.h` and `libmetis/struct.h` are changed,
+and `libmetis/parallel.cpp` is added. Each of these files says so in its header.
+
+## openblas
+
+OpenBLAS is not in this repository. With `-DBUILD_OPENBLAS=ON` the build
+downloads OpenBLAS 0.3.30 from https://github.com/OpenMathLib/OpenBLAS and links
+it into the library (BLAS only: LAPACK is not built). The `tz-highspy-extras`
+wheels for Linux and Windows and the Linux and Windows CLI archives include it.
+It is distributed under the [BSD-3 license](https://opensource.org/license/bsd-3-clause),
+copied at `/extern/openblas/LICENSE`.
+
+The upstream source code is available at:
+
+ * https://github.com/OpenMathLib/OpenBLAS
 
 ## pdqsort
 
@@ -76,3 +97,10 @@ It was originally developed by Matei David.
 The upstream source code is available at:
 
  * https://github.com/mateidavid/zstr
+
+## Licence texts in the binaries
+
+The wheels and the CLI and library archives carry the full text of each licence
+that applies to the code they contain: `LICENSE.txt`, `NOTICE` and this file,
+with the third-party licences in `third_party/`. In a wheel they are in
+`.dist-info/licenses`; in the archives, in `share/doc/HIGHS`.

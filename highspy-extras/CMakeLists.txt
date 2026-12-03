@@ -22,3 +22,15 @@ install(TARGETS highs_extras
     RUNTIME DESTINATION highspy_extras
     LIBRARY DESTINATION highspy_extras
 )
+
+# TZ-HiGHS: licence texts of everything linked into the library go in the
+# wheel's .dist-info/licenses (OpenBLAS only where it is built in)
+if(DEFINED SKBUILD_METADATA_DIR)
+    include("${_PARENT_DIR}/cmake/highs-licenses.cmake")
+    set(_highs_licenses_openblas)
+    if(BUILD_OPENBLAS)
+        set(_highs_licenses_openblas OPENBLAS)
+    endif()
+    highs_install_licenses("${_PARENT_DIR}" "${SKBUILD_METADATA_DIR}/licenses"
+        ${_highs_licenses_openblas})
+endif()

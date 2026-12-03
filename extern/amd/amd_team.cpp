@@ -1,5 +1,6 @@
+/* Added by TransitionZero for TZ-HiGHS, 2026. See FORK.md. */
 /* ========================================================================= */
-/* === amd_team: helper threads for AMD's long inner scans (HiGHS) ========= */
+/* === amd_team: helper threads for AMD's long inner scans (TZ-HiGHS) ====== */
 /* ========================================================================= */
 
 /* See amd_team.h. A run publishes nt chunks under a new generation; the
