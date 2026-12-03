@@ -7,8 +7,8 @@ and is not endorsed by the HiGHS team.
 
 We are sharing all our changes with the HiGHS team and aim to offer every general
 improvement upstream. This fork makes them available to practitioners in the
-meantime for testing and makes it possible for us to include them into our
-open-source GUI Conductor.
+meantime for testing and makes it possible for us to include them in our
+GUI Conductor, which we plan to open source.
 
 - **Based on:** HiGHS 1.16.0, upstream release
   [`v1.16.0`](https://github.com/ERGO-Code/HiGHS/commit/f3f113d230429a8c0014b12ab0dd1a3847e58c55) (11 November 2026)
