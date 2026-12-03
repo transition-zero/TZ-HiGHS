@@ -17,9 +17,11 @@ open-source GUI Conductor.
 
 ## Install
 
-Wheels for Linux, macOS and Windows are attached to each
-[GitHub Release](https://github.com/transition-zero/TZ-HiGHS/releases).
-They are not published on PyPI.
+Wheels for Python 3.11 to 3.15 (including free-threaded 3.14t and 3.15t) on
+Linux (x86-64, aarch64), macOS (x86-64, arm64) and Windows (x86-64) are attached
+to each [GitHub Release](https://github.com/transition-zero/TZ-HiGHS/releases).
+They are not published on PyPI. For other Python versions or platforms, build
+from source (below).
 
 ```bash
 pip uninstall highspy highspy-extras

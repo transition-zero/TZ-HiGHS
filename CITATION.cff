@@ -1,5 +1,5 @@
 cff-version: 1.2.0
-message: 'If you use this software, please cite it as below'
+message: 'TZ-HiGHS is an independent fork of HiGHS (https://github.com/transition-zero/TZ-HiGHS). If you use it, please cite HiGHS as below.'
 authors:
 - given-names: Julian
   family-names: Hall

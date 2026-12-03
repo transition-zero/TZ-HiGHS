@@ -1,25 +1,28 @@
 ---
 name: Bug report
-about: Report unexpected behaviour or a crash
+about: Report a problem that TZ-HiGHS has and upstream HiGHS does not
 ---
 
-Please provide the following information where possible/relevant and check out [CONTRIBUTING.md](https://github.com/ERGO-Code/HiGHS/blob/master/CONTRIBUTING.md).
+Please reproduce the problem with upstream HiGHS first. If upstream has it too,
+report it to [HiGHS](https://github.com/ERGO-Code/HiGHS/issues) instead. See
+[CONTRIBUTING.md](https://github.com/transition-zero/TZ-HiGHS/blob/release/series/CONTRIBUTING.md).
 
-**What version of HiGHS and what language are you using?**
-Version: master/latest/v1.15.0/v1.14.0 etc.
-Language: C++/C/Python/C#/Fortran/Julia/Rust
+**TZ-HiGHS version**
+The first line of the log (`Running HiGHS ... (TZ-HiGHS ...)`) or `highspy.Highs().version()`.
 
-**Which solver are you using (e.g. LP, MIP, QP)**
+**Upstream HiGHS on the same model**
+Version, and the status and objective it reports.
 
-**What operating system (Linux, Windows, ...) and version?**
+**Solver and options**
+For example `solver=hipo`, `run_crossover=choose`, thread count, and any other options you set.
+
+**Platform**
+Operating system, CPU, Python version, and whether you installed a release wheel or built from source.
 
 **What did you do?**
-Steps to reproduce the behaviour:
+The model (or a public model that shows the same problem) and the steps to reproduce.
 
-**What did you expect to see**
+**What did you expect to see?**
 
 **What did you see instead?**
-
-Make sure you include information that can help us debug (full error message, model if possible).
-
-**Anything else we should know about your project / environment**
+Please attach the full solver log.

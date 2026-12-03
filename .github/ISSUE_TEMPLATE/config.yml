@@ -1,5 +1,8 @@
 blank_issues_enabled: false
 contact_links:
-  - name: Modelling / Usage problem
-    url: https://github.com/ERGO-Code/HiGHS/discussions
-    about: Need help modelling or using HiGHS? Please use Discussions rather than opening an issue.
+  - name: Problem that upstream HiGHS has too
+    url: https://github.com/ERGO-Code/HiGHS/issues
+    about: If upstream HiGHS shows the same problem, please report it to HiGHS. Issues here are for problems only TZ-HiGHS has.
+  - name: Using HiGHS
+    url: https://ergo-code.github.io/HiGHS/
+    about: TZ-HiGHS has the same API and options as HiGHS (plus hipo_scaling_implied_bounds); see the HiGHS documentation.
