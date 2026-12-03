@@ -1,8 +1,12 @@
 name: test-python-macos
 
-# TZ-HiGHS: highspy with the extras from source. Private repo, paid runners:
-# macOS on demand only (Linux and Windows run on pull requests).
+# TZ-HiGHS: highspy with the extras from source, on pull requests; the
+# wheel workflow tests every Python version.
 on:
+  pull_request:
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
   workflow_dispatch:
 
 concurrency:
@@ -15,7 +19,7 @@ jobs:
     strategy:
       matrix:
         os: [macos-latest]
-        python: [3.13]
+        python: [3.12]
     steps:
       - uses: actions/checkout@v6
       - name: Install correct python version
