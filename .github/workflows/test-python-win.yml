@@ -1,7 +1,7 @@
 name: test-python-win
 
 # TZ-HiGHS: highspy with the extras from source, on pull requests; the
-# wheel workflow tests the released Python version(s).
+# wheel workflow tests every Python version.
 on:
   pull_request:
     paths-ignore:
@@ -20,7 +20,7 @@ jobs:
       matrix:
         # os: [self-hosted]
         os: [windows-2022]
-        python: [3.13]
+        python: [3.12]
     steps:
       - uses: actions/checkout@v6
       - name: Install correct python version

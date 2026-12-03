@@ -52,8 +52,6 @@ jobs:
           ctest --parallel --timeout 300 --output-on-failure -C Release
 
   macos:
-    # TZ-HiGHS (private repo, paid runners): macOS on demand only
-    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
     strategy:
       fail-fast: false

@@ -1,7 +1,8 @@
 <!--
-Thank you for contributing to HiGHS!
+Thank you for contributing to TZ-HiGHS!
 
-Please make sure this PR targets the `latest` branch, not `master`.
+Please open an issue first so we can agree the change, and target the
+`release/series` branch. See CONTRIBUTING.md.
 -->
 
 ## Description
@@ -10,11 +11,11 @@ Please make sure this PR targets the `latest` branch, not `master`.
 
 ## Checklist
 
-- [ ] I have read the [contributing guidelines](https://github.com/ERGO-Code/HiGHS/blob/latest/CONTRIBUTING.md)
-- [ ] This PR targets the `latest` branch
-- [ ] Tests are passing
-- [ ] Documentation was updated where relevant
-- [ ] This PR is not primarily AI-generated (per the AI contributions policy in CONTRIBUTING.md)
+- [ ] I have read the [contributing guidelines](https://github.com/transition-zero/TZ-HiGHS/blob/release/series/CONTRIBUTING.md)
+- [ ] This PR targets the `release/series` branch and makes one change
+- [ ] Tests in `check/` are added or updated, and passing
+- [ ] For a performance change: before and after wall times on public models, with hardware and thread counts, and whether results are bit-identical
+- [ ] Documentation (README.md, FORK.md) was updated where relevant
 
 <!-- Please uncomment if the PR closes a related issue. -->
 <!--
