@@ -14,7 +14,7 @@ version = "1.0.0+highs1.16.0"
 description = "TZ-HiGHS external dependencies extension for highspy (fork of highspy-extras)"
 authors = [{ name = "HiGHS developers", email = "highsopt@gmail.com" }]
 # TZ-HiGHS is maintained by TransitionZero: report fork problems to us, not to the HiGHS team
-maintainers = [{ name = "TransitionZero", email = "info@transitionzero.org" }]
+maintainers = [{ name = "TransitionZero" }]
 readme = "README.md"
 license = "MIT AND Apache-2.0 AND BSD-3-Clause"
 license-files = [
