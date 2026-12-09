@@ -168,6 +168,8 @@ class FHsolver {
   // Set the thread count passed to METIS, so that reorderMetis can run on a
   // thread outside the HiGHS scheduler (0: the scheduler's count)
   void setMetisThreads(Int nthreads) { metis_threads_ = nthreads; }
+  // setMetisThreads if set, else the scheduler's threads (1 if not running)
+  Int orderingThreads() const;
 
   // Set pivoting optins, on by default.
   // It uses a static variation of Bunch-Kaufman pivoting, with potential

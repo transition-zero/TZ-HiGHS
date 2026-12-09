@@ -147,6 +147,15 @@ static Int getFull(Int n, Int nz, const Int* rows, const Int* ptr,
                        full_rows_v);
 }
 
+// Threads for the orderings: setMetisThreads, else the HiGHS scheduler's.
+// FHsolver may be used without a running scheduler (on its own, before any
+// Highs solve), and then the calling thread has no worker deque: run serial.
+Int FHsolver::orderingThreads() const {
+  if (metis_threads_ > 0) return metis_threads_;
+  if (!HighsTaskExecutor::getThisWorkerDeque()) return 1;
+  return highs::parallel::num_threads();
+}
+
 Int FHsolver::reorderMetis(Int n, Int nz, const Int* rows, const Int* ptr,
                            Int* perm, bool full_matrix_0, Int seed) const {
   const Int *full_ptr, *full_rows;
@@ -173,8 +182,7 @@ Int FHsolver::reorderMetis(Int n, Int nz, const Int* rows, const Int* ptr,
 
   // threads for METIS's RNG-free kernels (dedicated pool inside METIS, not
   // HiGHS tasks); the ordering is identical for any thread count
-  options[METIS_OPTION_NTHREADS] =
-      metis_threads_ > 0 ? metis_threads_ : highs::parallel::num_threads();
+  options[METIS_OPTION_NTHREADS] = orderingThreads();
 
   std::vector<Int> iperm(n);
 
