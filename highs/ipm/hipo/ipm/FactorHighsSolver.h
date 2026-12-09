@@ -9,6 +9,7 @@
 #include <mutex>
 #include <string>
 
+#include "Control.h"
 #include "Info.h"
 #include "IpmData.h"
 #include "KktMatrix.h"
@@ -82,6 +83,7 @@ class FactorHighsSolver : public LinearSolver {
   const Logger& logger_;
   const Model& model_;
   Options& options_;
+  const Control& control_;
 
   std::vector<double> as_buffer_;
   // tree off, but its subtrees below the cutoff processed in parallel
@@ -122,11 +124,13 @@ class FactorHighsSolver : public LinearSolver {
   Int borderOrdering(const std::vector<Int>& rows, const std::vector<Int>& ptr,
                      Int* perm, Int& d) const;
   Int analyseNE(Symbolic& S);
+  // An analyse stopped by the time limit is a warning, otherwise an error
+  void printAnalyseFailure(const char* message) const;
 
  public:
   FactorHighsSolver(KktMatrix& kkt, Options& options, const Model& model,
                     const Regularisation& regul, Info& info, IpmData& record,
-                    const Logger& logger);
+                    const Logger& logger, const Control& control);
 
   Int factorAS(const std::vector<double>& scaling) override;
   Int factorNE(const std::vector<double>& scaling) override;
@@ -155,6 +159,7 @@ class FactorHighsSolver : public LinearSolver {
   void adoptNla(std::unique_ptr<NlaChoice> c) { adopted_ = std::move(c); }
   const std::string& orderingAS() const { return ordering_AS_; }
   const std::string& orderingNE() const { return ordering_NE_; }
+  void checkMemory() const override;
   void clear() override;
   double flops() const override;
   double spops() const override;

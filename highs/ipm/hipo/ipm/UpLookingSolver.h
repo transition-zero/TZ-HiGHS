@@ -1,6 +1,7 @@
 #ifndef HIPO_UP_LOOKING_SOLVER_H
 #define HIPO_UP_LOOKING_SOLVER_H
 
+#include "Control.h"
 #include "Info.h"
 #include "IpmData.h"
 #include "KktMatrix.h"
@@ -10,8 +11,12 @@
 #include <atomic>
 #include <memory>
 
-// Up-looking factorisation
-// Based on Tim Davis "Direct Methods for Sparse Linear Systems", cholmod, qdldl
+// Up-looking factorisation. The elimination tree comes from the extras library
+// (extern/qdldl). The row pattern and row factorisation kernels in
+// UpLookingSolver.cpp are adapted from QDLDL (https://github.com/osqp/qdldl,
+// Apache 2.0 license, see THIRD_PARTY_NOTICES.md) and modified by TZ-HiGHS
+// (blocked and parallel rows, fused forward solve). The algorithms are
+// described in T. Davis, "Direct Methods for Sparse Linear Systems", SIAM, 2006.
 
 namespace hipo {
 
@@ -47,6 +52,8 @@ class UpLookingSolver : public LinearSolver {
   // {c} + struct(L(:,c+1)), so c and c+1 share all their off-diagonal rows
   std::vector<char> link_;
   std::vector<double> x_;          // factorisation work space
+  // per row: entries of L scanned by its factorisation, plus two (setup)
+  std::vector<double> rowwork_;
   // next free slot of each column (atomic: read by waiting top rows)
   std::unique_ptr<std::atomic<Int64>[]> next_;
   Int next_n_ = 0;
@@ -110,17 +117,19 @@ class UpLookingSolver : public LinearSolver {
   IpmData& data_;
   const Regularisation& regul_;
   const Model& model_;
+  const Control& control_;
 
   void etreeAndCounts(const std::vector<Int>& ptr, const std::vector<Int>& rows,
                       std::vector<Int64>& colcount);
   void computeRowPatterns(std::vector<double>& rowwork);
-  void factor(const std::vector<double>& val, double* fy = nullptr);
+  Int factor(const std::vector<double>& val, double* fy = nullptr);
   // part: 1 forward, 2 diagonal + backward, 3 both
   void solve(std::vector<double>& x, int part = 3);
 
  public:
   UpLookingSolver(KktMatrix& kkt, Info& info, IpmData& data,
-                  const Regularisation& regul, const Model& model);
+                  const Regularisation& regul, const Model& model,
+                  const Control& control);
 
   Int factorAS(const std::vector<double>& scaling) override;
   Int factorNE(const std::vector<double>& scaling) override;

@@ -387,8 +387,9 @@ void Iterate::omegaCols(const NewtonDir& delta, double inf_norm_delta,
 }
 
 double Solver::computeOmega(const NewtonDir& delta, double stop_at) const {
-  // Evaluate iterative refinement progress. Based on "Solving sparse linear
-  // systems with sparse backward error", Arioli, Demmel, Duff.
+  // Evaluate iterative refinement progress, following the algorithms in
+  // "Solving sparse linear systems with sparse backward error", Arioli, Demmel,
+  // Duff.
 
   // |A| * |dx| and |A^T| * |dy| are computed by residuals6x6 in its pass over
   // A. If it was not called just before on this direction, compute them here.

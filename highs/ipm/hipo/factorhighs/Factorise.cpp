@@ -327,6 +327,11 @@ void Factorise::processSupernode(Int sn, CliqueStack* st, Int subtree_root) {
   const bool clique_on_stack = serial && sn != subtree_root;
 
   if (flag_stop_.load(std::memory_order_relaxed)) return;
+  // Called from parallel tasks, so the stop callback must be thread safe
+  if (FH_opt_.stopRequested()) {
+    flag_stop_.store(true, std::memory_order_relaxed);
+    return;
+  }
 
   if (parallel && serial_root_ && !serial_root_->empty() &&
       (*serial_root_)[sn]) {

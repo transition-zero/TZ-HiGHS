@@ -20,6 +20,7 @@
 #elif defined(__unix__)
 #include <unistd.h>
 #endif
+#include <new>
 
 #include "HighsExternalApi.h"
 #include "MemoryGuard.h"
@@ -28,6 +29,7 @@
 #include "ipm/hipo/auxiliary/Logger.h"
 #include "ipm/hipo/factorhighs/ReturnValues.h"
 #include "parallel/HighsParallel.h"
+#include "util/HighsAvailableMemory.h"
 #include "util/stringutil.h"
 
 namespace hipo {
@@ -76,7 +78,8 @@ static double physicalMemoryBytes() {
 FactorHighsSolver::FactorHighsSolver(KktMatrix& kkt, Options& options,
                                      const Model& model,
                                      const Regularisation& regul, Info& info,
-                                     IpmData& record, const Logger& logger)
+                                     IpmData& record, const Logger& logger,
+                                     const Control& control)
     : FH_{},
       kkt_{kkt},
       regul_{regul},
@@ -84,9 +87,26 @@ FactorHighsSolver::FactorHighsSolver(KktMatrix& kkt, Options& options,
       data_{record},
       logger_{logger},
       model_{model},
-      options_{options} {
+      options_{options},
+      control_{control} {
   FH_.setBlockSize(options.block_size);
   FH_.setLogger(&logger);
+  // Stop the ordering and factorisation if the time limit is reached. Only the
+  // time limit is checked, since the callback may run on a worker thread and
+  // must not throw.
+  FH_.setStopCallback(
+      [](void* data) -> int {
+        return static_cast<FactorHighsSolver*>(data)
+            ->control_.timeLimitReached();
+      },
+      this);
+}
+
+void FactorHighsSolver::printAnalyseFailure(const char* message) const {
+  if (control_.timeLimitReached())
+    logger_.printw("%s", message);
+  else
+    logger_.printe("%s", message);
 }
 
 void FactorHighsSolver::clear() {
@@ -506,6 +526,24 @@ static void discardInterruptedNE(NlaChoice& c, const KktMatrix& kkt,
   }
 }
 
+void FactorHighsSolver::checkMemory() const {
+  // storage() is the serial factorisation only, so allow a margin over it
+  const double margin = options_.getParallel(ParallelTechnique::kTree)
+                            ? kMemoryMarginParallelTree
+                            : kMemoryMarginSerial;
+  const double required = margin * kkt_.S.storage();
+  if (required < kMemoryCheckMinBytes && !availableMemoryBytesSetForTesting())
+    return;
+  const double available = availableMemoryBytes();
+  if (available < 0 || required <= available) return;
+  const double bytes_per_GB = 1024.0 * 1024.0 * 1024.0;
+  logger_.printw("HiPO requires %.1f GB but %.1f GB is available\n",
+                 required / bytes_per_GB, available / bytes_per_GB);
+  // Allocation can succeed and the process still be killed when the memory is
+  // used, so stop now. The caller handles this like any failed allocation
+  if (options_.stop_if_no_memory) throw HighsPredictedOutOfMemory();
+}
+
 Int FactorHighsSolver::chooseNla() {
   choice_.reset(new NlaChoice);
   NlaChoice& c = *choice_;
@@ -750,7 +788,7 @@ Int FactorHighsSolver::decideNla() {
     else
       status = kErrorAnalyse;
 
-    logger_.printe("Both NE and AS failed analyse phase\n");
+    printAnalyseFailure("Both NE and AS failed analyse phase\n");
   } else {
     // Total number of operations, given by dense flops and sparse indexing
     // operations, weighted with an empirical factor
@@ -1361,7 +1399,7 @@ Int FactorHighsSolver::setNla() {
       logger_.printe("AS requested, integer overflow\n");
       return kErrorOverflow;
     } else if (status) {
-      logger_.printe("AS requested, failed analyse phase\n");
+      printAnalyseFailure("AS requested, failed analyse phase\n");
       return kErrorAnalyse;
     }
     log_stream << textline("Newton system:") << "AS requested\n";
@@ -1373,7 +1411,7 @@ Int FactorHighsSolver::setNla() {
       logger_.printe("NE requested, integer overflow\n");
       return kErrorOverflow;
     } else if (status) {
-      logger_.printe("NE requested, failed analyse phase\n");
+      printAnalyseFailure("NE requested, failed analyse phase\n");
       return kErrorAnalyse;
     }
     log_stream << textline("Newton system:") << "NE requested\n";
