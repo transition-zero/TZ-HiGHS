@@ -18,6 +18,12 @@
 
 namespace ipx {
 
+// Threads of the HiGHS scheduler, or 1 if none is running: crossover can be
+// called (Highs::crossover) before any solve has started the scheduler.
+static Int SchedulerThreads() {
+    return HighsTaskExecutor::isRunning() ? highs::parallel::num_threads() : 1;
+}
+
 namespace {
 // Minimum work to split the tableau row product over the HiGHS scheduler:
 // columns (dense product) and estimated row nonzeros (sparse product).
@@ -302,7 +308,7 @@ void Basis::TableauRowProduct(const IndexedVector& btran, IndexedVector& row,
             is_sparse = false;
     }
 
-    const Int nthreads = highs::parallel::num_threads();
+    const Int nthreads = SchedulerThreads();
 
     if (is_sparse) {
         if (nthreads > 1 && nz_estimate >= kParRowMinSparse) {
