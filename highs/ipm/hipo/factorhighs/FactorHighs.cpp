@@ -211,8 +211,7 @@ static const Int kAmdHelpersMax = 2;
 static const double kAmdLongWork = 2e9;
 
 Int FHsolver::amdHelpers() const {
-  const Int threads =
-      metis_threads_ > 0 ? metis_threads_ : highs::parallel::num_threads();
+  const Int threads = orderingThreads();
   Int helpers = std::min<Int>(kAmdHelpersMax, threads - 1);
   return std::max<Int>(0, helpers);
 }
