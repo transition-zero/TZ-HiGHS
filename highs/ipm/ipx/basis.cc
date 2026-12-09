@@ -1116,7 +1116,7 @@ void Basis::PivotFixedVariablesOutOfBasis(const double* colweights, Info* info){
     control_.Debug() << Textline("Number of fixed variables basic:")
                   << remaining.size() << '\n';
 
-    const Int nthreads = highs::parallel::num_threads();
+    const Int nthreads = SchedulerThreads();
     control_.ResetPrintInterval();
     while (!remaining.empty()) {
         Int jb = remaining.back();
