@@ -21,6 +21,7 @@ function(highs_install_licenses root destination)
   set(_licenses
       "amd:extern/amd/License.txt"
       "cli11:extern/cli11/LICENSE"
+      "cupdlp:highs/pdlp/cupdlp/LICENSE"
       "metis:extern/metis/LICENSE.txt"
       "pdqsort:extern/pdqsort/license.txt"
       "rcm:extern/rcm/LICENSE"

@@ -141,6 +141,13 @@ under the [Apache 2.0 license](https://opensource.org/license/apache-2-0), whose
 full text is reproduced at the end of this file. The code has been modified for
 use in HiPO; the changes are listed in `/extern/qdldl/qdldl.h`.
 
+TZ-HiGHS also keeps a version of QDLDL's row pattern and row factorisation
+kernels in `/highs/ipm/hipo/ipm/UpLookingSolver.cpp`, modified to factorise
+blocks of rows and to run in parallel over the elimination tree. That file is
+compiled into the core library in every build, including `-DHIPO=OFF`, so the
+core library and the `tz-highspy` wheels contain code under the Apache 2.0
+license.
+
 Copyright 2018, Paul Goulart, Bartolomeo Stellato, Goran Banjac, The OSQP
 developers.
 

@@ -18,11 +18,12 @@ authors = [{ name = "HiGHS developers", email = "highsopt@gmail.com" }]
 # TZ-HiGHS is maintained by TransitionZero: report fork problems to us, not to the HiGHS team
 maintainers = [{ name = "TransitionZero" }]
 readme = "README.md"
-license = "MIT AND Zlib"
+license = "MIT AND Zlib AND Apache-2.0"
 license-files = [
   "LICENSE.txt",
   "NOTICE",
   "THIRD_PARTY_NOTICES.md",
+  "highs/pdlp/cupdlp/LICENSE",
   "extern/pdqsort/license.txt",
   "extern/zstr/LICENSE",
 ]
