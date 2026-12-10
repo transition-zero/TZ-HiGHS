@@ -6,13 +6,13 @@ How much faster TZ-HiGHS solves large LPs than HiGHS, how we measure it, and the
 
 | Model set | Models | Speed-up vs HiGHS 1.16.0 | Speed-up, models both solve | Solved: TZ-HiGHS / HiGHS | Slower or lost |
 |---|---|---|---|---|---|
-| [Unseen PyPSA-Eur](#unseen-pypsa-eur-models) models | 12 | **{{TODO}}** | {{TODO}} | {{TODO}} | {{TODO}} |
+| [PyPSA-Eur](#pypsa-eur-models) models | 12 | **4.6x** | 6.0x (7 models) | 9 / 8 | 1 lost |
 | [Scenario Builder](#scenario-builder-models) models | 8 | **5.9x** | 6.0x (7 models) | 8 / 7 | none |
 | [Mittelmann LP benchmark](#mittelmann-lp-benchmark) | 47 | **2.5x** | 2.4x (38 models) | 40 / 38 | 5 slower |
 
-Speed-up is the geometric mean of the per-model speed-ups (HiGHS time / TZ-HiGHS time), with a model that does not solve counted at the time limit, so the headline figure is a lower bound that HiGHS's timeouts and failures push up. The speed-up over the models both solvers solve leaves those out. The [method](#method) section explains this and the other choices. The PyPSA-Eur and Scenario Builder models come from separate runs; their sections give the details.
+Speed-up is the geometric mean of the per-model speed-ups (HiGHS time / TZ-HiGHS time), with a model that does not solve counted at the time limit, whether it timed out or stopped early without an optimal answer. The speed-up over the models both solvers solve leaves those out. The [method](#method) section explains this and the other choices. The PyPSA-Eur and Scenario Builder models come from separate runs; their sections give the details.
 
-TZ-HiGHS 1.0.0 is built on HiGHS 1.16.0, so the difference between the two columns of each table comes from the fork's patches alone ([FORK.md](FORK.md)).
+TZ-HiGHS 1.0.0 is built on HiGHS 1.16.0, so on the Mittelmann problems, which ran the 1.0.0 release, the difference between the two columns comes from the fork's patches alone ([FORK.md](FORK.md)). The PyPSA-Eur models ran an earlier development branch, whose upstream base is older than 1.16.0.
 
 We also ran the 27 LPs that [Open Energy Benchmark](#open-energy-benchmarks-hipo-timeouts) lists as HiPO timeouts: TZ-HiGHS solves 18 of them in under 75 minutes.
 
@@ -28,19 +28,50 @@ We also ran the 27 LPs that [Open Energy Benchmark](#open-energy-benchmarks-hipo
 
 **PyPSA-Eur and Scenario Builder models.** These were measured in separate runs, and the machine and settings above do not apply to them. Their sections describe how they were run.
 
-**Speed-up.** The geometric mean of the per-model speed-ups, HiGHS time / TZ-HiGHS time. A model that does not solve inside the time limit counts at the time limit, so a speed-up involving such a model is a lower bound, and a model neither solver solves counts as 1.0x. We also give the speed-up over the models that both solvers solve. This gives a short solve the same weight as a long one. Mittelmann's own pages use the shifted geometric mean of wall time instead (shift 10 s), which gives less weight to solves of a few seconds: on that measure the speed-ups are {{TODO}} on the unseen PyPSA-Eur models, 5.5x on the Scenario Builder models and 2.2x on the Mittelmann set.
+**Speed-up.** The geometric mean of the per-model speed-ups, HiGHS time / TZ-HiGHS time. A run that does not end with a solved model counts at the time limit, whether it timed out or stopped early (Unknown, a wrong answer, an error or out of memory), and a model neither solver solves counts as 1.0x. For a timeout this makes the speed-up a lower bound. For a run that stopped early it overstates the difference: when HiGHS stops early, the speed-up looks larger, and when TZ-HiGHS does, smaller. The tables give every status, so each case can be read off. We also give the speed-up over the models that both solvers solve. This gives a short solve the same weight as a long one. Mittelmann's own pages use the shifted geometric mean of wall time instead (shift 10 s), which gives less weight to solves of a few seconds: on that measure the speed-ups are 4.5x on the PyPSA-Eur models, 5.5x on the Scenario Builder models and 2.2x on the Mittelmann set.
 
 **Solved.** Optimal, and the solution passes HiGHS's own KKT check against the original model. A run that reports Optimal but fails the check counts as not solved.
 
 **Slower models.** Every model where TZ-HiGHS is more than 10 % slower, or loses a status that HiGHS reaches, is listed. None is left out.
 
-**Bias to be aware of.** The 12 Open Energy Benchmark models we developed TZ-HiGHS on are not reported here. Some of the Mittelmann problems, and one of the 27 [Open Energy Benchmark timeouts](#open-energy-benchmarks-hipo-timeouts), were used during development. {{TODO: were any Scenario Builder models, or close relatives such as pak-asset-2030 or apg-2030-tz-mod, in the development set?}} Gains on models we did not tune on may be smaller: on the Mittelmann set, the speed-up is 4.6x on the 12 problems we benchmarked on during development and 2.0x on the other 35.
+**Bias to be aware of.** The 12 Open Energy Benchmark models we developed TZ-HiGHS on are not reported here. Three of the 12 PyPSA-Eur models (Italy, Iberia and Nordic), some of the Mittelmann problems, and one of the 27 [Open Energy Benchmark timeouts](#open-energy-benchmarks-hipo-timeouts), were used during development. {{TODO: were any Scenario Builder models, or close relatives such as pak-asset-2030 or apg-2030-tz-mod, in the development set?}} Gains on models we did not tune on may differ: on the 9 PyPSA-Eur models we did not develop on, the speed-up is 6.6x; on the Mittelmann set, the speed-up is 4.6x on the 12 problems we benchmarked on during development and 2.0x on the other 35.
 
 **Measured on.** 9 December 2026.
 
-## Unseen PyPSA-Eur models
+## PyPSA-Eur models
 
-{{TODO: paste the table of 12 PyPSA-Eur models from the blog, with the setup (machine and threads, solver options, time limit, TZ-HiGHS build, date), solved counts and every slower model. Check each model against the PyPSA-Eur models in the development set: p1-it-20-1h-v125 (Italy, 20 nodes, hourly, 9,470,014 rows), p1-iberia-25-2h and p1-nordic-40-3h-w2019, each also in a permuted copy. The blog's "Italy, 20 nodes, hourly" row matches p1-it-20-1h-v125.}}
+12 European power-system models built with PyPSA-Eur (electricity only, 2030). Three of them, marked "dev", were in our development set; the other 9 were not used while developing TZ-HiGHS. To reproduce these results, [open an issue](https://github.com/transition-zero/TZ-HiGHS/issues) and we will share the models.
+
+These runs are older than the rest of this page and were set up differently:
+
+- **TZ-HiGHS:** our development branch around 18 to 20 November 2026, not the TZ-HiGHS 1.0.0 release. The Italy and Benelux times come from newer runs of that branch (20 November).
+- **HiGHS 1.16.0:** upstream commit `7631ec6`, which is the 1.16.0 release plus two commits that change only CI files.
+- **Settings:** `solver=hipo`, `run_crossover=off`, feasibility tolerances 1e-8, 8 threads, 2-hour time limit.
+- **Machines:** cloud VMs, but the two solvers did not run on the same VM for each model.
+
+Times in seconds; time limit 2 hours. A run that did not end with a solved model is counted at 7200 s.
+
+| Model | HiGHS 1.16.0 | TZ-HiGHS | Speed-up |
+|---|---|---|---|
+| Central & Eastern Europe | wrong answer | 98 | solved |
+| GB & Ireland | no answer | 215 | solved |
+| Italy (dev) | 2603 | 247 | 10.5x |
+| Balkans | 926 | 113 | 8.2x |
+| Europe, 75 regions | 3720 | 510 | 7.3x |
+| Europe, 50 regions | 1050 | 163 | 6.4x |
+| Baltic | 737 | 119 | 6.2x |
+| Benelux | 508 | 131 | 3.9x |
+| Iberia (dev) | 1214 | 442 | 2.7x |
+| Nordic (dev) | 909 | no answer | **not solved** |
+| Europe, 90 regions | no answer | no answer | – |
+| France | no answer | no answer | – |
+
+- Speed-up over all 12: **4.6x**, with every run that did not solve counted at 7200 s. Counted that way, Central & Eastern Europe contributes 73x, GB & Ireland 33x and Nordic 0.13x.
+- Over the 7 models both solve: 6.0x.
+- Over the 9 models we did not develop on: 6.6x (6.2x over the 5 of them both solve).
+- Solved: 9 of 12 against 8 of 12. Newly solved: Central & Eastern Europe, where HiGHS 1.16.0 returned an answer after 784 s that fails the check, and GB & Ireland.
+- **Not solved:** Nordic, which HiGHS 1.16.0 solves in 909 s. TZ-HiGHS's interior point method stalls close to the optimum on this model and returns no answer.
+- No model both solve is slower with TZ-HiGHS.
 
 ## Open Energy Benchmark's HiPO timeouts
 

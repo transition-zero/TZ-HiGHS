@@ -96,28 +96,32 @@ Per-patch detail, measured gains and tests are in [FORK.md](FORK.md).
 
 ## Benchmarks
 
-With HiPO, TZ-HiGHS 1.0.0 against HiGHS 1.16.0, the upstream release it is built on,
-on models we did not develop on (geometric mean of the per-model speed-ups; a model that
-does not solve counts at the time limit):
+With HiPO, TZ-HiGHS against HiGHS 1.16.0, the upstream release it is built on (geometric
+mean of the per-model speed-ups; a run that does not end with a solved model counts at the
+time limit):
 
 | Model set | Speed-up | Speed-up, models both solve | Solved: TZ-HiGHS / HiGHS |
 |---|---|---|---|
-| 12 unseen PyPSA-Eur models | **{{TODO}}** | {{TODO}} | {{TODO}} |
+| 12 PyPSA-Eur models | **4.6x** | 6.0x (7 models) | 9 / 8 |
 | 8 [Scenario Builder](https://builder.transitionzero.org/) power-system models (4-hour limit) | **5.9x** | 6.0x (7 models) | 8 / 7 |
 | 47 Mittelmann LPs (HiPO paper protocol) | **2.5x** | 2.4x (38 models) | 40 / 38 |
 
-Because models HiGHS does not solve count at the time limit, the first speed-up
-column is a lower bound that those timeouts push up. The second leaves them out.
-The Scenario Builder models come from separate runs with a 4-hour limit. Some of the
-Mittelmann LPs were used during development (4.6x on those, 2.0x on the rest). With the
+A run that does not solve counts at the time limit even when it stopped early, which
+moves the first column; the second leaves those models out. The Mittelmann LPs were run
+on TZ-HiGHS 1.0.0. The PyPSA-Eur models come from earlier runs of our development branch,
+and the Scenario Builder models from Scenario Builder's own runs with a 4-hour limit. Some of the models
+were used during development: 6.6x on the 9 PyPSA-Eur models we did not develop on,
+and 2.0x on the Mittelmann LPs we did not develop on (4.6x on those we did). With the
 shifted geometric mean of wall time that Mittelmann's pages use, the three speed-ups are
-{{TODO}}, 5.5x and 2.2x; [BENCHMARKS.md](BENCHMARKS.md#method) explains the difference.
+4.5x, 5.5x and 2.2x; [BENCHMARKS.md](BENCHMARKS.md#method) explains the difference.
 
 Some notable models:
 
 | Model | HiGHS 1.16.0 | TZ-HiGHS |
 |---|---|---|
-| {{TODO: two or three rows from the unseen PyPSA-Eur table}} | | |
+| PyPSA-Eur, Central & Eastern Europe | wrong answer | 98 s |
+| PyPSA-Eur, Europe, 75 regions | 62 min | 8.5 min |
+| PyPSA-Eur, Balkans | 15 min | 113 s |
 | Malaysia, grid regions, 2040 ([Scenario Builder](https://builder.transitionzero.org/)) | 2.3 hr | 111 s |
 
 Open Energy Benchmark lists 27 of the 127 LPs it ran with HiPO (HiGHS 1.12.0) as
@@ -126,10 +130,11 @@ It's a different HiGHS version, machine and settings, so not a like-for-like
 comparison, and the 27 are a mix of models we did and did not develop on; the details are in
 [BENCHMARKS.md](BENCHMARKS.md#open-energy-benchmarks-hipo-timeouts).
 
-Not everything is faster. {{TODO: slower PyPSA-Eur models, if any.}} On the Mittelmann
-set five problems are slower (qap15 takes 2.4x as long, square41 1.5x, stormG2_1000
-1.4x, L1_sixm1000obs 1.2x, L1_sixm250obs 1.1x). TZ-HiGHS loses no model that HiGHS
-1.16.0 solves. Peak memory is about 1.2x HiGHS's on the Mittelmann problems both solve.
+Not everything is faster. TZ-HiGHS gives no answer on the PyPSA-Eur Nordic model, which
+HiGHS 1.16.0 solves in 909 s. On the Mittelmann set five problems are slower (qap15
+takes 2.4x as long, square41 1.5x, stormG2_1000 1.4x, L1_sixm1000obs 1.2x,
+L1_sixm250obs 1.1x). Peak memory is about 1.2x HiGHS's on the Mittelmann problems both
+solve.
 Method, every model and the caveats are in [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Reporting issues
