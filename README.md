@@ -6,14 +6,20 @@ on energy system models. It is not an official HiGHS release
 and is not endorsed by the HiGHS team.
 
 We are sharing all our changes with the HiGHS team and aim to offer every general
-improvement upstream. This fork makes them available to practitioners in the
-meantime for testing and makes it possible for us to include them in our
-GUI Conductor, which we plan to open source.
+improvement upstream. In the meantime, this fork makes them available to
+practitioners to test.
 
 - **Based on:** HiGHS 1.16.0, upstream release
   [`v1.16.0`](https://github.com/ERGO-Code/HiGHS/commit/f3f113d230429a8c0014b12ab0dd1a3847e58c55) (11 November 2026)
 - **Changes:** one commit per speedup, listed in [FORK.md](FORK.md)
 - **Same API:** a drop-in replacement for `highspy`; results should match HiGHS within tolerances
+
+TZ-HiGHS is the solver in TransitionZero's own tools:
+
+- **[Conductor](https://github.com/transition-zero/tz-ps-conductor):** a desktop and web
+  app for building and solving power-system models, with versioning and workflows
+- **[Scenario Builder](https://builder.transitionzero.org/):** TransitionZero's web app
+  for building and running power-system scenarios
 
 ## Install
 
@@ -36,6 +42,11 @@ unchanged. Do not install it alongside upstream `highspy`. To go back:
 pip uninstall tz-highspy tz-highspy-extras
 pip install "highspy[extras]"
 ```
+
+The `highs` executable is in the `tz-highs-…` archives attached to the same
+release, for Linux (x86-64, aarch64), macOS (arm64) and Windows (x86-64). As in
+upstream HiGHS, `-apache` in the name marks a build that includes HiPO and
+therefore METIS, which is under the Apache 2.0 licence.
 
 ### Build from source
 
@@ -68,7 +79,7 @@ TZ-HiGHS adds one advanced option:
 
 | Option | Default | Effect |
 |---|---|---|
-| `hipo_scaling_implied_bounds` | `true` | Scale a column whose bound range implied by the rows is below 1e3 times the feasibility tolerance like a column with narrow explicit bounds |
+| `hipo_scaling_implied_bounds` | `true` | Treat a column as narrowly bounded for scaling when its rows pin it to a very small range, even if its own bounds are wide. Helps models with tiny-capacity clusters (such as some TIMES models); set it to `false` to scale as upstream HiGHS does |
 
 ## What's different from HiGHS
 
@@ -85,31 +96,41 @@ Per-patch detail, measured gains and tests are in [FORK.md](FORK.md).
 
 ## Benchmarks
 
-With HiPO (8 threads; 4 for the Mittelmann LPs), against HiGHS 1.15.1 (shifted geometric mean of wall time;
-a model that does not solve counts at the time limit of 2 hours, or 5000 s for the
-Mittelmann LPs):
+With HiPO, TZ-HiGHS 1.0.0 against HiGHS 1.16.0, the upstream release it is built on,
+on models we did not develop on (geometric mean of the per-model speed-ups; a model that
+does not solve counts at the time limit):
 
-| Model set | Speed-up | Solved: TZ-HiGHS / HiGHS |
-|---|---|---|
-| 12 [Open Energy Benchmark](https://openenergybenchmark.org) LPs (8 frameworks) | **11.0x** | 11 / 6 |
-| 4 TransitionZero power-system models | **8.5x** | 4 / 2 |
-| 47 Mittelmann LPs (HiPO paper protocol) | **2.6x** | 37 / 33 |
+| Model set | Speed-up | Speed-up, models both solve | Solved: TZ-HiGHS / HiGHS |
+|---|---|---|---|
+| 12 unseen PyPSA-Eur models | **{{TODO}}** | {{TODO}} | {{TODO}} |
+| 8 [Scenario Builder](https://builder.transitionzero.org/) power-system models (4-hour limit) | **5.9x** | 6.0x (7 models) | 8 / 7 |
+| 47 Mittelmann LPs (HiPO paper protocol) | **2.5x** | 2.4x (38 models) | 40 / 38 |
+
+Because models HiGHS does not solve count at the time limit, the first speed-up
+column is a lower bound that those timeouts push up. The second leaves them out.
+The Scenario Builder models come from separate runs with a 4-hour limit. Some of the
+Mittelmann LPs were used during development (4.6x on those, 2.0x on the rest). With the
+shifted geometric mean of wall time that Mittelmann's pages use, the three speed-ups are
+{{TODO}}, 5.5x and 2.2x; [BENCHMARKS.md](BENCHMARKS.md#method) explains the difference.
 
 Some notable models:
 
-| Model | HiGHS 1.15.1 | TZ-HiGHS |
+| Model | HiGHS 1.16.0 | TZ-HiGHS |
 |---|---|---|
-| pypsa-de-elec-10-1h | no solution in 2 hr | 70 s |
-| pypsa-eur-elec-50-24h | 287 s | 20 s |
-| pypsa-eur-elec-100-12h | 29 min | 2.4 min |
-| [TZ APG PyPSA (capacity expansion on)](https://www.transitionzero.org/products/tz-asean-power-grid-model) (apg-2030-tz-mod) | no solution in 2 hr | 9.0 min |
+| {{TODO: two or three rows from the unseen PyPSA-Eur table}} | | |
+| Malaysia, grid regions, 2040 ([Scenario Builder](https://builder.transitionzero.org/)) | 2.3 hr | 111 s |
 
-Not everything is faster. On the Mittelmann set, three problems are slower (qap15
-takes 2.1x as long, Primal2_1000 1.3x, nug08-3rd 1.1x) and two that HiGHS solves
-are no longer solved (dlr2, psched3-3). These numbers are from the
-fork's development branch; the release series runs at about the same speed and
-will be re-measured on the release tag. Method, every model and the caveats are in
-[BENCHMARKS.md](BENCHMARKS.md).
+Open Energy Benchmark lists 27 of the 127 LPs it ran with HiPO (HiGHS 1.12.0) as
+timeouts, most at a 24-hour limit. TZ-HiGHS solves 18 of them in under 75 minutes.
+It's a different HiGHS version, machine and settings, so not a like-for-like
+comparison, and the 27 are a mix of models we did and did not develop on; the details are in
+[BENCHMARKS.md](BENCHMARKS.md#open-energy-benchmarks-hipo-timeouts).
+
+Not everything is faster. {{TODO: slower PyPSA-Eur models, if any.}} On the Mittelmann
+set five problems are slower (qap15 takes 2.4x as long, square41 1.5x, stormG2_1000
+1.4x, L1_sixm1000obs 1.2x, L1_sixm250obs 1.1x). TZ-HiGHS loses no model that HiGHS
+1.16.0 solves. Peak memory is about 1.2x HiGHS's on the Mittelmann problems both solve.
+Method, every model and the caveats are in [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Reporting issues
 
@@ -131,17 +152,17 @@ itself, its documentation and how to cite it.
 
 > Why is it so fast?
 
-* **Cheaper iterations.** Iteration counts are similar; each one is faster: about 2.6x
-  per iteration on the Mittelmann problems both solvers solve, and about 5x on the energy
-  models. The gain
-  is mostly in HiPO's linear algebra: parallel factorisation, fast kernels for the tiny
-  fronts in PyPSA-style models, faster solves and refinement, and a cost-based choice
-  between augmented system and normal equations. Most changes are bit-identical.
+* **Cheaper iterations.** Most of the gain is in HiPO's linear algebra: parallel
+  factorisation, fast kernels for the tiny fronts in PyPSA-style models, faster solves
+  and refinement, and a cost-based choice between augmented system and normal equations.
+  Most of these changes leave the iterates unchanged (bit-identical on our netlib
+  identity checks; see [FORK.md](FORK.md#how-we-measured)).
 * **Fewer stalls.** The largest per-model gains come from robustness. On some energy
   models the interior point method can stall before crossover (see Open Energy Benchmark's
   [HiPO study](https://openenergybenchmark.org/blog/hipo_study)). TZ-HiGHS detects
   stagnation early, recovers, and hands its best point to crossover, so some timeouts
-  become solves: pypsa-de-elec-10-1h goes from no solution in 2 hours to 70 s.
+  become solves: 18 of the 27 LPs that Open Energy Benchmark lists as HiPO timeouts solve in
+  under 75 minutes.
 
 ## Credit
 
