@@ -14,6 +14,14 @@ practitioners to test.
 - **Changes:** one commit per speedup, listed in [FORK.md](FORK.md)
 - **Same API:** a drop-in replacement for `highspy`; results should match HiGHS within tolerances
 
+## Status
+
+TZ-HiGHS is a research prototype. We plan to maintain it for as long as it remains
+significantly faster than upstream HiGHS, but community support is limited. We believe it
+is at least as robust as upstream HiGHS, but we encourage you to check this on your own
+models. Report problems as [GitHub issues](https://github.com/transition-zero/TZ-HiGHS/issues);
+see [CONTRIBUTING.md](CONTRIBUTING.md) for what we can take on.
+
 TZ-HiGHS is the solver in TransitionZero's own tools:
 
 - **[Conductor](https://github.com/transition-zero/tz-ps-conductor):** a desktop and web
@@ -184,7 +192,7 @@ Minnesota), which our fork parallelises, and on AMD (Patrick Amestoy, Timothy Da
 Duff) for fill-reducing orderings. Benchmark problems come from
 [Hans Mittelmann's LP benchmarks](https://plato.asu.edu/bench.html).
 
-The energy models we use come from [Open Energy Benchmark](https://openenergybenchmark.org), an open benchmark of LP and MILP solvers on energy-planning models. It is built by [Open Energy Transition](https://openenergytransition.org) with funding from Breakthrough Energy, and its code is at [open-energy-transition/solver-benchmark](https://github.com/open-energy-transition/solver-benchmark).
+Many of the energy models we developed on come from [Open Energy Benchmark](https://openenergybenchmark.org), an open benchmark of LP and MILP solvers on energy-planning models. It is built by [Open Energy Transition](https://openenergytransition.org) with funding from Breakthrough Energy, and its code is at [open-energy-transition/solver-benchmark](https://github.com/open-energy-transition/solver-benchmark).
 
 TZ-HiGHS was built by Joe O'Connor, Head of AI at TransitionZero, using an AI research
 harness: agents proposed and tested changes, and every change kept is one reviewable

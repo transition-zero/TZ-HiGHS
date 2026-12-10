@@ -18,7 +18,7 @@ We also ran the 27 LPs that [Open Energy Benchmark](#open-energy-benchmarks-hipo
 
 ## Method
 
-**What is compared.** TZ-HiGHS 1.0.0 (tag `v1.0.0`, `9ac0e8a211`) against the released HiGHS 1.16.0 (`f3f113d230`), the upstream release it is built on. Both run with the interior point solver HiPO (`solver=hipo`). We compare against a pinned release rather than upstream's moving `latest` branch, so the baseline stays fixed and results stay comparable over time.
+**What is compared.** TZ-HiGHS 1.0.0 (tag `v1.0.0`, `9ac0e8a211`) against the released HiGHS 1.16.0 (`f3f113d230`), the upstream release it is built on, except for the PyPSA-Eur models, which ran an earlier development branch (see [their section](#pypsa-eur-models)). Both run with the interior point solver HiPO (`solver=hipo`). We compare against a pinned release rather than upstream's moving `latest` branch, so the baseline stays fixed and results stay comparable over time.
 
 **Machine.** For the Mittelmann problems: Google Cloud C4D VMs (AMD EPYC 9B45), Linux, Spot, one thread per physical core: 4 threads on 8-vCPU VMs (8 threads on a 16-vCPU VM for the largest). Each problem gets a VM sized for its memory, and HiGHS 1.16.0 and TZ-HiGHS solve it one after the other on the same VM. Models that take under about 2.5 minutes are solved twice by each solver and the median is used.
 
@@ -26,7 +26,7 @@ We also ran the 27 LPs that [Open Energy Benchmark](#open-energy-benchmarks-hipo
 
 **Settings.** Mittelmann LPs use the protocol from the HiPO paper: presolve on, tolerances 1e-8, crossover off. Time limit 5000 s.
 
-**PyPSA-Eur and Scenario Builder models.** These were measured in separate runs, and the machine and settings above do not apply to them. Their sections describe how they were run.
+**PyPSA-Eur and Scenario Builder models.** These were measured in separate runs, and the machine, build and settings above do not apply to them. Their sections describe how they were run.
 
 **Speed-up.** The geometric mean of the per-model speed-ups, HiGHS time / TZ-HiGHS time. A run that does not end with a solved model counts at the time limit, whether it timed out or stopped early (Unknown, a wrong answer, an error or out of memory), and a model neither solver solves counts as 1.0x. For a timeout this makes the speed-up a lower bound. For a run that stopped early it overstates the difference: when HiGHS stops early, the speed-up looks larger, and when TZ-HiGHS does, smaller. The tables give every status, so each case can be read off. We also give the speed-up over the models that both solvers solve. This gives a short solve the same weight as a long one. Mittelmann's own pages use the shifted geometric mean of wall time instead (shift 10 s), which gives less weight to solves of a few seconds: on that measure the speed-ups are 4.5x on the PyPSA-Eur models, 5.5x on the Scenario Builder models and 2.2x on the Mittelmann set.
 
@@ -36,7 +36,7 @@ We also ran the 27 LPs that [Open Energy Benchmark](#open-energy-benchmarks-hipo
 
 **Bias to be aware of.** The 12 Open Energy Benchmark models we developed TZ-HiGHS on are not reported here. Three of the 12 PyPSA-Eur models (Italy, Iberia and Nordic), two of the 8 Scenario Builder models (Pakistan and ASEAN Power Grid), some of the Mittelmann problems, and one of the 27 [Open Energy Benchmark timeouts](#open-energy-benchmarks-hipo-timeouts), were used during development. Gains on models we did not tune on may differ: on the 9 PyPSA-Eur models we did not develop on, the speed-up is 6.6x; on the 6 such Scenario Builder models, 5.8x; on the Mittelmann set, the speed-up is 4.6x on the 12 problems we benchmarked on during development and 2.0x on the other 35.
 
-**Measured on.** 9 December 2026.
+**Measured on.** Mittelmann problems: 9 December 2026. The PyPSA-Eur and Scenario Builder sections give their own dates.
 
 ## PyPSA-Eur models
 
@@ -46,7 +46,7 @@ These runs are older than the rest of this page and were set up differently:
 
 - **TZ-HiGHS:** our development branch around 18 to 20 November 2026, not the TZ-HiGHS 1.0.0 release. The Italy and Benelux times come from newer runs of that branch (20 November).
 - **HiGHS 1.16.0:** upstream commit `7631ec6`, which is the 1.16.0 release plus two commits that change only CI files.
-- **Settings:** `solver=hipo`, `run_crossover=off`, feasibility tolerances 1e-8, 8 threads, 2-hour time limit.
+- **Settings:** the HiPO paper protocol as for the Mittelmann problems (`solver=hipo`, presolve on, `run_crossover=off`, primal, dual and IPM optimality tolerances 1e-8), with 8 threads and a 2-hour time limit.
 - **Machines:** cloud VMs, but the two solvers did not run on the same VM for each model.
 
 Times in seconds; time limit 2 hours. A run that did not end with a solved model is counted at 7200 s.
@@ -95,14 +95,14 @@ Open Energy Benchmark ran HiGHS 1.12.0 with HiPO on 127 LPs and lists 27 of them
 
 8 national and regional power-system models from [Scenario Builder](https://builder.transitionzero.org/), TransitionZero's planning app, solved with HiPO. They are not part of a public benchmark set. To reproduce these results, [open an issue](https://github.com/transition-zero/TZ-HiGHS/issues) and we will share the models.
 
-These numbers come from Scenario Builder's own runs, not from the setup in the [method](#method) section: HiGHS 1.16.0 and TZ-HiGHS side by side on identical cloud machines, with a 4-hour limit. TZ-HiGHS 1.0.0, on Google Cloud `c4d-standard-16` VMs with 8 threads, HiPO with every other option at its default, in the week to 10 December 2026. A model with more than one seed was solved once per seed, and its time is the mean over seeds. On every model both solvers finished, they reached the same objective to 10 significant figures. Times in seconds.
+These numbers come from Scenario Builder's own runs, not from the setup in the [method](#method) section. They compare TZ-HiGHS 1.0.0 with HiGHS 1.16.0, side by side on identical Google Cloud `c4d-standard-16` VMs with 8 threads, using HiPO with every other option at its default and a 4-hour limit. They were run in the week to 10 December 2026. A model with more than one seed was solved once per seed, and its time is the mean over seeds. On every model both solvers finished, they reached the same objective to 10 significant figures. Times in seconds.
 
 | Model | Seeds | HiGHS 1.16.0 | TZ-HiGHS | Speed-up |
 |---|---|---|---|---|
-| Malaysia, grid regions, 2040 | 2 | 8188 | 111 | 74.0x |
+| Malaysia, grid regions, 2040 | 2 | 8188 | 111 | 73.8x |
 | Pakistan, zonal grid regions, 2030 (R8K)\* | 1 | 5589 | 701 | 8.0x |
 | Philippines, national, 2050 | 2 | 88.0 | 15.5 | 5.7x |
-| ASEAN Power Grid, grid regions, 2030\* | 1 | timeout (4 h) | 2831 | ≥ 5.1x |
+| ASEAN Power Grid, grid regions, 2030\* | 1 | timeout (4 h) | 2831 | > 5.0x |
 | Vietnam, grid regions, 2030 | 2 | 558 | 170 | 3.3x |
 | Philippines, grid regions, 2035 | 2 | 507 | 159 | 3.2x |
 | Philippines, grid regions, 2027 | 5 | 594 | 192 | 3.1x |
@@ -178,18 +178,18 @@ These numbers come from Scenario Builder's own runs, not from the setup in the [
 
 ## Reproducing
 
-All Open Energy Benchmark models can be downloaded from the [Open Energy Benchmark](https://openenergybenchmark.org), and the Mittelmann problems from [plato.asu.edu](https://plato.asu.edu/bench.html).
+The 27 Open Energy Benchmark models can be downloaded from the [Open Energy Benchmark](https://openenergybenchmark.org), and the Mittelmann problems from [plato.asu.edu](https://plato.asu.edu/bench.html). For the PyPSA-Eur and Scenario Builder models, [open an issue](https://github.com/transition-zero/TZ-HiGHS/issues).
 
 The commands below use the `highs` executable. For TZ-HiGHS, it is in the `tz-highs-…` archives attached to each [GitHub Release](https://github.com/transition-zero/TZ-HiGHS/releases) (as upstream HiGHS names them, `-apache` marks a build that includes HiPO and therefore METIS, which is under the Apache 2.0 licence), or build it with CMake and `-DHIPO=ON`. For HiGHS 1.16.0, use the `-apache` archives from its [upstream release](https://github.com/ERGO-Code/HiGHS/releases/tag/v1.16.0); the `-mit` ones leave HiPO out.
 
-To compare on one model:
+For the Scenario Builder models, HiPO with the other options at their defaults:
 
 ```bash
-printf 'solver = hipo\nrun_crossover = choose\nrandom_seed = 0\nthreads = 8\ntime_limit = 7200\n' > hipo.opt
+printf 'solver = hipo\nthreads = 8\ntime_limit = 14400\n' > hipo.opt
 highs --options_file hipo.opt model.mps.gz
 ```
 
-For the Mittelmann problems, use the HiPO paper protocol:
+For the PyPSA-Eur models and the Mittelmann problems, the HiPO paper protocol (for PyPSA-Eur, use `threads = 8` and `time_limit = 7200`):
 
 ```bash
 printf 'solver = hipo\npresolve = on\nrun_crossover = off\nprimal_feasibility_tolerance = 1e-8\ndual_feasibility_tolerance = 1e-8\nipm_optimality_tolerance = 1e-8\nrandom_seed = 0\nthreads = 4\ntime_limit = 5000\n' > mittelmann.opt
@@ -200,4 +200,4 @@ Run the same commands with HiGHS 1.16.0 and TZ-HiGHS, on the same machine, one s
 
 ## Credit
 
-The energy models we use come from [Open Energy Benchmark](https://openenergybenchmark.org), an open benchmark of LP and MILP solvers on energy-planning models. It is built by [Open Energy Transition](https://openenergytransition.org) with funding from Breakthrough Energy, and its code is at [open-energy-transition/solver-benchmark](https://github.com/open-energy-transition/solver-benchmark).
+The PyPSA-Eur models are built with [PyPSA-Eur](https://github.com/PyPSA/pypsa-eur), the open model of the European power system. The 27 timeout models, and many of the energy models we developed on, come from [Open Energy Benchmark](https://openenergybenchmark.org), an open benchmark of LP and MILP solvers on energy-planning models. It is built by [Open Energy Transition](https://openenergytransition.org) with funding from Breakthrough Energy, and its code is at [open-energy-transition/solver-benchmark](https://github.com/open-energy-transition/solver-benchmark).
