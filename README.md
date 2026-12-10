@@ -106,14 +106,15 @@ time limit):
 | 8 [Scenario Builder](https://builder.transitionzero.org/) power-system models (4-hour limit) | **5.9x** | 6.0x (7 models) | 8 / 7 |
 | 47 Mittelmann LPs (HiPO paper protocol) | **2.5x** | 2.4x (38 models) | 40 / 38 |
 
-A run that does not solve counts at the time limit even when it stopped early, which
-moves the first column; the second leaves those models out. The Mittelmann LPs were run
-on TZ-HiGHS 1.0.0. The PyPSA-Eur models come from earlier runs of our development branch,
-and the Scenario Builder models from Scenario Builder's own runs with a 4-hour limit. Some of the models
-were used during development: 6.6x on the 9 PyPSA-Eur models we did not develop on,
-and 2.0x on the Mittelmann LPs we did not develop on (4.6x on those we did). With the
-shifted geometric mean of wall time that Mittelmann's pages use, the three speed-ups are
-4.5x, 5.5x and 2.2x; [BENCHMARKS.md](BENCHMARKS.md#method) explains the difference.
+A run that does not solve counts at the time limit even when it stopped early, which moves
+the first column; the second leaves those models out. The Mittelmann LPs and the Scenario
+Builder models were run on TZ-HiGHS 1.0.0, the Scenario Builder models in Scenario
+Builder's own runs with a 4-hour limit. The PyPSA-Eur models come from earlier runs of our
+development branch. Some of the models were used during development: 6.6x on the 9
+PyPSA-Eur models we did not develop on, 5.8x on the 6 such Scenario Builder models, and
+2.0x on the Mittelmann LPs we did not develop on (4.6x on those we did). With the shifted
+geometric mean of wall time that Mittelmann's pages use, the three speed-ups are 4.5x,
+5.5x and 2.2x; [BENCHMARKS.md](BENCHMARKS.md#method) explains the difference.
 
 Some notable models:
 

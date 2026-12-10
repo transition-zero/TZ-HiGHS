@@ -34,7 +34,7 @@ We also ran the 27 LPs that [Open Energy Benchmark](#open-energy-benchmarks-hipo
 
 **Slower models.** Every model where TZ-HiGHS is more than 10 % slower, or loses a status that HiGHS reaches, is listed. None is left out.
 
-**Bias to be aware of.** The 12 Open Energy Benchmark models we developed TZ-HiGHS on are not reported here. Three of the 12 PyPSA-Eur models (Italy, Iberia and Nordic), some of the Mittelmann problems, and one of the 27 [Open Energy Benchmark timeouts](#open-energy-benchmarks-hipo-timeouts), were used during development. {{TODO: were any Scenario Builder models, or close relatives such as pak-asset-2030 or apg-2030-tz-mod, in the development set?}} Gains on models we did not tune on may differ: on the 9 PyPSA-Eur models we did not develop on, the speed-up is 6.6x; on the Mittelmann set, the speed-up is 4.6x on the 12 problems we benchmarked on during development and 2.0x on the other 35.
+**Bias to be aware of.** The 12 Open Energy Benchmark models we developed TZ-HiGHS on are not reported here. Three of the 12 PyPSA-Eur models (Italy, Iberia and Nordic), two of the 8 Scenario Builder models (Pakistan and ASEAN Power Grid), some of the Mittelmann problems, and one of the 27 [Open Energy Benchmark timeouts](#open-energy-benchmarks-hipo-timeouts), were used during development. Gains on models we did not tune on may differ: on the 9 PyPSA-Eur models we did not develop on, the speed-up is 6.6x; on the 6 such Scenario Builder models, 5.8x; on the Mittelmann set, the speed-up is 4.6x on the 12 problems we benchmarked on during development and 2.0x on the other 35.
 
 **Measured on.** 9 December 2026.
 
@@ -95,14 +95,14 @@ Open Energy Benchmark ran HiGHS 1.12.0 with HiPO on 127 LPs and lists 27 of them
 
 8 national and regional power-system models from [Scenario Builder](https://builder.transitionzero.org/), TransitionZero's planning app, solved with HiPO. They are not part of a public benchmark set. To reproduce these results, [open an issue](https://github.com/transition-zero/TZ-HiGHS/issues) and we will share the models.
 
-These numbers come from Scenario Builder's own runs, not from the setup in the [method](#method) section: HiGHS 1.16.0 and TZ-HiGHS side by side on identical cloud machines, with a 4-hour limit. {{TODO: machine type and threads, solver options, TZ-HiGHS build (v1.0.0?), date.}} A model with more than one seed was solved once per seed, and its time is the {{TODO: median / mean}} over seeds. On every model both solvers finished, they reached the same objective to 10 significant figures. Times in seconds.
+These numbers come from Scenario Builder's own runs, not from the setup in the [method](#method) section: HiGHS 1.16.0 and TZ-HiGHS side by side on identical cloud machines, with a 4-hour limit. TZ-HiGHS 1.0.0, on Google Cloud `c4d-standard-16` VMs with 8 threads, HiPO with every other option at its default, in the week to 10 December 2026. A model with more than one seed was solved once per seed, and its time is the mean over seeds. On every model both solvers finished, they reached the same objective to 10 significant figures. Times in seconds.
 
 | Model | Seeds | HiGHS 1.16.0 | TZ-HiGHS | Speed-up |
 |---|---|---|---|---|
 | Malaysia, grid regions, 2040 | 2 | 8188 | 111 | 74.0x |
-| Pakistan, zonal grid regions, 2030 (R8K) † | 1 | 5589 | 701 | 8.0x |
+| Pakistan, zonal grid regions, 2030 (R8K)\* | 1 | 5589 | 701 | 8.0x |
 | Philippines, national, 2050 | 2 | 88.0 | 15.5 | 5.7x |
-| ASEAN Power Grid, grid regions, 2030 † | 1 | timeout (4 h) | 2831 | ≥ 5.1x |
+| ASEAN Power Grid, grid regions, 2030\* | 1 | timeout (4 h) | 2831 | ≥ 5.1x |
 | Vietnam, grid regions, 2030 | 2 | 558 | 170 | 3.3x |
 | Philippines, grid regions, 2035 | 2 | 507 | 159 | 3.2x |
 | Philippines, grid regions, 2027 | 5 | 594 | 192 | 3.1x |
@@ -111,7 +111,7 @@ These numbers come from Scenario Builder's own runs, not from the setup in the [
 - Speed-up over all 8: **5.9x**, the geometric mean of the per-model speed-ups (lower bound: HiGHS 1.16.0 did not finish the ASEAN Power Grid model in 4 hours, so it counts at the limit).
 - Over the 7 models both solve: 6.0x.
 - Solved: 8 of 8 against 7 of 8.
-- † {{TODO: what the dagger marks.}}
+- \* In sample: these two models were in our development set. Over the other 6: 5.8x.
 - No model is slower with TZ-HiGHS. Peak memory was not recorded in these runs.
 
 ## Mittelmann LP benchmark
