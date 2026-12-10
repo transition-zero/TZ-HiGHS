@@ -28,7 +28,7 @@ We also ran the 27 LPs that [Open Energy Benchmark](#open-energy-benchmarks-hipo
 
 **PyPSA-Eur and Scenario Builder models.** These were measured in separate runs, and the machine, build and settings above do not apply to them. Their sections describe how they were run.
 
-**Speed-up.** The geometric mean of the per-model speed-ups, HiGHS time / TZ-HiGHS time. A run that does not end with a solved model counts at the time limit, whether it timed out or stopped early (Unknown, a wrong answer, an error or out of memory), and a model neither solver solves counts as 1.0x. For a timeout this makes the speed-up a lower bound. For a run that stopped early it overstates the difference: when HiGHS stops early, the speed-up looks larger, and when TZ-HiGHS does, smaller. The tables give every status, so each case can be read off. We also give the speed-up over the models that both solvers solve. This gives a short solve the same weight as a long one. Mittelmann's own pages use the shifted geometric mean of wall time instead (shift 10 s), which gives less weight to solves of a few seconds: on that measure the speed-ups are 4.5x on the PyPSA-Eur models, 5.5x on the Scenario Builder models and 2.2x on the Mittelmann set.
+**Speed-up.** The geometric mean of the per-model speed-ups, HiGHS time / TZ-HiGHS time. A run that does not end with a solved model counts at the time limit, whether it timed out or stopped early (Unknown, a wrong answer, an error or out of memory), and a model neither solver solves counts as 1.0x. For a timeout this makes the speed-up a lower bound. For a run that stopped early it overstates the difference: when HiGHS stops early, the speed-up looks larger, and when TZ-HiGHS does, smaller. The tables give every status, so each case can be read off. We also give the speed-up over the models that both solvers solve.
 
 **Solved.** Optimal, and the solution passes HiGHS's own KKT check against the original model. A run that reports Optimal but fails the check counts as not solved.
 
@@ -75,7 +75,7 @@ Times in seconds; time limit 2 hours. A run that did not end with a solved model
 
 ## Open Energy Benchmark's HiPO timeouts
 
-Open Energy Benchmark ran HiGHS 1.12.0 with HiPO on 127 LPs and lists 27 of them as timeouts, 25 at a 24-hour limit and 2 at 1 hour ([`results/benchmark_results.csv`](https://github.com/open-energy-transition/solver-benchmark/blob/main/results/benchmark_results.csv)). We ran those models through the LP screen of our development branch (26 November 2026): 16-core machines, `run_crossover=on`, a 75-minute limit. **TZ-HiGHS solves 18 of the 27 inside 75 minutes.**
+Open Energy Benchmark ran HiGHS 1.12.0 with HiPO on 127 LPs and lists 27 of them as timeouts, 25 at a 24-hour limit and 2 at 1 hour ([`results/benchmark_results.csv`](https://github.com/open-energy-transition/solver-benchmark/blob/main/results/benchmark_results.csv)). We ran those models through the LP screen of our development branch (26 November 2026): 16-core machines, `run_crossover=choose`, a 75-minute limit. **TZ-HiGHS solves 18 of the 27 inside 75 minutes.**
 
 | Outcome on our screen | Models | Instances |
 |---|---|---|
@@ -85,15 +85,12 @@ Open Energy Benchmark ran HiGHS 1.12.0 with HiPO on 127 LPs and lists 27 of them
 | Not run | 4 | SWITCH-China-open-model 32-433ts; genx-elec_co2, genx-elec_trex and genx-elec_trex_co2 15-168h (over 20 million nonzeros, above our screen's size limit) |
 
 - This is not a like-for-like comparison: a different HiGHS version (1.12.0, against 1.16.0 elsewhere on this page), different machines and different settings, and our development branch rather than the TZ-HiGHS 1.0.0 release. It shows that these models, which HiPO in HiGHS 1.12.0 did not finish in 24 hours, solve with TZ-HiGHS in under 75 minutes.
-- The hand-off to IPX and crossover is a TZ-HiGHS change (see [FORK.md](FORK.md)), so the 6 models in the second row count as TZ-HiGHS solves, but not as solves by HiPO alone.
-- pypsa-de-elec-trex_vopt 50-1h solves with a later development change that is not in TZ-HiGHS 1.0.0, so it is counted as not solved here.
-- The 5 unsolved models only show that they did not finish within 75 minutes, not that they never would.
 - These 27 are a mix of in-sample and out-of-sample models. One, times-etimeseu-europe-elec+heat-multi_stage 29-64ts, is in our development set. The other 26 are not, but many are other sizes or time resolutions of models that are, such as pypsa-de-elec-trex_vopt 20-1h (20-3h is in the development set) and times-ireland-noco2 40-1ts (26-1ts is).
 - Open Energy Benchmark's separate pypsa-de-elec scaling results list 8 more HiPO timeouts; they are not included here.
 
 ## Scenario Builder models
 
-8 national and regional power-system models from [Scenario Builder](https://builder.transitionzero.org/), TransitionZero's planning app, solved with HiPO. They are not part of a public benchmark set. To reproduce these results, [open an issue](https://github.com/transition-zero/TZ-HiGHS/issues) and we will share the models.
+8 national and regional power-system models from [Scenario Builder](https://builder.transitionzero.org/), solved with HiPO. They are not part of a public benchmark set.
 
 These numbers come from Scenario Builder's own runs, not from the setup in the [method](#method) section. They compare TZ-HiGHS 1.0.0 with HiGHS 1.16.0, side by side on identical Google Cloud `c4d-standard-16` VMs with 8 threads, using HiPO with every other option at its default and a 4-hour limit. They were run in the week to 10 December 2026. A model with more than one seed was solved once per seed, and its time is the mean over seeds. On every model both solvers finished, they reached the same objective to 10 significant figures. Times in seconds.
 
@@ -153,13 +150,13 @@ These numbers come from Scenario Builder's own runs, not from the setup in the [
 | savsched1 | 29.4 | 17.8 | 1.7x |
 | nug08-3rd | 34.0 | 24.4 | 1.4x |
 | datt256 | 4.5 | 3.6 | 1.2x |
+| dlr1 | Unknown | 57.3 | solved |
+| ns1688926 | Unknown | 23.7 | solved |
 | L1_sixm250obs | 93.9 | 103 | **0.91x (slower)** |
 | L1_sixm1000obs | 1111 | 1306 | **0.85x (slower)** |
 | stormG2_1000 | 301 | 431 | **0.70x (slower)** |
 | square41 | 8.2 | 12.1 | **0.68x (slower)** |
 | qap15 | 7.7 | 18.1 | **0.43x (slower)** |
-| dlr1 | Unknown | 57.3 | solved |
-| ns1688926 | Unknown | 23.7 | solved |
 | bdry2 | timeout | timeout | – |
 | dlr2 | timeout | timeout | – |
 | Dual2_5000 | timeout | timeout | – |

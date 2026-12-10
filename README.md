@@ -1,6 +1,6 @@
 # TZ-HiGHS
 
-An independent fork of [HiGHS](https://github.com/ERGO-Code/HiGHS) with speed-ups for large
+A prototype fork of [HiGHS](https://github.com/ERGO-Code/HiGHS) with speed-ups for large
 linear programs, developed at [TransitionZero](https://www.transitionzero.org) on energy
 system models. With HiPO, it solves our energy-model benchmarks 4.6x to 5.9x faster than
 HiGHS 1.16.0, and Mittelmann's LP benchmark 2.5x faster.
@@ -29,7 +29,7 @@ is faster; see [Benchmark details](#benchmark-details) and, for the method and e
 
 TZ-HiGHS is the solver in TransitionZero's own tools:
 
-- **[Conductor](https://github.com/transition-zero/tz-ps-conductor):** a desktop and web
+- **[Conductor](https://github.com/transition-zero/tz-ps-conductor):** a desktop 
   app for building and solving power-system models, with versioning and workflows
 - **[Scenario Builder](https://builder.transitionzero.org/):** TransitionZero's web app
   for building and running power-system scenarios
@@ -115,7 +115,7 @@ as described in the [HiGHS documentation](https://ergo-code.github.io/HiGHS/).
 |---|---|
 | HiPO factorisation | Parallel tree and up-looking factorisation, faster dense kernels for fronts, faster triangular solves |
 | HiPO algorithm | Augmented system or normal equations chosen by estimated cost, regularisation, stagnation handling, dual polish, an exit certificate at optimal exits |
-| IPX and crossover | Handoff from HiPO's iterate, parallel tableau row products, screened dual pushes, sparser basiclu updates |
+| IPX and crossover | Changes to when and how HiPO hands its iterate over (it can go straight to crossover), parallel tableau row products, screened dual pushes, sparser basiclu updates |
 | Presolve and postsolve | Parallel, bit-identical detection of parallel rows and columns; correctness fixes |
 | METIS | Block-parallel coarsening, bit-identical |
 | Simplex | Cheaper clean-up after crossover |
@@ -130,12 +130,6 @@ Per-patch detail, measured gains and tests are in [FORK.md](FORK.md).
 - **Early stops.** A run that does not solve counts at the time limit even when it stopped
   early, which moves the first column of the table; the second column leaves those models
   out.
-- **Models we did not develop on.** Some of the models were used during development. On
-  the rest: 6.6x on the 9 PyPSA-Eur models, 5.8x on the 6 Scenario Builder models, and
-  2.0x on the Mittelmann LPs (4.6x on those we did develop on).
-- **Shifted geometric mean.** With the shifted geometric mean of wall time that
-  Mittelmann's pages use, the three speed-ups are 4.5x, 5.5x and 2.2x;
-  [BENCHMARKS.md](BENCHMARKS.md#method) explains the difference.
 
 Some notable models:
 
@@ -152,7 +146,7 @@ It's a different HiGHS version, machine and settings, so not a like-for-like
 comparison, and the 27 are a mix of models we did and did not develop on; the details
 are in [BENCHMARKS.md](BENCHMARKS.md#open-energy-benchmarks-hipo-timeouts).
 
-Not everything is faster. TZ-HiGHS gives no answer on the PyPSA-Eur Nordic model, which
+Not everything is faster. TZ-HiGHS gives no answer on our PyPSA-Eur Nordic model, which
 HiGHS 1.16.0 solves in 909 s. On the Mittelmann set five problems are slower (qap15
 takes 2.4x as long, square41 1.5x, stormG2_1000 1.4x, L1_sixm1000obs 1.2x,
 L1_sixm250obs 1.1x). Peak memory is about 1.2x HiGHS's on the Mittelmann problems both
