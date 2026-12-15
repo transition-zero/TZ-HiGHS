@@ -56,7 +56,7 @@ They are not published on PyPI.
 
 ```bash
 pip uninstall highspy highspy-extras
-pip install "tz-highspy[extras]" --find-links https://github.com/transition-zero/TZ-HiGHS/releases/expanded_assets/v1.0.0
+pip install "tz-highspy[extras]" --find-links https://github.com/transition-zero/TZ-HiGHS/releases/expanded_assets/v1.0.1
 ```
 
 The `[extras]` part installs `tz-highspy-extras`, which HiPO needs. `tz-highspy`
