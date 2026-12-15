@@ -10,7 +10,7 @@ backend-path = ["."]
 # TZ-HiGHS build of highspy-extras (module name stays `highspy_extras`); it
 # carries the fork's METIS changes and only loads with a TZ-HiGHS highspy
 name = "tz-highspy-extras"
-version = "1.0.0+highs1.16.1"
+version = "1.0.1+highs1.16.1"
 description = "TZ-HiGHS external dependencies extension for highspy (fork of highspy-extras)"
 authors = [{ name = "HiGHS developers", email = "highsopt@gmail.com" }]
 # TZ-HiGHS is maintained by TransitionZero: report fork problems to us, not to the HiGHS team
