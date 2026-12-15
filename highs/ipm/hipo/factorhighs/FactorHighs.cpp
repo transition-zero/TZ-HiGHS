@@ -106,6 +106,11 @@ void FHsolver::setLogger(const Logger* logger, bool use_printf) {
 #endif
 }
 
+void FHsolver::setStopCallback(StopCallback should_stop, void* data) {
+  options_.should_stop = should_stop;
+  options_.stop_data = data;
+}
+
 void FHsolver::inertia(Int& pos, Int& neg, Int& zero, double tol) const {
   N_.inertia(pos, neg, zero, tol);
 }
@@ -142,6 +147,15 @@ static Int getFull(Int n, Int nz, const Int* rows, const Int* ptr,
                        full_rows_v);
 }
 
+// Threads for the orderings: setMetisThreads, else the HiGHS scheduler's.
+// FHsolver may be used without a running scheduler (on its own, before any
+// Highs solve), and then the calling thread has no worker deque: run serial.
+Int FHsolver::orderingThreads() const {
+  if (metis_threads_ > 0) return metis_threads_;
+  if (!HighsTaskExecutor::getThisWorkerDeque()) return 1;
+  return highs::parallel::num_threads();
+}
+
 Int FHsolver::reorderMetis(Int n, Int nz, const Int* rows, const Int* ptr,
                            Int* perm, bool full_matrix_0, Int seed) const {
   const Int *full_ptr, *full_rows;
@@ -168,13 +182,13 @@ Int FHsolver::reorderMetis(Int n, Int nz, const Int* rows, const Int* ptr,
 
   // threads for METIS's RNG-free kernels (dedicated pool inside METIS, not
   // HiGHS tasks); the ordering is identical for any thread count
-  options[METIS_OPTION_NTHREADS] =
-      metis_threads_ > 0 ? metis_threads_ : highs::parallel::num_threads();
+  options[METIS_OPTION_NTHREADS] = orderingThreads();
 
   std::vector<Int> iperm(n);
 
-  Int status = HighsExtras::metis::nodeND(&n, full_ptr, full_rows, nullptr,
-                                          options, perm, iperm.data());
+  Int status =
+      HighsExtras::metis::nodeND(&n, full_ptr, full_rows, nullptr, options,
+                                 perm, iperm.data(), options_.should_stop, options_.stop_data);
 
   if (options_.one_indexing)
     for (Int i = 0; i < n; ++i) perm[i]++;
@@ -197,8 +211,7 @@ static const Int kAmdHelpersMax = 2;
 static const double kAmdLongWork = 2e9;
 
 Int FHsolver::amdHelpers() const {
-  const Int threads =
-      metis_threads_ > 0 ? metis_threads_ : highs::parallel::num_threads();
+  const Int threads = orderingThreads();
   Int helpers = std::min<Int>(kAmdHelpersMax, threads - 1);
   return std::max<Int>(0, helpers);
 }
@@ -229,7 +242,8 @@ Int FHsolver::reorderAmd(Int n, Int nz, const Int* rows, const Int* ptr,
   double info[AMD_INFO];
 
   Int status =
-      HighsExtras::amd::order(n, full_ptr, full_rows, perm, control, info);
+      HighsExtras::amd::order(n, full_ptr, full_rows, perm, control, info,
+                              options_.should_stop, options_.stop_data);
 
   if (status < 0) return status;
 

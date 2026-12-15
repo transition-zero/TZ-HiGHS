@@ -20,9 +20,9 @@ HiPO. A run that does not end with a solved model counts at the time limit. Not 
 is faster; see [Benchmark details](#benchmark-details) and, for the method and every model,
 [BENCHMARKS.md](BENCHMARKS.md).
 
-- **Based on:** HiGHS 1.16.0, upstream release
-  [`v1.16.0`](https://github.com/ERGO-Code/HiGHS/commit/f3f113d230429a8c0014b12ab0dd1a3847e58c55)
-  (11 November 2026)
+- **Based on:** HiGHS 1.16.1, upstream release
+  [`v1.16.1`](https://github.com/ERGO-Code/HiGHS/commit/ae2dc9ee986af5687dc9c0bf2759f3d5e8b558da)
+  (2 December 2026)
 - **Changes:** one commit per speed-up, listed in [FORK.md](FORK.md)
 - **Same API:** a drop-in replacement for `highspy`; results should match HiGHS within
   tolerances
@@ -56,7 +56,7 @@ They are not published on PyPI.
 
 ```bash
 pip uninstall highspy highspy-extras
-pip install "tz-highspy[extras]" --find-links https://github.com/transition-zero/TZ-HiGHS/releases/expanded_assets/v1.0.0
+pip install "tz-highspy[extras]" --find-links https://github.com/transition-zero/TZ-HiGHS/releases/expanded_assets/v1.0.1
 ```
 
 The `[extras]` part installs `tz-highspy-extras`, which HiPO needs. `tz-highspy`

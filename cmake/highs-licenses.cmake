@@ -1,7 +1,8 @@
 # TZ-HiGHS: install the licence texts that apply to the code in a binary.
 #
 # highs_install_licenses(<root> <destination> [OPENBLAS] [COMPONENT <c>])
-#   <root>         source root (holds LICENSE.txt, NOTICE and extern/)
+#   <root>         source root (holds LICENSE.txt, NOTICE and extern/). METIS has no licence file of its own:
+#                  its Apache 2.0 text is at the end of THIRD_PARTY_NOTICES.md, which is always installed
 #   <destination>  directory to install into
 #   OPENBLAS       also install the OpenBLAS licence (when OpenBLAS is linked in)
 #   COMPONENT      install component (for CPack)
@@ -21,7 +22,7 @@ function(highs_install_licenses root destination)
   set(_licenses
       "amd:extern/amd/License.txt"
       "cli11:extern/cli11/LICENSE"
-      "metis:extern/metis/LICENSE.txt"
+      "cupdlp:highs/pdlp/cupdlp/LICENSE"
       "pdqsort:extern/pdqsort/license.txt"
       "rcm:extern/rcm/LICENSE"
       "zstr:extern/zstr/LICENSE")

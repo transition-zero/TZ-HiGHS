@@ -12,17 +12,18 @@ build-backend = "scikit_build_core.build"
 # Version = TZ-HiGHS version + upstream HiGHS base; the part before '+' must
 # equal TZ_HIGHS_VERSION in Version.txt (CMake checks this at build time).
 name = "tz-highspy"
-version = "1.0.0+highs1.16.0"
+version = "1.0.1+highs1.16.1"
 description = "TZ-HiGHS, an independent fork of HiGHS: pybind11 wrappers (import highspy)"
 authors = [{ name = "HiGHS developers", email = "highsopt@gmail.com" }]
 # TZ-HiGHS is maintained by TransitionZero: report fork problems to us, not to the HiGHS team
 maintainers = [{ name = "TransitionZero" }]
 readme = "README.md"
-license = "MIT AND Zlib"
+license = "MIT AND Zlib AND Apache-2.0"
 license-files = [
   "LICENSE.txt",
   "NOTICE",
   "THIRD_PARTY_NOTICES.md",
+  "highs/pdlp/cupdlp/LICENSE",
   "extern/pdqsort/license.txt",
   "extern/zstr/LICENSE",
 ]
@@ -45,7 +46,7 @@ classifiers = [
 
 [project.optional-dependencies]
 test = ["pytest", "numpy"]
-extras = ["tz-highspy-extras==1.0.0+highs1.16.0"]
+extras = ["tz-highspy-extras==1.0.1+highs1.16.1"]
 
 [tool.scikit-build]
 wheel.expand-macos-universal-tags = true

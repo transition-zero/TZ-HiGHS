@@ -5,13 +5,14 @@
 #include <thread>
 
 #include "parallel/HighsSpinMutex.h"
+#include "HighsExternalApi.h"
 #include "ipm/hipo/auxiliary/Auxiliary.h"
 
 namespace hipo {
 
 UpLookingSolver::UpLookingSolver(KktMatrix& kkt, Info& info, IpmData& data,
                                  const Regularisation& regul,
-                                 const Model& model)
+                                 const Model& model, const Control& control)
     : kkt_{kkt},
       ptr_{kkt_.isNE() ? kkt_.ptrNE : kkt_.ptrAS},
       rows_{kkt_.isNE() ? kkt_.rowsNE : kkt_.rowsAS},
@@ -20,28 +21,18 @@ UpLookingSolver::UpLookingSolver(KktMatrix& kkt, Info& info, IpmData& data,
       info_{info},
       data_{data},
       regul_{regul},
-      model_{model} {}
+      model_{model},
+      control_{control} {}
 
 void UpLookingSolver::etreeAndCounts(const std::vector<Int>& ptr,
                                      const std::vector<Int>& rows,
                                      std::vector<Int64>& colcount) {
   // compute elimination tree and column counts
-  parent_.assign(n_, -1);
-  colcount.assign(n_, 1);
-  std::vector<Int> ancestor(n_, 0);
-
-  for (Int col = 0; col < n_; ++col) {
-    ancestor[col] = col;
-    for (Int el = ptr[col]; el < ptr[col + 1]; ++el) {
-      Int row = rows[el];
-      while (ancestor[row] != col) {
-        if (parent_[row] < 0) parent_[row] = col;
-        ++colcount[row];
-        ancestor[row] = col;
-        row = parent_[row];
-      }
-    }
-  }
+  parent_.resize(n_);
+  colcount.resize(n_);
+  std::vector<Int> work(n_);
+  HighsExtras::qdldl::etree(n_, ptr.data(), rows.data(), parent_.data(),
+                            colcount.data(), work.data());
 }
 
 Int UpLookingSolver::setup() {
@@ -78,9 +69,8 @@ Int UpLookingSolver::setup() {
 
   counts2Ptr(n_, ptrL_.data(), colcount.data());
 
-  std::vector<double> rowwork;
-  computeRowPatterns(rowwork);
-  buildSchedule(rowwork);
+  computeRowPatterns(rowwork_);
+  buildSchedule(rowwork_);
   buildSolveIndex();
 
   // Columns c and c+1 share their off-diagonal rows when c+1 is the parent
@@ -460,7 +450,7 @@ inline void UpLookingSolver::factorRow(Int row, const double* val,
   next_[row].store(ptrL_[row] + 1, kStore);
 }
 
-void UpLookingSolver::factor(const std::vector<double>& val, double* fy) {
+Int UpLookingSolver::factor(const std::vector<double>& val, double* fy) {
   // Up-looking factorisation.
   // It computes L one row at a time.
   // If the first k rows have been computed, then we already have a
@@ -477,6 +467,10 @@ void UpLookingSolver::factor(const std::vector<double>& val, double* fy) {
   // A must be upper triangular (ptrT_, rowsT_, permuted).
   // L is computed as lower triangular. The diagonal of L is used to store D^-1.
   // The patterns of L and of its rows are computed in setup.
+  //
+  // Returns kErrorFactorise if the time limit is reached; L is then invalid.
+  // The limit is checked between rows (serial) or between tasks (parallel),
+  // every kUplookTimeCheckWork entries of L scanned (rowwork_).
 
   if (!next_ || next_n_ != n_) {
     next_.reset(new std::atomic<Int64>[n_]);
@@ -487,9 +481,16 @@ void UpLookingSolver::factor(const std::vector<double>& val, double* fy) {
 
   if (!par_ || highs::parallel::num_threads() <= 1) {
     x_.assign(n_, 0.0);
-    for (Int row = 0; row < n_; ++row)
+    double work = 0.0;
+    for (Int row = 0; row < n_; ++row) {
+      if (work >= kUplookTimeCheckWork) {
+        work = 0.0;
+        if (control_.timeLimitReached()) return kErrorFactorise;
+      }
       factorRow<0>(row, val.data(), x_.data(), fy);
-    return;
+      work += rowwork_[row];
+    }
+    return kOk;
   }
 
   // Wavefront schedule. Workers claim the subtree tasks, then the top rows
@@ -498,10 +499,14 @@ void UpLookingSolver::factor(const std::vector<double>& val, double* fy) {
   // were all claimed before it, so there is no deadlock. Each row does the
   // same arithmetic as in the serial loop and every entry lands in the same
   // slot, so L, D and the regularisation are unchanged.
+  // A worker stops for the time limit only before claiming a task: every
+  // claimed task completes, so a top row never waits for a row that no
+  // worker will factorise.
   const Int num_sub = static_cast<Int>(subptr_.size()) - 1;
   const Int total = num_sub + static_cast<Int>(toprows_.size());
   const double* v = val.data();
   std::atomic<Int> claim{0};
+  std::atomic<bool> stop{false};
   const Int workers = std::min(highs::parallel::num_threads(), total);
 
   highs::parallel::for_each(
@@ -510,18 +515,32 @@ void UpLookingSolver::factor(const std::vector<double>& val, double* fy) {
         thread_local std::vector<double> x_tl;
         if (x_tl.size() < static_cast<size_t>(n_)) x_tl.resize(n_, 0.0);
         double* x = x_tl.data();
+        double work = 0.0;
         for (;;) {
+          if (stop.load(std::memory_order_relaxed)) break;
+          if (work >= kUplookTimeCheckWork) {
+            work = 0.0;
+            if (control_.timeLimitReached()) {
+              stop.store(true, std::memory_order_relaxed);
+              break;
+            }
+          }
           const Int t = claim.fetch_add(1, std::memory_order_relaxed);
           if (t >= total) break;
           if (t < num_sub) {
-            for (Int64 i = subptr_[t]; i < subptr_[t + 1]; ++i)
+            for (Int64 i = subptr_[t]; i < subptr_[t + 1]; ++i) {
               factorRow<1>(subrows_[i], v, x, fy);
+              work += rowwork_[subrows_[i]];
+            }
           } else {
-            factorRow<2>(toprows_[t - num_sub], v, x, fy);
+            const Int row = toprows_[t - num_sub];
+            factorRow<2>(row, v, x, fy);
+            work += rowwork_[row];
           }
         }
       },
       1);
+  return stop.load(std::memory_order_relaxed) ? kErrorFactorise : kOk;
 }
 
 void UpLookingSolver::solveParallel(double* x, int part) {
@@ -637,7 +656,7 @@ Int UpLookingSolver::factorAS(const std::vector<double>& scaling) {
   double* fy = fy_pending_ ? fy_.data() : nullptr;
   fy_pending_ = false;
   clock.start();
-  factor(valT_, fy);
+  if (Int status = factor(valT_, fy)) return status;
   fy_ready_ = fy != nullptr;
   info_.times[kFactoriseTime] += clock.stop();
   info_.factor_number++;
@@ -659,7 +678,7 @@ Int UpLookingSolver::factorNE(const std::vector<double>& scaling) {
   double* fy = fy_pending_ ? fy_.data() : nullptr;
   fy_pending_ = false;
   clock.start();
-  factor(valT_, fy);
+  if (Int status = factor(valT_, fy)) return status;
   fy_ready_ = fy != nullptr;
   info_.times[kFactoriseTime] += clock.stop();
   info_.factor_number++;

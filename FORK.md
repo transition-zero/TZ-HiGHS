@@ -6,10 +6,10 @@ This document lists every change the fork makes to upstream HiGHS. Each entry sa
 
 ## At a glance
 
-- **Base:** upstream release tag `v1.16.0` (`f3f113d230`). HiGHS version 1.16.0.
+- **Base:** upstream release tag `v1.16.1` (`ae2dc9ee98`). HiGHS version 1.16.1.
 - **Series:** 73 patches on branch `release/series`, followed by fork-only commits (packaging, CI, docs, the Windows OpenBLAS build fix and a bell5 test value). Each patch builds on its own and passes the HiPO unit tests. The full `check/` suite (169 tests) passes at the tip.
 - **Finding a patch:** each patch carries a `TZ-Patch: <slug>` trailer, and each entry below gives its slug in brackets after the title. `git log --grep='^TZ-Patch: <slug>$' release/series` finds the patch on any series tip; commit hashes change whenever the series is rebased.
-- **Fork version:** TZ-HiGHS 1.0.0 (`TZ_HIGHS_VERSION` in `Version.txt`). The log header says `Running HiGHS 1.16.0 (TZ-HiGHS 1.0.0)`. `highsVersion()` still returns `1.16.0`; the highspy / highspy_extras compatibility check uses `1.16.0+tz1.0.0`.
+- **Fork version:** TZ-HiGHS 1.0.1 (`TZ_HIGHS_VERSION` in `Version.txt`). The log header says `Running HiGHS 1.16.1 (TZ-HiGHS 1.0.1)`. `highsVersion()` still returns `1.16.1`; the highspy / highspy_extras compatibility check uses `1.16.1+tz1.0.1`.
 - **Upstream status:** nothing has been submitted upstream yet. We are sharing this series with the HiGHS team first, and would like to agree with them which patches to offer upstream and in what form.
 
 ## Buckets
@@ -425,8 +425,8 @@ Link-time optimisation and `-fno-semantic-interposition` for static HiPO builds 
 
 These commits follow the patch series, with the docs commits (README, FORK.md, BENCHMARKS.md, NOTICE, CONTRIBUTING, the issue and pull request templates and CITATION.cff). Packaging and CI are never offered upstream. The Windows OpenBLAS fix is for an upstream build bug and is held as a candidate to report.
 
-- **packaging: release as TZ-HiGHS 1.0.0** (`packaging-tz-highs`): Python distributions `tz-highspy` and `tz-highspy-extras`. The import names stay `highspy` and `highspy_extras`, so linopy, PyPSA and other tools work unchanged. Versions are `1.0.0+highs1.16.0`. The extras library reports `1.16.0+tz1.0.0`, so highspy refuses to load upstream extras and the other way round. The fork's METIS has one more option (`METIS_OPTION_NTHREADS` from patch 18, so `METIS_NOPTIONS` is 14), which changes the extras ABI; this commit makes the version check catch it. Never install `tz-highspy` and upstream `highspy` in the same environment: both provide the `highspy` module.
-- **ci: prune to the release and test set** (`ci-release-set`): build and test on Linux, macOS and Windows; HiPO, Python, clang-format and sanitizer checks; wheels and static binaries built on `v*` tags and attached to the GitHub Release. The CPack package becomes `TZ-HiGHS`, with archives named `tz-highs-1.0.0-highs1.16.0-<platform>-...`. Wheels are not published to PyPI: the local version label (`+highs1.16.0`) is not allowed there.
+- **packaging: release as TZ-HiGHS 1.0.0** (`packaging-tz-highs`): Python distributions `tz-highspy` and `tz-highspy-extras`. The import names stay `highspy` and `highspy_extras`, so linopy, PyPSA and other tools work unchanged. Versions are `1.0.1+highs1.16.1`. The extras library reports `1.16.1+tz1.0.1`, so highspy refuses to load upstream extras and the other way round. The fork's METIS has one more option (`METIS_OPTION_NTHREADS` from patch 18, so `METIS_NOPTIONS` is 14), which changes the extras ABI; this commit makes the version check catch it. Never install `tz-highspy` and upstream `highspy` in the same environment: both provide the `highspy` module.
+- **ci: prune to the release and test set** (`ci-release-set`): build and test on Linux, macOS and Windows; HiPO, Python, clang-format and sanitizer checks; wheels and static binaries built on `v*` tags and attached to the GitHub Release. The CPack package becomes `TZ-HiGHS`, with archives named `tz-highs-1.0.1-highs1.16.1-<platform>-...`. Wheels are not published to PyPI: the local version label (`+highs1.16.1`) is not allowed there.
 - **build: Windows OpenBLAS without AVX-512** (`build-windows-openblas-no-avx512`): on Windows, OpenBLAS is built with `NO_AVX512`, as on Linux. OpenBLAS's CMake build takes `HAVE_AVX512VL` from the build machine's CPU and then compiles its runtime-selected ZEN kernels for AVX-512, so a library built on an AVX-512 runner crashes with an illegal instruction (`0xC000001D`) on AMD Zen 1–3 CPUs. Upstream's `highspy-extras` 1.16.0 Windows wheel has this bug. The top-level `HIPO_PYTHON` setting of `NO_AVX512` does not reach the extras wheel, which builds through `extern/`. The wheel workflow now fails if the Windows or Linux x86-64 extras library contains any AVX-512 instruction (`.github/scripts/check_no_avx512.py`). Cost: Intel AVX-512 CPUs run OpenBLAS's Haswell kernels on Windows instead of its SkylakeX ones; not measured.
 - **check: accept the bell5 objective 8966406.49153** (`check-bell5-objective-variant`): bell5 with presolve off reaches Optimal with a zero gap at 8966406.49153 on GCC RelWithDebInfo builds with AddressSanitizer or LeakSanitizer, 1e-12 relative to the known optimum; the test now accepts it next to the existing platform variants.
 - **packaging: licence texts in the wheels and archives; TransitionZero as maintainer** (`packaging-licence-texts`): the wheels carry `LICENSE.txt`, `NOTICE`, `THIRD_PARTY_NOTICES.md` and, in `third_party/`, the licence of each bundled third-party library (AMD, CLI11, METIS, pdqsort, RCM, zstr, and OpenBLAS where it is built in); the CPack archives install the same set in `share/doc/HIGHS`. `THIRD_PARTY_NOTICES.md` gains an OpenBLAS section and says which METIS and AMD files the fork changes, and each of those files says so in its header (Apache-2.0 section 4(b)). The OpenBLAS licence is copied to `extern/openblas/LICENSE` and the CLI11 licence to `extern/cli11/LICENSE`. Both packages name TransitionZero as maintainer, with the HiGHS developers kept as authors.
@@ -435,7 +435,7 @@ These commits follow the patch series, with the docs commits (README, FORK.md, B
 Install:
 
 ```bash
-pip install "tz-highspy[extras]" --find-links https://github.com/transition-zero/TZ-HiGHS/releases/expanded_assets/v1.0.0
+pip install "tz-highspy[extras]" --find-links https://github.com/transition-zero/TZ-HiGHS/releases/expanded_assets/v1.0.1
 ```
 
 ## Open items
@@ -449,7 +449,16 @@ pip install "tz-highspy[extras]" --find-links https://github.com/transition-zero
 
 ## Keeping up with upstream
 
-The series is rebuilt on each new upstream `latest`: the patches are rebased in the order above, and every commit is rebuilt and rechecked. Patches that upstream accepts drop out of the series. The fork's version (`TZ_HIGHS_VERSION`) moves on its own; the `+highsX.Y.Z` label says which HiGHS release it is based on.
+Upstream releases come into the series through a merge, in a pull request of its own: the series is never rebased, so released versions stay reproducible. Patches that upstream accepts drop out of the series, with their entries here.
+
+The merge of HiGHS 1.16.1 changed these patches:
+
+- **35** now sits on upstream's rewrite of `AugmentingPath`, which follows the published algorithms in place of code adapted from CSparse. The patch is still one check: a column visited by a failed search is a dead end.
+- **13, 42, 55, 57 and 65** keep the fork's up-looking row factorisation in the core library. Upstream moved its serial version, adapted from QDLDL (Apache 2.0), to the extras library; the fork's version stays adapted from QDLDL too, and says so in `UpLookingSolver.h` and `THIRD_PARTY_NOTICES.md`. It gains upstream's time-limit check, between rows (serial) or before a worker takes its next task (parallel).
+- **18, 63, 36 and 70** gain a fix each (`TZ-Fixes`): their thread count no longer needs a running HiGHS scheduler. An `FHsolver` used on its own crashed in the orderings (18, 63), and `Highs::crossover` run before any solve crashed in crossover (36, 70). Solves through `Highs` are unchanged.
+- The QP terms of the patches that rewrote HiPO's residual and objective loops follow upstream's maximisation fix: the Hessian carries the objective sense, so they no longer multiply by it.
+
+The fork's version (`TZ_HIGHS_VERSION`) moves on its own; the `+highsX.Y.Z` label says which HiGHS release it is based on.
 
 Left the series so far:
 
